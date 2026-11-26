@@ -98,6 +98,23 @@ O outbox da sala persiste resposta, destino, revisão e payload cifrado. Uma ret
 
 Os testes `RoomSharing.test.ts`, `AgentMatrixClient.test.ts`, `store.test.ts` e `pi.test.ts` cobrem identidade, audiência, fila, revogação concorrente, recuperação e isolamento. O cenário `playwright/e2e/agents/shared-agent.spec.ts` usa Synapse descartável, duas instâncias do Element, E2EE real e Pi/SQLite com provider determinístico. As fixtures `shared-model.ts` e `shared-browser-agent.ts` são importadas explicitamente pelo teste; não usam credenciais reais nem o socket Firecracker. Esse teste local não acessa o laboratório.
 
+## Delegação para conversas filhas (desligada por padrão)
+
+Um agente vinculado a uma factory (`src/factories`) pode delegar uma tarefa a uma conversa filha pela ferramenta `delegate`. O backend autoriza cada chamada contra o manifesto: papel e estação existentes, papel exigido pela estação, limites de filhos e o OK do dono quando a estação ou o papel o exigem. A recusa volta ao modelo com um código estável e nada é criado.
+
+O recurso vem desligado. `ELEMENT_AGENTS_DELEGATION=1` o liga; qualquer outro valor, ou a ausência, mantém o comportamento anterior. `ELEMENT_AGENTS_FACTORY_BINDINGS` vincula agentes a factories em JSON, por exemplo `{"<id-do-agente>": "principal"}`. O id do agente é o UUID do store e o id da factory segue o formato dos manifestos. Com o recurso ligado, JSON inválido, id inválido ou manifesto inválido interrompem a inicialização. O log mostra o código do erro e, para manifesto, o caminho do arquivo, que contém o id da factory; nunca mostra o JSON configurado nem o conteúdo do arquivo. Os manifestos são lidos uma vez na inicialização, e cada delegação grava o hash da versão com que foi autorizada.
+
+Quando uma delegação precisa do dono, o serviço envia na DM um aviso próprio (`m.notice`) com papel, estação, id, prefixo do sha256 dos argumentos, o objetivo entre aspas e o tamanho das entradas. O dono responde na DM:
+
+```text
+!clawdia aprovar <id>
+!clawdia cancelar <id>
+```
+
+Com o recurso desligado, esses comandos recebem a mesma resposta de ajuda de antes. Cancelar aborta o filho em execução. Depois de cancelada, a delegação não produz resultado nem volta a ser aprovada. Se o serviço cair entre o cancelamento e a parada do filho, o filho pode fazer uma chamada ao modelo na retomada; esse resultado é descartado.
+
+Limites desta etapa: o filho não tem ferramentas e vê só o encargo serializado pelo backend, nunca o histórico da DM; papéis persistentes e papéis que exigem isolamento (`container`, `microvm`) são sempre recusados; o filho usa o mesmo modelo configurado do serviço, e a faixa de modelo do papel fica só registrada.
+
 ## Laboratório sintético de memória
 
 O experimento independente em [`../../spikes/scoped-memory`](../../spikes/scoped-memory/README.md) valida
