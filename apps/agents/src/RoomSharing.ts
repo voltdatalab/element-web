@@ -11,6 +11,7 @@ import path from "node:path";
 import type { MatrixClient } from "matrix-bot-sdk";
 import type { Agent, AgentStore } from "./store.ts";
 import { PiConversation } from "./pi.ts";
+import type { DelegationCommands } from "./DelegationCommands.ts";
 import type {
     RoomGrant,
     RoomControl,
@@ -36,6 +37,7 @@ export class RoomSharing {
     private readonly store: AgentStore;
     private readonly folder: string;
     private readonly open: OpenConversation;
+    private readonly delegation?: Pick<DelegationCommands, "handle">;
     private readonly conversations = new Map<string, { grant: RoomGrant; value: Promise<SharedConversation> }>();
     private readonly aborted = new Set<string>();
     private readonly work = new Map<string, Promise<void>>();
@@ -47,6 +49,7 @@ export class RoomSharing {
         store: AgentStore,
         config: { serverName: string; stateDir: string; model: string },
         open?: OpenConversation,
+        delegation?: Pick<DelegationCommands, "handle">,
     ) {
         this.agent = agent;
         this.bot = bot;
@@ -57,6 +60,7 @@ export class RoomSharing {
             open ??
             ((file, authorize) =>
                 PiConversation.open(file, agent.name, agent.description, config.model, undefined, authorize));
+        this.delegation = delegation;
     }
 
     /** Call only from room.decrypted_event, synchronously before the SDK commits its sync token. */
@@ -75,6 +79,8 @@ export class RoomSharing {
             event.sender === this.agent.owner &&
             event.content.body.startsWith("!clawdia")
         ) {
+            // Delegation commands exist only while delegation is on; otherwise they fall through to help as before.
+            if (this.delegation?.handle(event.event_id, event.content.body)) return;
             const command = this.parseControl(event.content.body);
             this.store.roomControl(this.agent.id, event.event_id, command.room, command.kind);
             this.abortInvalidConversations();

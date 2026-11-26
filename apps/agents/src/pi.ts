@@ -9,9 +9,11 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels, type Models, type ModelsDeferredFetchOptions } from "@earendil-works/pi-ai/models";
 import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-codex";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
-import { AssistantEntry, createRegistry, Harness } from "@earendil-works/pi-durable";
+import { AssistantEntry, createRegistry, Harness, type Registry } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { createMachineTools } from "./machineTools.ts";
+import { createDelegationExtension, delegationInstructions, type DelegationBinding } from "./delegation.ts";
+import type { ResolvedFactory } from "./factoryTypes.ts";
 import type { FirecrackerMachine } from "./FirecrackerMachine.ts";
 import type { MachineArtifact } from "./MachineArtifact.ts";
 import { CodexAccessCredentials } from "./CodexAccessCredentials.ts";
@@ -58,6 +60,36 @@ export function guardRoomModels(models: Models, authorize: () => Promise<void>):
     models.streamDeferred = (model, handle, original) => deferred(model, handle, options(original));
 }
 
+/**
+ * Tools of one Pi file: the machine tools with a workspace, and `delegate` only for a DM bound to a factory. Room
+ * conversations pass neither, so they never get either.
+ */
+export function createConversationRegistry(
+    workspace?: { machine: FirecrackerMachine; record: (callId: string, file: MachineArtifact) => void },
+    delegation?: DelegationBinding,
+): Registry {
+    const registry = createRegistry();
+    if (workspace) registry.install(createMachineTools(workspace.machine, workspace.record));
+    if (delegation) registry.install(createDelegationExtension(delegation));
+    return registry;
+}
+
+/** Instructions of a DM or room conversation; a bound factory adds one paragraph about `delegate`. */
+export function conversationInstructions(
+    name: string,
+    description: string,
+    workspace: boolean,
+    factory?: ResolvedFactory,
+): string {
+    return (
+        `Your name is ${name}. ${description} Reply in the user's language. ` +
+        (workspace
+            ? "Use the provided tools for all files and machine operations. Never claim a file was created or read without a successful tool result. File tools automatically attach the actual file to the DM. Your workspace is private to you and persists across machine restarts."
+            : "") +
+        (factory ? delegationInstructions(factory) : "")
+    );
+}
+
 /** Durable Pi conversation with the installation's explicitly configured model. */
 export class PiConversation {
     private readonly harness: Harness;
@@ -75,24 +107,20 @@ export class PiConversation {
         modelId: string,
         workspace?: { machine: FirecrackerMachine; record: (callId: string, file: MachineArtifact) => void },
         authorize?: () => Promise<void>,
+        delegation?: DelegationBinding,
     ): Promise<PiConversation> {
         await authorize?.();
         const { models, provider } = createInstallationModels();
         if (!models.getModel(provider, modelId)) throw new Error("model_not_supported");
         if (!(await models.getAuth(provider))) throw new Error("model_not_configured");
-        const registry = createRegistry();
-        if (workspace) registry.install(createMachineTools(workspace.machine, workspace.record));
+        const registry = createConversationRegistry(workspace, delegation);
         if (authorize) guardRoomModels(models, authorize);
         const harness = await Harness.open(await openNodeSqliteStorage(path), { models, registry }, BACKGROUND_CONTEXT);
         try {
             await harness.root(BACKGROUND_CONTEXT, {
                 agent: {
                     model: { provider, modelId },
-                    instructions:
-                        `Your name is ${name}. ${description} Reply in the user's language. ` +
-                        (workspace
-                            ? "Use the provided tools for all files and machine operations. Never claim a file was created or read without a successful tool result. File tools automatically attach the actual file to the DM. Your workspace is private to you and persists across machine restarts."
-                            : ""),
+                    instructions: conversationInstructions(name, description, !!workspace, delegation?.factory),
                     maxTurns: workspace ? 8 : 4,
                 },
             });

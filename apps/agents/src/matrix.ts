@@ -16,6 +16,8 @@ import { PiConversation } from "./pi.ts";
 import { AgentMatrixClient } from "./AgentMatrixClient.ts";
 import { RoomSharing } from "./RoomSharing.ts";
 import type { SharedMessage } from "./roomSharingTypes.ts";
+import { DelegationCommands, approvalNotices, sendApprovalNotices } from "./DelegationCommands.ts";
+import type { ResolvedFactory } from "./factoryTypes.ts";
 
 /** Settings kept exclusively in the trusted service. */
 export interface AgentConfig {
@@ -24,6 +26,8 @@ export interface AgentConfig {
     adminToken: string;
     stateDir: string;
     model: string;
+    /** Present only while delegation is on: each orchestrator agent id and the factory loaded for it at startup. */
+    delegation?: ReadonlyMap<string, ResolvedFactory>;
 }
 
 /** Provision and run the private Matrix device and Pi conversation of each agent. */
@@ -149,15 +153,21 @@ export class AgentManager {
             const machineSocket = process.env.FIRECRACKER_LAB_SOCKET ?? process.env.CLAWDIA_FIRECRACKER_SOCKET;
             const machine = machineSocket ? new FirecrackerMachine(machineSocket, agent.id) : undefined;
             if (machine) await machine.ensure();
+            const factory = this.config.delegation?.get(agent.id);
             const conversation = await PiConversation.open(
                 path.join(folder, "pi.sqlite"),
                 agent.name,
                 agent.description,
                 this.config.model,
                 machine ? { machine, record: (id, file) => this.store.artifact(agent.id, id, file) } : undefined,
+                undefined,
+                factory ? { agentId: agent.id, factory, store: this.store } : undefined,
             );
             this.conversations.set(agent.id, conversation);
-            const sharing = new RoomSharing(agent, bot, this.store, this.config);
+            const commands = factory
+                ? new DelegationCommands(agent.id, this.store, factory.hash, () => conversation.abort())
+                : undefined;
+            const sharing = new RoomSharing(agent, bot, this.store, this.config, undefined, commands);
             this.sharing.set(agent.id, sharing);
             bot.beforeSync = (batch) => sharing.beforeSync(batch);
             bot.afterSync = (batch) => {
@@ -168,6 +178,8 @@ export class AgentManager {
                 if (this.closing) return;
                 sharing.receive(roomId, event);
                 void sharing.tick();
+                // An owner delegation command may have queued a DM turn or a fixed reply.
+                if (commands) void this.drain(agent, bot);
             });
             // Admission is synchronous, so a persisted sync cursor cannot overtake the inbox insert.
             bot.on(
@@ -281,6 +293,20 @@ export class AgentManager {
                     `/_matrix/client/v3/rooms/${encodeURIComponent(agent.room_id!)}/send/m.room.encrypted/${transaction}`,
                     null,
                     encrypted,
+                );
+                // The service, not the model, tells the owner what waits for approval, in its own notice events.
+                const notices = this.config.delegation?.has(agent.id)
+                    ? approvalNotices(this.store, agent.id, message.event_id)
+                    : [];
+                await sendApprovalNotices(
+                    {
+                        encryptRoomEvent: (roomId, eventType, content) =>
+                            bot.crypto.encryptRoomEvent(roomId, eventType, content),
+                        doRequest: (method, endpoint, query, body) => bot.doRequest(method, endpoint, query, body),
+                    },
+                    agent.room_id!,
+                    message.event_id,
+                    notices,
                 );
                 this.store.delivered(message.event_id);
             }

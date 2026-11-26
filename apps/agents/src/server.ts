@@ -13,6 +13,7 @@ import MatrixBotSdk from "matrix-bot-sdk";
 import { AgentStore } from "./store.ts";
 import { AgentManager } from "./matrix.ts";
 import { createInstallationModels } from "./pi.ts";
+import { describeStartupError, loadDelegationFactories, readDelegationConfig } from "./delegationConfig.ts";
 
 /** Parse a bounded agent creation body without trusting owner identity from the browser. */
 export async function readCreation(
@@ -130,6 +131,11 @@ export async function main(): Promise<void> {
     const { allowed, stateDir } = agentEnvironment();
     if (!homeserver || !serverName || !adminToken || !model || !allowed.size) throw new Error("service_not_configured");
     createInstallationModels();
+    // Factories load once, from the service's own files, before any agent starts.
+    const delegation = readDelegationConfig();
+    const factories = delegation.enabled
+        ? await loadDelegationFactories(delegation, path.join(import.meta.dirname, "factories"))
+        : undefined;
     await mkdir(stateDir, { recursive: true, mode: 0o700 });
     await chmod(stateDir, 0o700);
     const release = await lock(stateDir, {
@@ -138,7 +144,10 @@ export async function main(): Promise<void> {
         stale: 10_000,
     });
     const store = new AgentStore(path.join(stateDir, "agents.sqlite"));
-    const manager = new AgentManager({ homeserver, serverName, adminToken, model, stateDir }, store);
+    const manager = new AgentManager(
+        { homeserver, serverName, adminToken, model, stateDir, ...(factories ? { delegation: factories } : {}) },
+        store,
+    );
     const server = createAgentHttpServer(manager, allowed, serverName);
     server.requestTimeout = 30_000;
     server.listen(Number(process.env.PORT ?? 8787), process.env.HOST ?? "127.0.0.1");
@@ -164,7 +173,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(import.met
             typeof candidate === "string" && /^[A-Z0-9_]{1,40}$/.test(candidate)
                 ? candidate
                 : "configuration_or_runtime";
-        console.error("Agent service startup failed", code);
+        console.error("Agent service startup failed", describeStartupError(error) ?? code);
         process.exitCode = 1;
     });
 }

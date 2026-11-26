@@ -13,6 +13,8 @@ import path from "node:path";
 import type { MatrixClient } from "matrix-bot-sdk";
 import { AgentStore } from "./store.ts";
 import { RoomSharing } from "./RoomSharing.ts";
+import { DelegationCommands } from "./DelegationCommands.ts";
+import type { DelegationRequest } from "./delegationTypes.ts";
 import type { SharedMessage } from "./roomSharingTypes.ts";
 
 const owner = "@a:test";
@@ -28,7 +30,10 @@ function deferred<T = void>() {
     return { promise, resolve };
 }
 
-async function fixture(t: TestContext) {
+async function fixture(
+    t: TestContext,
+    delegation?: (store: AgentStore, agentId: string) => Pick<DelegationCommands, "handle">,
+) {
     const folder = await mkdtemp(path.join(tmpdir(), "clawdia-sharing-"));
     const filename = path.join(folder, "agents.sqlite");
     let store = new AgentStore(filename);
@@ -99,22 +104,29 @@ async function fixture(t: TestContext) {
     };
     const config = { serverName: "test", stateDir: folder, model: "faux-1" };
     const build = () =>
-        new RoomSharing(agent, bot as unknown as MatrixClient, store, config, async (file, authorize) => {
-            await hooks.open();
-            await authorize();
-            opened.push(file);
-            return {
-                reply: async (event, text) => {
-                    await authorize();
-                    calls.push({ file, event, text });
-                    return hooks.reply();
-                },
-                abort: async () => {
-                    aborts += 1;
-                },
-                close: async () => {},
-            };
-        });
+        new RoomSharing(
+            agent,
+            bot as unknown as MatrixClient,
+            store,
+            config,
+            async (file, authorize) => {
+                await hooks.open();
+                await authorize();
+                opened.push(file);
+                return {
+                    reply: async (event, text) => {
+                        await authorize();
+                        calls.push({ file, event, text });
+                        return hooks.reply();
+                    },
+                    abort: async () => {
+                        aborts += 1;
+                    },
+                    close: async () => {},
+                };
+            },
+            delegation?.(store, agent.id),
+        );
     let sharing = build();
     const message = (id: string, sender = peer, body = "Olá", mention = true): SharedMessage => ({
         event_id: id,
@@ -579,4 +591,73 @@ void test("a terminal Pi error cannot publish a failure notice after revocation"
         f.store.database.prepare("SELECT state FROM room_turns WHERE event_id='$failed'").get()?.state,
         "blocked",
     );
+});
+
+void test("without delegation the new owner commands still get the help reply", async (t) => {
+    const f = await fixture(t);
+    f.sharing.receive(dm, f.message("$approve", owner, "!clawdia aprovar abcd1234", false));
+    f.sharing.receive(dm, f.message("$cancel", owner, "!clawdia cancelar abcd1234", false));
+    await f.sharing.tick();
+    assert.deepEqual(
+        f.encrypted.filter((event) => event.room === dm).map((event) => event.content.body),
+        [
+            "Use !clawdia compartilhar <link da sala> ou !clawdia revogar <link da sala>.",
+            "Use !clawdia compartilhar <link da sala> ou !clawdia revogar <link da sala>.",
+        ],
+    );
+    assert.deepEqual(f.store.pending(f.agent.id), []);
+    assert.equal(f.store.database.prepare("SELECT COUNT(*) AS count FROM delegation_commands").get()?.count, 0);
+});
+
+void test("round 2: delegation commands from anyone but the owner, or outside the DM, change nothing", async (t) => {
+    let aborts = 0;
+    const f = await fixture(
+        t,
+        (store, agentId) => new DelegationCommands(agentId, store, "f".repeat(64), async () => void (aborts += 1)),
+    );
+    await f.activate();
+    const request: DelegationRequest = {
+        agentId: f.agent.id,
+        id: "aaaa0001",
+        requestEventId: "$turn",
+        taskId: "task-1",
+        factoryId: "principal",
+        factoryHash: "f".repeat(64),
+        role: "analista",
+        station: "entregar",
+        modelTier: "hard",
+        argsSha256: "a".repeat(64),
+        needsOwner: true,
+        preview: "Entregar",
+        inputsChars: 1,
+        evidenceChars: 1,
+        maxChildrenPerRequest: 4,
+        maxParallelChildren: 2,
+    };
+    f.store.claimDelegation(request);
+    f.store.claimDelegation({ ...request, id: "bbbb0001", taskId: "task-2", needsOwner: false });
+    f.sharing.receive(dm, f.message("$peer-approve", peer, "!clawdia aprovar aaaa0001", false));
+    f.sharing.receive(dm, f.message("$peer-cancel", peer, "!clawdia cancelar bbbb0001", false));
+    f.sharing.receive(room, f.message("$room-approve", owner, "!clawdia aprovar aaaa0001"));
+    f.sharing.receive(room, f.message("$room-cancel", owner, "!clawdia cancelar bbbb0001"));
+    f.sharing.receive(room, f.message("$room-peer", peer, "!clawdia aprovar aaaa0001"));
+    await f.sharing.tick();
+    assert.equal(f.store.delegation(f.agent.id, "aaaa0001")?.state, "awaiting_owner");
+    assert.equal(f.store.delegation(f.agent.id, "bbbb0001")?.state, "running");
+    assert.equal(f.store.database.prepare("SELECT COUNT(*) AS count FROM delegation_commands").get()?.count, 0);
+    assert.deepEqual(f.store.pending(f.agent.id), []);
+    assert.equal(aborts, 0);
+    assert.equal(f.calls.length, 0);
+    assert.deepEqual(f.store.controls(f.agent.id), []);
+    // The shared room still answers an ordinary mention as before.
+    f.sharing.receive(room, f.message("$question"));
+    await f.sharing.tick();
+    assert.deepEqual(
+        f.calls.map((call) => call.event),
+        ["$question"],
+    );
+    assert.equal(f.roomSends().length, 1);
+    // The owner in the DM is the only one whose command applies.
+    f.sharing.receive(dm, f.message("$owner-approve", owner, "!clawdia aprovar aaaa0001", false));
+    assert.equal(f.store.delegation(f.agent.id, "aaaa0001")?.state, "approved");
 });

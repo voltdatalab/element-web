@@ -9,6 +9,14 @@ import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
 import type { MachineArtifact } from "./MachineArtifact.ts";
 import type { RoomGrant, RoomTurn, RoomControl } from "./roomSharingTypes.ts";
+import type {
+    Delegation,
+    DelegationClaim,
+    DelegationCommandKind,
+    DelegationCommandResult,
+    DelegationReply,
+    DelegationRequest,
+} from "./delegationTypes.ts";
 
 /** Persisted provisioning operation. Secrets are confined to the private service state directory. */
 export interface Agent {
@@ -63,6 +71,18 @@ export class AgentStore {
                 agent_id TEXT NOT NULL, event_id TEXT NOT NULL, room_id TEXT NOT NULL,
                 revision INTEGER NOT NULL, sender TEXT NOT NULL, body TEXT NOT NULL, answer TEXT,
                 state TEXT NOT NULL DEFAULT 'pending', encrypted_json TEXT, PRIMARY KEY(agent_id, event_id)
+            );
+            CREATE TABLE IF NOT EXISTS delegations (
+                agent_id TEXT NOT NULL, id TEXT NOT NULL, request_event_id TEXT NOT NULL,
+                first_task_id TEXT NOT NULL, task_id TEXT, factory_id TEXT NOT NULL, factory_hash TEXT NOT NULL,
+                role TEXT NOT NULL, station TEXT NOT NULL, model_tier TEXT NOT NULL, args_sha256 TEXT NOT NULL,
+                needs_owner INTEGER NOT NULL, state TEXT NOT NULL, child_conversation_id TEXT,
+                approval_event_id TEXT, preview TEXT NOT NULL, inputs_chars INTEGER NOT NULL,
+                evidence_chars INTEGER NOT NULL, refusal TEXT, PRIMARY KEY(agent_id, id)
+            );
+            CREATE TABLE IF NOT EXISTS delegation_commands (
+                agent_id TEXT NOT NULL, event_id TEXT NOT NULL, delegation_id TEXT NOT NULL, kind TEXT NOT NULL,
+                PRIMARY KEY(agent_id, event_id)
             );
         `);
     }
@@ -318,6 +338,218 @@ export class AgentStore {
                 "UPDATE room_turns SET state='delivered' WHERE agent_id=? AND event_id=? AND state IN ('sending','uncertain')",
             )
             .run(turn.agent_id, turn.event_id);
+    }
+
+    /**
+     * Record a `delegate` call or find the one it repeats, inside one write transaction. A replayed call gets its own
+     * row back; a call needing the owner's OK claims an approved row with the same arguments, or waits; any new row
+     * must fit the per-request and parallel limits.
+     */
+    public claimDelegation(request: DelegationRequest): DelegationClaim {
+        return this.transaction(() => {
+            const select = "SELECT * FROM delegations WHERE agent_id=? AND ";
+            let own = this.database
+                .prepare(select + "(task_id=? OR (first_task_id=? AND task_id IS NULL)) ORDER BY rowid LIMIT 1")
+                .get(request.agentId, request.taskId, request.taskId) as unknown as Delegation | undefined;
+            // A turn started by an approval may only resume the delegation it approves; it opens no new quota.
+            const approved = own
+                ? undefined
+                : (this.database
+                      .prepare(select + "approval_event_id=?")
+                      .get(request.agentId, request.requestEventId) as unknown as Delegation | undefined);
+            if (approved) {
+                if (approved.state === "aborted") return { kind: "refused", code: "delegation_aborted" };
+                if (approved.state === "refused") return { kind: "refused", code: "factory_changed" };
+                if (
+                    approved.state !== "approved" ||
+                    approved.task_id !== null ||
+                    approved.args_sha256 !== request.argsSha256
+                )
+                    return { kind: "refused", code: "approval_turn_only" };
+                own = approved;
+            } else if (!own && request.needsOwner) {
+                own = this.database
+                    .prepare(select + "args_sha256=? AND state='approved' AND task_id IS NULL ORDER BY rowid LIMIT 1")
+                    .get(request.agentId, request.argsSha256) as unknown as Delegation | undefined;
+            }
+            if (own) {
+                if (own.args_sha256 !== request.argsSha256) return { kind: "refused", code: "delegation_conflict" };
+                if (own.state === "aborted") return { kind: "refused", code: "delegation_aborted" };
+                if (own.state === "refused") return { kind: "refused", code: "factory_changed" };
+                // A child accepted under one factory version is never started or continued under another.
+                if ((own.state === "approved" || own.state === "running") && own.factory_hash !== request.factoryHash) {
+                    this.database
+                        .prepare(
+                            "UPDATE delegations SET state='refused',refusal='factory_changed',task_id=? WHERE agent_id=? AND id=?",
+                        )
+                        .run(request.taskId, request.agentId, own.id);
+                    return { kind: "refused", code: "factory_changed" };
+                }
+                if (own.state === "awaiting_owner") return { kind: "awaiting_owner", delegation: own };
+                if (own.state !== "approved") return { kind: "run", delegation: own };
+                if (this.runningDelegations(request.agentId) >= request.maxParallelChildren)
+                    return { kind: "refused", code: "max_parallel_children" };
+                this.database
+                    .prepare("UPDATE delegations SET state='running',task_id=? WHERE agent_id=? AND id=?")
+                    .run(request.taskId, request.agentId, own.id);
+                return { kind: "run", delegation: this.delegation(request.agentId, own.id)! };
+            }
+            const count = this.database
+                .prepare("SELECT COUNT(*) AS count FROM delegations WHERE agent_id=? AND request_event_id=?")
+                .get(request.agentId, request.requestEventId)!.count as number;
+            if (count >= request.maxChildrenPerRequest) return { kind: "refused", code: "max_children_per_request" };
+            // A row that waits for the owner runs nothing yet; the parallel limit applies when it is claimed.
+            if (!request.needsOwner && this.runningDelegations(request.agentId) >= request.maxParallelChildren)
+                return { kind: "refused", code: "max_parallel_children" };
+            if (this.delegation(request.agentId, request.id)) return { kind: "refused", code: "delegation_conflict" };
+            this.database
+                .prepare(
+                    `INSERT INTO delegations (agent_id,id,request_event_id,first_task_id,task_id,factory_id,factory_hash,
+                        role,station,model_tier,args_sha256,needs_owner,state,preview,inputs_chars,evidence_chars)
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+                )
+                .run(
+                    request.agentId,
+                    request.id,
+                    request.requestEventId,
+                    request.taskId,
+                    request.needsOwner ? null : request.taskId,
+                    request.factoryId,
+                    request.factoryHash,
+                    request.role,
+                    request.station,
+                    request.modelTier,
+                    request.argsSha256,
+                    request.needsOwner ? 1 : 0,
+                    request.needsOwner ? "awaiting_owner" : "running",
+                    request.preview,
+                    request.inputsChars,
+                    request.evidenceChars,
+                );
+            const delegation = this.delegation(request.agentId, request.id)!;
+            return request.needsOwner ? { kind: "awaiting_owner", delegation } : { kind: "run", delegation };
+        });
+    }
+
+    private runningDelegations(agentId: string): number {
+        return this.database
+            .prepare("SELECT COUNT(*) AS count FROM delegations WHERE agent_id=? AND state='running'")
+            .get(agentId)!.count as number;
+    }
+
+    public delegation(agentId: string, id: string): Delegation | undefined {
+        return this.database
+            .prepare("SELECT * FROM delegations WHERE agent_id=? AND id=?")
+            .get(agentId, id) as unknown as Delegation | undefined;
+    }
+
+    public delegations(agentId: string): Delegation[] {
+        return this.database
+            .prepare("SELECT * FROM delegations WHERE agent_id=? ORDER BY rowid")
+            .all(agentId) as unknown as Delegation[];
+    }
+
+    /** Delegations a turn left waiting for the owner, for the fixed notice sent with that turn's answer. */
+    public awaitingDelegations(agentId: string, requestEventId: string): Delegation[] {
+        return this.database
+            .prepare(
+                "SELECT * FROM delegations WHERE agent_id=? AND request_event_id=? AND state='awaiting_owner' ORDER BY rowid",
+            )
+            .all(agentId, requestEventId) as unknown as Delegation[];
+    }
+
+    /** Bind the child conversation once; a different child for the same delegation is a conflict. */
+    public delegationChild(agentId: string, id: string, conversationId: string): void {
+        const changed = this.database
+            .prepare(
+                "UPDATE delegations SET child_conversation_id=? WHERE agent_id=? AND id=? AND (child_conversation_id IS NULL OR child_conversation_id=?)",
+            )
+            .run(conversationId, agentId, id, conversationId).changes;
+        if (changed !== 1) throw new Error("delegation_conflict");
+    }
+
+    /** End a running delegation; false when it was not running, for example after the owner cancelled it. */
+    public finishDelegation(agentId: string, id: string, state: "done" | "failed"): boolean {
+        return (
+            this.database
+                .prepare("UPDATE delegations SET state=? WHERE agent_id=? AND id=? AND state='running'")
+                .run(state, agentId, id).changes === 1
+        );
+    }
+
+    /**
+     * Apply an owner command once per Matrix event, together with the DM message that answers it. Approval moves only
+     * an awaiting delegation recorded under `factoryHash`, the factory loaded now; one recorded under another version
+     * is refused for good. Cancelling aborts any delegation that can still change, for good, and closes its approval
+     * turn when that turn has not run yet.
+     */
+    public delegationCommand(
+        agentId: string,
+        eventId: string,
+        kind: DelegationCommandKind,
+        id: string,
+        factoryHash: string,
+        message: (reply: DelegationReply) => { body: string; answer: string | null },
+    ): DelegationCommandResult {
+        return this.transaction(() => {
+            if (
+                this.database
+                    .prepare("SELECT 1 FROM delegation_commands WHERE agent_id=? AND event_id=?")
+                    .get(agentId, eventId)
+            )
+                return { outcome: "duplicate" };
+            const row = this.delegation(agentId, id);
+            const previous = row?.state;
+            let outcome: "applied" | "rejected" | "factory_changed";
+            if (kind === "approve" && row?.state === "awaiting_owner" && row.factory_hash !== factoryHash) {
+                this.database
+                    .prepare(
+                        "UPDATE delegations SET state='refused',refusal='factory_changed' WHERE agent_id=? AND id=?",
+                    )
+                    .run(agentId, id);
+                outcome = "factory_changed";
+            } else {
+                const changed =
+                    kind === "approve"
+                        ? this.database
+                              .prepare(
+                                  "UPDATE delegations SET state='approved',approval_event_id=? WHERE agent_id=? AND id=? AND state='awaiting_owner'",
+                              )
+                              .run(eventId, agentId, id).changes
+                        : this.database
+                              .prepare(
+                                  "UPDATE delegations SET state='aborted' WHERE agent_id=? AND id=? AND state IN ('awaiting_owner','approved','running')",
+                              )
+                              .run(agentId, id).changes;
+                outcome = changed === 1 ? "applied" : "rejected";
+            }
+            // The approval turn of a delegation cancelled before it ran is answered without asking the model.
+            if (kind === "cancel" && outcome === "applied" && previous === "approved" && row?.approval_event_id) {
+                this.database
+                    .prepare(
+                        "UPDATE messages SET answer=? WHERE event_id=? AND agent_id=? AND answer IS NULL AND delivered=0",
+                    )
+                    .run(message("approval_closed").answer, row.approval_event_id, agentId);
+            }
+            this.database.prepare("INSERT INTO delegation_commands VALUES (?,?,?,?)").run(agentId, eventId, id, kind);
+            const reply = message(outcome);
+            this.database
+                .prepare("INSERT OR IGNORE INTO messages (event_id, agent_id, body, answer) VALUES (?,?,?,?)")
+                .run(eventId, agentId, reply.body, reply.answer);
+            return previous === undefined ? { outcome } : { outcome, previous };
+        });
+    }
+
+    private transaction<T>(work: () => T): T {
+        this.database.exec("BEGIN IMMEDIATE");
+        try {
+            const result = work();
+            this.database.exec("COMMIT");
+            return result;
+        } catch (error) {
+            this.database.exec("ROLLBACK");
+            throw error;
+        }
     }
 
     public close(): void {
