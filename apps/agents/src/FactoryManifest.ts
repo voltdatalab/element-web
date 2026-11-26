@@ -582,9 +582,11 @@ function mergeById<T extends { readonly id: string; readonly needs: string }>(
                     "only remove: true is allowed",
                 );
             }
-            const extra = after !== undefined ? "after" : Object.keys(fields).find((key) => key !== "id");
+            const keys = Object.keys(readMap(entry, entryPath));
+            const extra = after !== undefined ? "after" : keys.find((key) => key !== "id" && key !== "remove");
             if (extra !== undefined) {
-                throw new FactoryManifestError("remove_with_fields", join(entryPath, extra), "remove takes only id");
+                const label = keyLabel(extra, keys.indexOf(extra));
+                throw new FactoryManifestError("remove_with_fields", join(entryPath, label), "remove takes only id");
             }
             if (position < 0) throw new FactoryManifestError("remove_unknown", join(entryPath, "id"), "unknown id");
             merged.splice(position, 1);

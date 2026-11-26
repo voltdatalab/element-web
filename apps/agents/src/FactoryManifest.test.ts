@@ -1426,6 +1426,18 @@ void test("error paths and messages never echo raw manifest keys", () => {
             return true;
         },
     );
+    assert.throws(
+        () => resolveWith({ factory: { stations: [{ "id": "provar", "remove": true, "x\u202Ey\nkkkk": "x" }] } }),
+        (error: unknown) => {
+            assert.ok(error instanceof FactoryManifestError);
+            assert.deepEqual(
+                { code: error.code, path: error.path },
+                { code: "remove_with_fields", path: "factory.yaml:stations[0].<invalid key #2>" },
+            );
+            clean(error);
+            return true;
+        },
+    );
 });
 
 void test("the factory area must also cover risk.yaml of this factory", () => {
