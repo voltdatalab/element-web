@@ -1,0 +1,89 @@
+# Copyright 2026 Volt Data Lab
+#
+# SPDX-License-Identifier: AGPL-3.0-only
+# Please see LICENSE in the repository root for full details.
+#
+# Padrões comuns a todas as factories (contrato v1). Nesta etapa nada aqui é imposto pelo backend:
+# até o OK do dono depende de o agente pedir, por isso enforced_by é sempre agent.
+
+version: 1
+
+trivial:
+    - Corrigir erro de digitação sem mudar o sentido do texto.
+    - Mudar só comentário ou documentação, sem efeito no comportamento.
+    - Aplicar a formatação automática do repositório.
+
+models:
+    orchestrator: anthropic claude-fable-5-2
+    hard: anthropic claude-opus-5-5
+    simple: anthropic claude-sonnet-5-5
+    search: anthropic claude-haiku-5-5
+
+limits:
+    max_depth: 1
+    max_children_per_request: 4
+    max_parallel_children: 2
+    max_child_turns: 8
+
+stations:
+    - id: pedido
+      do: Reescrever o pedido como um resultado que dá para testar. Perguntar ao dono só o que só ele decide.
+      stop_when: O resultado e o critério de aceite estão escritos e não há pergunta pendente para o dono.
+      report: O pedido reescrito e as perguntas feitas ao dono, se houve.
+      needs: agent
+      enforced_by: agent
+
+    - id: executar
+      do: Fazer a menor mudança que entrega o resultado completo. Partes independentes podem ir para especialistas.
+      stop_when: A mudança está feita e nada ficou pela metade.
+      needs: agent
+      enforced_by: agent
+
+    - id: provar
+      do: Juntar evidência do tamanho do risco. Rodar o que mostra que funciona e dizer o que não foi testado.
+      stop_when: Cada afirmação sobre o resultado tem evidência ou está marcada como não verificada.
+      checks:
+          - Testes do que mudou, com a saída real.
+          - Lista do que não foi testado e por quê.
+      not_proof_of:
+          - Um teste aprovado não prova que o resultado é o que o dono queria.
+          - Um teste aprovado não prova nada sobre o que ele não exercita.
+      needs: agent
+      enforced_by: agent
+
+    - id: revisar
+      do: >-
+          Pedir revisão em uma sessão nova, sem o histórico de quem fez. Cada achado vem como bloqueante,
+          corrigir ou detalhe, com o cenário que o mostra.
+      stop_when: Não sobra achado bloqueante, ou o limite de rodadas acabou e o que restou foi relatado.
+      max_rounds: 3
+      needs: agent
+      enforced_by: agent
+
+    - id: risco
+      do: Ver se a mudança ou a ação toca uma área do mapa de risco. Se tocar, parar e pedir o OK do dono.
+      stop_when: Nenhuma área de risco foi tocada, ou o dono deu o OK por escrito.
+      when_relevant: Quando a mudança ou a ação cai em uma área de risco.
+      needs: owner
+      enforced_by: agent
+
+    - id: entregar
+      do: Publicar, gastar ou agir fora do sistema só depois do OK do dono. Mostrar antes o que sai e para onde.
+      stop_when: O dono aprovou e a entrega foi feita, ou o dono recusou.
+      needs: owner
+      enforced_by: agent
+
+    - id: relatar
+      do: Dar o resultado primeiro. Cada afirmação vem com a evidência que a sustenta. Dizer o que ficou de fora.
+      stop_when: O dono tem o resultado, as evidências e o que ainda falta.
+      report: Resultado, evidências, o que não foi verificado e próximos passos.
+      needs: agent
+      enforced_by: agent
+
+triggers:
+    - id: revisao-da-factory
+      do: Ler as entregas da semana, achar retrabalho ou atraso e propor mudanças pequenas nesta factory.
+      cadence: weekly
+      max_proposals: 3
+      needs: owner
+      output: Até três propostas, cada uma com o problema visto, a mudança sugerida e como medir se ajudou.

@@ -1,0 +1,95 @@
+# Copyright 2026 Volt Data Lab
+#
+# SPDX-License-Identifier: AGPL-3.0-only
+# Please see LICENSE in the repository root for full details.
+#
+# Factory principal: como o orquestrador do dono leva um pedido até a entrega.
+
+extends: core@1
+factory: principal
+owner: Felippe
+as_of: "2026-11-25"
+
+objective:
+    outcome: Pedidos do dono viram entregas verificadas sem expor conversas privadas.
+    measure: entregas_verificadas_sem_retrabalho
+    guards:
+        - isolamento_das_dms
+        - sala_somente_texto
+        - acoes_sem_aprovacao
+
+roles:
+    analista:
+        kind: temporary
+        purpose: Ler material e responder perguntas com fontes, sem mexer em arquivos.
+        model: hard
+        capabilities: [text]
+        isolation: none
+        create_needs: agent
+        may_delegate: false
+
+    executor:
+        kind: temporary
+        purpose: Fazer uma mudança delimitada nos arquivos do espaço de trabalho e devolver a evidência.
+        model: hard
+        capabilities: [text, workspace_files]
+        isolation: microvm
+        create_needs: agent
+        may_delegate: false
+
+    revisor:
+        kind: temporary
+        purpose: Revisar o resultado em sessão nova e apontar achados com cenário.
+        model: hard
+        capabilities: [text]
+        isolation: none
+        create_needs: agent
+        may_delegate: false
+
+    infra:
+        kind: persistent
+        purpose: Cuidar dos servidores do serviço, sempre com o OK do dono para cada ação.
+        model: hard
+        capabilities: [text]
+        isolation: microvm
+        create_needs: owner
+        may_delegate: false
+
+stations:
+    - id: revisar
+      role: revisor
+
+# Cada said é citação literal do dono; means diz o que a citação significa na prática.
+decisions:
+    - id: orquestrador-factory
+      date: "2026-11-25"
+      said: >-
+          quero um agente orquestrador que será a nossa factory principal que pode spawnar outros agentes
+          especialistas
+      means: O orquestrador responde pela entrega e cria especialistas pelos papéis desta factory.
+
+    - id: firecracker-primeiro
+      date: "2026-11-25"
+      said: "tudo rodando via firecracker (possibilidade de incus caso o ambiente não tenha virtualizador)"
+      means: Especialistas com acesso a arquivos rodam em microVM.
+
+    - id: incus-so-documentado
+      date: "2026-11-25"
+      said: "podemos deixar essa possibilidade documentada para quando o servidor/VM não tem virtualização disponível"
+      means: Nada de Incus é construído ou testado agora; a documentação guarda o que um instalador precisa saber.
+
+gaps:
+    - id: delegacao-no-backend
+      text: A delegação entre agentes ainda não existe no backend; este contrato é só dado.
+    - id: maquina-descartavel
+      text: Ainda não existem máquina descartável para especialistas nem execução de programas nela.
+    - id: aprovacao-por-acao
+      text: O backend ainda não impõe aprovação por ação; hoje ela depende do agente pedir e do dono responder.
+    - id: modelo-no-servico
+      text: >-
+          A proposta de manter modelo e credenciais no serviço, com só as ferramentas na máquina do agente,
+          aguarda confirmação do dono.
+    - id: textos-sem-imposicao
+      text: >-
+          Os textos de trivial e das estações sem barreira são lidos pelo agente e não são impostos por código;
+          mudar a factory já é área de risco.
