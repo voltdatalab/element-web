@@ -1,0 +1,193 @@
+{
+  "commit_base": "2f840e29d10766c2106c09c0830d2b89d4dc369a",
+  "repositorio": "https://github.com/voltdatalab/element-web",
+  "patch_sha256": "a3a22d9ce1ca8a7dbad5793f9e9eb237e3a36b28b5a72738f67882d498fd3831",
+  "bancada": {
+    "host": "Mac Studio M4 Max",
+    "utm_vm": "Ubuntu ARM64 - Ensaio KVM",
+    "utm_vm_uuid": "9412ABDC-2B5A-4425-B007-F37DA9E27FC0",
+    "ubuntu": "utm-kvm-lab",
+    "kernel_externo": "6.8.0-147-generic aarch64",
+    "capturado_utc": "2026-11-26T20:34:02Z",
+    "disco_virtual_gib": 8
+  },
+  "instalacao": {
+    "entrypoint": "apps/agents/firecracker/install-lab.sh",
+    "rootfs_guest": "Alpine 3.23.2 + Python, ext4",
+    "servico": "firecracker-lab.service",
+    "cliente": "apps/agents/firecracker/validate-lab.py:request, Unix socket, usuário ubuntu",
+    "transporte_worker_guest": "AF_VSOCK, porta 5000",
+    "sha256_instalados": {
+      "firecracker": "6f9e08df0a0072e3e7086c51ff434c034d705845e349175a01beb3f9cc025ce3",
+      "jailer": "7ea8f46abdc6f1d1a0b58ce89ce6ca38be8a292a43d7e61cf88275318263c540",
+      "vmlinux": "1e92460f556e7f63fd7ce5c7e5e3b485a1a858af8303c4f8891a0d7ea1dc289f",
+      "rootfs.ext4": "d5da0eab40389ff8c3acd0ca0ebe6d43067511b395aa082c1231b2cfecb81f34",
+      "worker.py": "3eb9b5164ae968fa686d4c7249151612befae362f01c4ebfc5b0cc563d75fb1f"
+    },
+    "manifesto_observado": [
+      "ActiveState=active",
+      "SubState=running",
+      "guest_image=linux/arm64 id=sha256:729d4db02d502795ea457f1df1d1e93b45fda2f134a2cb878e2b62a7e201ee99",
+      "firecracker: OK",
+      "jailer: OK",
+      "vmlinux: OK",
+      "rootfs.ext4: OK",
+      "6f9e08df0a0072e3e7086c51ff434c034d705845e349175a01beb3f9cc025ce3  firecracker",
+      "7ea8f46abdc6f1d1a0b58ce89ce6ca38be8a292a43d7e61cf88275318263c540  jailer",
+      "1e92460f556e7f63fd7ce5c7e5e3b485a1a858af8303c4f8891a0d7ea1dc289f  vmlinux",
+      "d5da0eab40389ff8c3acd0ca0ebe6d43067511b395aa082c1231b2cfecb81f34  rootfs.ext4",
+      "3eb9b5164ae968fa686d4c7249151612befae362f01c4ebfc5b0cc563d75fb1f  worker.py",
+      "Firecracker v1.18.0",
+      "Jailer v1.18.0",
+      "firecracker: ELF 64-bit LSB executable, ARM aarch64, version 1 (SYSV), statically linked, BuildID[sha1]=9122d79296c4e3fa36299dc4664ccc87104a53da, not stripped",
+      "jailer:      ELF 64-bit LSB executable, ARM aarch64, version 1 (SYSV), statically linked, BuildID[sha1]=323501fbf3c3fadd44bd5ca924e581d429b27f5f, not stripped",
+      "vmlinux:     Linux kernel ARM64 boot executable Image, little-endian, 4K pages",
+      "rootfs.ext4: Linux rev 1.0 ext4 filesystem data, UUID=c2b98cb9-b969-42f8-b5c6-75ef74058d7f (extents) (64bit) (large files) (huge files)"
+    ]
+  },
+  "primeira_tentativa": {
+    "eventos": [
+      {
+        "agent": "e0ad28eb-552d-4838-a90e-5f7cc936f0b0",
+        "outerBootId": "04554967-8f0c-45ef-9f20-9225b641c240",
+        "path": "proof-3f62fe93ee4342fe83067c61d99c7213.txt",
+        "peer": "5cb03883-5044-4e10-97bf-190245854e9e",
+        "socket": "/run/firecracker-lab/worker.sock",
+        "step": "start"
+      },
+      {
+        "agentId": "e0ad28eb-552d-4838-a90e-5f7cc936f0b0",
+        "bootId": "b7175196-792a-4dc2-a82e-825d3d6441cf",
+        "generation": "539940e3-c2e0-4d2b-9e26-3da054cbdafd",
+        "memoryMiB": 256,
+        "state": "ready",
+        "step": "ensure",
+        "vcpu": 1,
+        "workspaceMiB": 256
+      },
+      {
+        "machine": "e0ad28eb-552d-4838-a90e-5f7cc936f0b0",
+        "sha256": "c4582cd0164ec2761f71bcf6f31aa4985ad302344431333175847fef6d6de4e3",
+        "step": "guest-response"
+      },
+      {
+        "machine": "e0ad28eb-552d-4838-a90e-5f7cc936f0b0",
+        "state": "stopped",
+        "step": "stop"
+      }
+    ],
+    "falha": "O jailer ARM64 encontrou sys/devices/system/cpu/cpu0/cache/index0/level da inicialização anterior (EEXIST).",
+    "estado_apos_a_falha": "Primeira microVM parada, workspace preservado."
+  },
+  "execucao_corrigida": [
+    {
+      "agent": "e0ad28eb-552d-4838-a90e-5f7cc936f0b0",
+      "outerBootId": "04554967-8f0c-45ef-9f20-9225b641c240",
+      "path": "proof-3dc5014d704d4d0f866fa0f9c9080e2c.txt",
+      "peer": "5cb03883-5044-4e10-97bf-190245854e9e",
+      "socket": "/run/firecracker-lab/worker.sock",
+      "step": "start"
+    },
+    {
+      "agentId": "e0ad28eb-552d-4838-a90e-5f7cc936f0b0",
+      "bootId": "e4d4fcee-3863-48ac-a164-e30d29a1b758",
+      "generation": "83215161-d7fd-41de-9718-8492c8243e7d",
+      "memoryMiB": 256,
+      "state": "ready",
+      "step": "ensure",
+      "vcpu": 1,
+      "workspaceMiB": 256
+    },
+    {
+      "agent": "e0ad28eb-552d-4838-a90e-5f7cc936f0b0",
+      "path": "proof-3f62fe93ee4342fe83067c61d99c7213.txt",
+      "sha256": "c4582cd0164ec2761f71bcf6f31aa4985ad302344431333175847fef6d6de4e3",
+      "step": "recovered-prior-workspace"
+    },
+    {
+      "machine": "e0ad28eb-552d-4838-a90e-5f7cc936f0b0",
+      "sha256": "fbd83516f02024e4c99c56d6359d2c22419b014f3e27b9076a59264923f14a04",
+      "step": "guest-response"
+    },
+    {
+      "agentId": "e0ad28eb-552d-4838-a90e-5f7cc936f0b0",
+      "bootId": "ab4a6c13-006d-4908-b162-22799a8ddd4a",
+      "generation": "3d6e2215-3fb7-49ce-be2c-460cf730b64d",
+      "memoryMiB": 256,
+      "state": "ready",
+      "step": "restart",
+      "vcpu": 1,
+      "workspaceMiB": 256
+    },
+    {
+      "agent": "e0ad28eb-552d-4838-a90e-5f7cc936f0b0",
+      "newBootId": "ab4a6c13-006d-4908-b162-22799a8ddd4a",
+      "newGeneration": "3d6e2215-3fb7-49ce-be2c-460cf730b64d",
+      "originalBootId": "e4d4fcee-3863-48ac-a164-e30d29a1b758",
+      "originalGeneration": "83215161-d7fd-41de-9718-8492c8243e7d",
+      "restartReplay": true,
+      "sha256": "fbd83516f02024e4c99c56d6359d2c22419b014f3e27b9076a59264923f14a04",
+      "step": "workspace-reopened"
+    },
+    {
+      "agentId": "5cb03883-5044-4e10-97bf-190245854e9e",
+      "bootId": "bf35e9b5-f845-4d9f-94fd-9612c8e62d11",
+      "generation": "9a26de1b-7cdf-4669-9b48-7c5dffa0240d",
+      "memoryMiB": 256,
+      "state": "ready",
+      "step": "ensure",
+      "vcpu": 1,
+      "workspaceMiB": 256
+    },
+    {
+      "agent": "e0ad28eb-552d-4838-a90e-5f7cc936f0b0",
+      "agentSha256": "fbd83516f02024e4c99c56d6359d2c22419b014f3e27b9076a59264923f14a04",
+      "path": "proof-3dc5014d704d4d0f866fa0f9c9080e2c.txt",
+      "peer": "5cb03883-5044-4e10-97bf-190245854e9e",
+      "peerSha256": "a696ecfd6a7a00610ef70ca098936c7a2d0db6820cdf5e27266d62a2e062c8c9",
+      "step": "separate-workspaces"
+    },
+    {
+      "machine": "5cb03883-5044-4e10-97bf-190245854e9e",
+      "state": "stopped",
+      "step": "stop"
+    },
+    {
+      "machine": "e0ad28eb-552d-4838-a90e-5f7cc936f0b0",
+      "state": "stopped",
+      "step": "stop"
+    },
+    {
+      "disks": "retained by worker stop",
+      "step": "passed"
+    }
+  ],
+  "limpeza_verificada_no_ubuntu": [
+    {
+      "agent": "e0ad28eb-552d-4838-a90e-5f7cc936f0b0",
+      "state": "stopped",
+      "pid": null,
+      "cgroupPopulated": false,
+      "workspaceBytes": 268435456,
+      "workspaceDevice": 64769,
+      "workspaceInode": 262440,
+      "workspaceUid": 300001
+    },
+    {
+      "agent": "5cb03883-5044-4e10-97bf-190245854e9e",
+      "state": "stopped",
+      "pid": null,
+      "cgroupPopulated": false,
+      "workspaceBytes": 268435456,
+      "workspaceDevice": 64769,
+      "workspaceInode": 263073,
+      "workspaceUid": 300002
+    }
+  ],
+  "escopo": {
+    "instalador_paralelo": "permanece restrito a x86_64 nesta revisão",
+    "x86_64": "regressões locais e verificação dos artefatos selecionados; sem execução de VM x86_64",
+    "servidor_compartilhado": "sem acesso",
+    "integracao_matrix_pi": "fora do ensaio"
+  }
+}
