@@ -482,7 +482,9 @@ def confirm_controller_stopped(unit):
 
 def check_real_host(layout):
     problems = []
-    if platform.machine() != 'x86_64':
+    if platform.machine() == 'aarch64':
+        problems.append('parallel installations require x86_64; use install-lab.sh for a fresh ARM64 lab')
+    elif platform.machine() != 'x86_64':
         problems.append('not x86_64')
     if not Path('/dev/kvm').exists() or not stat.S_ISCHR(os.stat('/dev/kvm').st_mode):
         problems.append('/dev/kvm missing')

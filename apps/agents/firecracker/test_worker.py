@@ -220,6 +220,93 @@ class JailDeviceTests(unittest.TestCase):
             worker.reset_jail_devices(self.root, self.cgroup)
         self.assertEqual({call.args[0] for call in unlink.call_args_list}, set(nodes))
 
+    def write_arm_cpu_info(self):
+        cpu = self.root / 'sys/devices/system/cpu/cpu0'
+        leaves = ['regs/identification/midr_el1', 'cache/index0/level', 'cache/index0/size',
+                  'cache/index1/type', 'cache/index1/number_of_sets', 'cache/index1/coherency_line_size',
+                  'cache/index1/shared_cpu_map']
+        files = [cpu / relative for relative in leaves]
+        for path in files:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('1\n')
+            path.chmod(0o600)
+        return files
+
+    def reset_arm_jail(self):
+        with patch('platform.machine', return_value='aarch64'):
+            worker.reset_jail_devices(self.root, self.cgroup)
+
+    def test_reset_allows_next_arm_jailer_to_create_its_cpu_files_and_keeps_workspace(self):
+        files = self.write_arm_cpu_info()
+        workspace = self.root / 'workspace.ext4'
+        workspace.write_bytes(b'persisted workspace')
+        inode = workspace.stat().st_ino
+        self.reset_arm_jail()
+        self.assertFalse(any(path.exists() for path in files))
+        self.assertEqual(workspace.stat().st_ino, inode)
+        self.assertEqual(workspace.read_bytes(), b'persisted workspace')
+        self.reset_arm_jail()
+
+    def test_live_cgroup_preserves_arm_cpu_files(self):
+        files = self.write_arm_cpu_info()
+        # The leaf can be empty while a descendant still owns a VMM.
+        (self.cgroup / 'cgroup.events').write_text('populated 1\nfrozen 0\n')
+        with self.assertRaisesRegex(ValueError, 'machine_still_running'):
+            self.reset_arm_jail()
+        self.assertTrue(all(path.read_text() == '1\n' for path in files))
+
+    def test_cpu_info_symlink_refuses_cleanup_before_any_valid_files_are_removed(self):
+        files = self.write_arm_cpu_info()
+        leaf = files[-1]
+        leaf.unlink()
+        leaf.symlink_to('absent')
+        with self.assertRaisesRegex(ValueError, 'unexpected_jail_metadata'):
+            self.reset_arm_jail()
+        self.assertTrue(leaf.is_symlink())
+        self.assertTrue(all(path.is_file() for path in files[:-1]))
+
+    def test_directory_in_place_of_metadata_is_preserved(self):
+        files = self.write_arm_cpu_info()
+        leaf = files[0]
+        leaf.unlink()
+        leaf.mkdir()
+        with self.assertRaisesRegex(ValueError, 'unexpected_jail_metadata'):
+            self.reset_arm_jail()
+        self.assertTrue(leaf.is_dir())
+        self.assertTrue(all(path.is_file() for path in files[1:]))
+
+    def test_x86_64_skips_arm_metadata(self):
+        files = self.write_arm_cpu_info()
+        with patch('platform.machine', return_value='x86_64'):
+            worker.reset_jail_devices(self.root, self.cgroup)
+        self.assertTrue(all(path.is_file() for path in files))
+
+    def test_optional_userfaultfd_requires_matching_dynamic_minor(self):
+        device = self.root / 'dev/userfaultfd'
+        original_lstat, original_read = Path.lstat, Path.read_text
+
+        def read(path, *args, **kwargs):
+            if path == Path('/proc/misc'):
+                return '  1 psaux\n257 userfaultfd\n'
+            return original_read(path, *args, **kwargs)
+
+        for minor in (257, 258):
+            with self.subTest(minor=minor):
+                def lstat(path):
+                    if path == device:
+                        return SimpleNamespace(st_mode=stat.S_IFCHR | 0o600, st_rdev=os.makedev(10, minor))
+                    return original_lstat(path)
+
+                with patch.object(Path, 'lstat', lstat), patch.object(Path, 'read_text', read), \
+                        patch.object(Path, 'unlink', autospec=True) as unlink:
+                    if minor == 257:
+                        self.reset_arm_jail()
+                        unlink.assert_called_once_with(device)
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'unexpected_jail_device'):
+                            self.reset_arm_jail()
+                        unlink.assert_not_called()
+
 
 if __name__ == '__main__':
     unittest.main()

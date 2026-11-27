@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import secrets
 import signal
 import socket
@@ -53,24 +54,62 @@ def identity(value):
     return value
 
 
+def jail_entry(root, relative, error):
+    path = root / relative
+    # This jail is stopped and the worker serializes launches. Never follow a
+    # link in a generated sysfs or device path during the privileged reset.
+    for parent in reversed(relative.parents):
+        if (root / parent).is_symlink():
+            raise ValueError(error)
+    try:
+        return path.lstat()
+    except FileNotFoundError:
+        return None
+
+
 def reset_jail_devices(root, cgroup):
-    # Jailer creates these nodes exclusively, so a stopped jail needs fresh ones.
+    # The 1.18 jailer creates device nodes and ARM CPU metadata exclusively.
+    # Validate the complete set before removing anything from a stopped jail.
     processes = cgroup / 'cgroup.procs'
-    if processes.exists() and processes.read_text().strip():
+    events = cgroup / 'cgroup.events'
+    if ((processes.exists() and processes.read_text().strip())
+            or (events.exists() and 'populated 1' in events.read_text().splitlines())):
         raise ValueError('machine_still_running')
-    devices = [('dev/net/tun', 10, 200), ('dev/kvm', 10, 232), ('dev/urandom', 1, 9)]
     present = []
-    for relative, major, minor in devices:
-        path = root / relative
-        if any(parent.is_symlink() for parent in (root / 'dev', root / 'dev/net')):
-            raise ValueError('unexpected_jail_device')
-        try:
-            info = path.lstat()
-        except FileNotFoundError:
+    devices = {'net/tun': (10, 200), 'kvm': (10, 232), 'urandom': (1, 9),
+               'userfaultfd': None, 'nitro_enclaves': None}
+    for name, numbers in devices.items():
+        relative = Path('dev') / name
+        info = jail_entry(root, relative, 'unexpected_jail_device')
+        if info is None:
             continue
-        if not stat.S_ISCHR(info.st_mode) or info.st_rdev != os.makedev(major, minor):
+        if not stat.S_ISCHR(info.st_mode):
             raise ValueError('unexpected_jail_device')
-        present.append(path)
+        if numbers is None:
+            # Misc-device minors are assigned by the kernel when it registers
+            # each device. Use the same mapping the jailer uses.
+            matches = [fields[0] for line in Path('/proc/misc').read_text().splitlines()
+                       if len(fields := line.split()) == 2 and fields[1] == name]
+            if len(matches) != 1 or not matches[0].isdigit():
+                raise ValueError('unexpected_jail_device')
+            numbers = (10, int(matches[0]))
+        if info.st_rdev != os.makedev(*numbers):
+            raise ValueError('unexpected_jail_device')
+        present.append(root / relative)
+    if platform.machine() == 'aarch64':
+        cpu = Path('sys/devices/system/cpu/cpu0')
+        fields = ('size', 'level', 'type', 'shared_cpu_map', 'coherency_line_size', 'number_of_sets')
+        metadata = [cpu / 'cache' / f'index{index}' / field for index in range(8) for field in fields]
+        metadata.append(cpu / 'regs/identification/midr_el1')
+        owner = root.lstat()
+        for relative in metadata:
+            info = jail_entry(root, relative, 'unexpected_jail_metadata')
+            if info is None:
+                continue
+            if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600
+                    or info.st_nlink != 1 or (info.st_uid, info.st_gid) != (owner.st_uid, owner.st_gid)):
+                raise ValueError('unexpected_jail_metadata')
+            present.append(root / relative)
     for path in present:
         path.unlink()
 

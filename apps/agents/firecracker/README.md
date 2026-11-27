@@ -20,7 +20,7 @@ Ao parar, o worker pede sincronização ao guest e encerra o VMM. O boot seguint
 
 ## Instalação no laboratório
 
-`install-lab.sh` deve ser executado manualmente como root no Linux x86_64 autorizado. Ele instala o par oficial Firecracker/jailer 1.18.0, confere o SHA-256 publicado da distribuição e obtém o kernel 6.1.188 do artefato CI oficial datado de 05/11/2026. O guest é construído a partir de Alpine 3.23.2 com Python. Os hashes de kernel e rootfs resultantes são registrados em `assets.sha256`. O script recusa substituir ativos de uma instalação já inicializada.
+Execute `install-lab.sh` como root no Linux de laboratório com KVM, na arquitetura x86_64 ou aarch64. No Mac, execute o instalador dentro da VM Linux do UTM. O script seleciona o pacote oficial Firecracker/jailer 1.18.0 e o kernel 6.1.188 da arquitetura local e confere os dois SHA-256 antes da instalação. O Docker constrói o guest Alpine 3.23.2 para a mesma arquitetura. O instalador verifica os formatos dos binários, do kernel e do Python do guest e registra os hashes dos quatro ativos em `assets.sha256`. Ele recusa substituir ativos de uma instalação já inicializada. Nesta revisão, o instalador de instâncias paralelas `lab_instance.py` permanece restrito a x86_64.
 
 O serviço host fica em `firecracker-lab.service`. Seu código e ativos ficam em `/opt/firecracker-lab`, o estado em `/var/lib/firecracker-lab` e o socket em `/run/firecracker-lab/worker.sock`. A instalação cria apenas o cgroup próprio do laboratório. Não configura interfaces, rotas, firewall ou serviços do restante do host. A ativação do serviço root no servidor compartilhado exige autorização explícita.
 
