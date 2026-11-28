@@ -7,6 +7,7 @@ Please see LICENSE in the repository root for full details.
 
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels, type Models, type ModelsDeferredFetchOptions } from "@earendil-works/pi-ai/models";
+import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-codex";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import { AssistantEntry, createRegistry, Harness } from "@earendil-works/pi-durable";
@@ -22,6 +23,21 @@ export function createInstallationModels(env: NodeJS.ProcessEnv = process.env): 
     provider: string;
 } {
     const provider = env.PI_PROVIDER ?? "openai";
+    if (provider === "anthropic") {
+        const key = env.ANTHROPIC_API_KEY;
+        // Pi 1.5.2 treats the OAuth marker anywhere in a key as a subscription credential.
+        if (typeof key !== "string" || !/^sk-ant-api[0-9]+-[A-Za-z0-9_-]+$/.test(key) || key.includes("sk-ant-oat")) {
+            throw new Error("ANTHROPIC_API_KEY must be an Anthropic API key");
+        }
+        const models = createModels({
+            authContext: {
+                env: (name) => Promise.resolve(name === "ANTHROPIC_API_KEY" ? key : undefined),
+                fileExists: () => Promise.resolve(false),
+            },
+        });
+        models.setProvider(anthropicProvider());
+        return { models, provider };
+    }
     if (provider !== "openai" && provider !== "openai-codex") throw new Error("model_provider_not_supported");
     if (provider === "openai" ? !env.OPENAI_API_KEY : !env.PI_CODEX_ACCESS_FILE)
         throw new Error("model_not_configured");
@@ -85,7 +101,7 @@ export class PiConversation {
         if (authorize) guardRoomModels(models, authorize);
         const harness = await Harness.open(await openNodeSqliteStorage(path), { models, registry }, BACKGROUND_CONTEXT);
         try {
-            await harness.root(BACKGROUND_CONTEXT, {
+            const root = await harness.root(BACKGROUND_CONTEXT, {
                 agent: {
                     model: { provider, modelId },
                     instructions:
@@ -96,6 +112,13 @@ export class PiConversation {
                     maxTurns: workspace ? 8 : 4,
                 },
             });
+            // root() uses its options only when creating the conversation. Never silently move private history.
+            if (provider === "anthropic") {
+                const saved = (await root.agent(BACKGROUND_CONTEXT)).model;
+                if (saved?.provider !== provider || saved.modelId !== modelId) {
+                    throw new Error("model_mismatch_existing_conversation");
+                }
+            }
             await authorize?.();
             harness.resume();
             return new PiConversation(harness, authorize);

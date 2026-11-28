@@ -4,7 +4,7 @@ Primeira fatia da [direção do Element Agents](https://github.com/fmercurio/cla
 
 O menu **Criar agente** abre um formulário de nome e descrição. O serviço autentica o dono pela sessão Matrix, provisiona um usuário de bot e uma DM privada criptografada, abre uma conversa Pi Durable e devolve a sala. O Element entra na sala e registra a DM. Novas mensagens do dono são admitidas em uma fila persistente, processadas pelo Pi e respondidas com transação Matrix estável.
 
-A revisão inicial usa Pi Durable 1.5.2, os providers `openai` (API key) e `openai-codex` (token de acesso), com o modelo da variável `PI_MODEL`. As ferramentas de shell e arquivos pertencem à fatia Firecracker posterior. O estado Pi, a identidade Matrix e as credenciais ficam no serviço.
+A revisão inicial usa Pi Durable 1.5.2, os providers `openai` e `anthropic` (chave de API) e `openai-codex` (token de acesso), com o modelo da variável `PI_MODEL`. As ferramentas de shell e arquivos pertencem à fatia Firecracker posterior. O estado Pi, a identidade Matrix e as credenciais ficam no serviço.
 
 ## Executar o serviço
 
@@ -16,8 +16,9 @@ Usar Node 22.19 ou superior e as dependências do workspace instaladas. Configur
 | `MATRIX_SERVER_NAME`           | Domínio dos IDs Matrix desse servidor.                                                     |
 | `MATRIX_ADMIN_TOKEN`           | Credencial de provisionamento de usuários do Synapse, restrita ao backend.                 |
 | `ELEMENT_AGENTS_ALLOWED_USERS` | MXIDs autorizados a criar agentes, separados por vírgula.                                  |
-| `PI_PROVIDER`                  | `openai` (padrão) ou `openai-codex`.                                                       |
+| `PI_PROVIDER`                  | `openai` (padrão do código), `openai-codex` ou `anthropic`.                                |
 | `OPENAI_API_KEY`               | Credencial para o provider `openai`.                                                       |
+| `ANTHROPIC_API_KEY`            | Chave da API Anthropic, somente para o backend.                                            |
 | `PI_CODEX_ACCESS_FILE`         | Caminho de arquivo privado com `access` e `expires` em milissegundos, para `openai-codex`. |
 | `PI_MODEL`                     | ID do modelo no catálogo Pi fixado.                                                        |
 | `ELEMENT_AGENTS_STATE_DIR`     | Diretório privado persistente, padrão `./state`.                                           |
@@ -26,6 +27,10 @@ Usar Node 22.19 ou superior e as dependências do workspace instaladas. Configur
 ```sh
 pnpm --filter @voltdatalab/element-agents start
 ```
+
+Para usar Anthropic, definir `PI_PROVIDER=anthropic` e, por exemplo, `PI_MODEL=claude-sonnet-4-6`. Injetar `ANTHROPIC_API_KEY` no ambiente privado do processo `agents` (no Compose, repassar a variável ao serviço por um override privado). Não colocar a chave no Element, no repositório ou nos logs. Tokens de assinatura Pro/Max, Bearer, OAuth e federação não são alternativas à chave. A instalação Codex continua selecionando `openai-codex` explicitamente.
+
+A mudança não migra DMs existentes: o Pi guarda o par provider/modelo na raiz de cada conversa SQLite. Ao selecionar Anthropic, uma conversa nova usa o par configurado; uma existente só reabre se o par persistido coincidir. Em caso de incompatibilidade, a abertura falha com `model_mismatch_existing_conversation` antes de retomar tarefas. Para voltar a atender a DM antiga, restaurar a configuração anterior; não apagar o banco nem recriar o dispositivo Matrix.
 
 O diretório de estado usa permissões privadas e lock com heartbeat para um único processo escritor. Ao reiniciar, o serviço recupera cadastros, credenciais dos dispositivos, salas, conversas Pi e mensagens pendentes. Uma requisição de criação repetida conserva sua chave e seu corpo. O navegador guarda esse rascunho por usuário na sessão da aba até conseguir abrir a DM.
 
