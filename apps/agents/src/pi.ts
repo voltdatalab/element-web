@@ -14,7 +14,8 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { createMachineTools } from "./machineTools.ts";
 import type { FirecrackerMachine } from "./FirecrackerMachine.ts";
 import type { MachineArtifact } from "./MachineArtifact.ts";
-import { CodexAccessCredentials } from "./CodexAccessCredentials.ts";
+import { ServiceCodexCredentials } from "./ServiceCodexCredentials.ts";
+import { refreshServiceCodex } from "./codexRefresh.ts";
 
 /** Resolve only the installation's explicitly selected provider and private credentials. */
 export function createInstallationModels(env: NodeJS.ProcessEnv = process.env): {
@@ -23,13 +24,20 @@ export function createInstallationModels(env: NodeJS.ProcessEnv = process.env): 
 } {
     const provider = env.PI_PROVIDER ?? "openai";
     if (provider !== "openai" && provider !== "openai-codex") throw new Error("model_provider_not_supported");
-    if (provider === "openai" ? !env.OPENAI_API_KEY : !env.PI_CODEX_ACCESS_FILE)
-        throw new Error("model_not_configured");
+    if (provider === "openai" && !env.OPENAI_API_KEY) throw new Error("model_not_configured");
     const models = createModels({
-        credentials: provider === "openai-codex" ? new CodexAccessCredentials(env.PI_CODEX_ACCESS_FILE!) : undefined,
+        credentials: provider === "openai-codex" ? ServiceCodexCredentials.fromEnv(env) : undefined,
         authContext: { env: (name) => Promise.resolve(env[name]), fileExists: () => Promise.resolve(false) },
     });
-    models.setProvider(provider === "openai-codex" ? openaiCodexProvider() : openaiProvider());
+    if (provider === "openai-codex") {
+        const codex = openaiCodexProvider();
+        models.setProvider({
+            ...codex,
+            auth: { ...codex.auth, oauth: { ...codex.auth.oauth!, refresh: refreshServiceCodex } },
+        });
+    } else {
+        models.setProvider(openaiProvider());
+    }
     return { models, provider };
 }
 

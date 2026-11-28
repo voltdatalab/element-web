@@ -11,6 +11,8 @@ RUN pnpm --filter @voltdatalab/element-agents install --prod --frozen-lockfile -
 COPY apps/agents/src ./apps/agents/src
 RUN mkdir /data && chown node:node /data
 USER node
+# Exercise the inherited directory descriptor used by the credential store.
+RUN cd /data && /usr/bin/flock -xn 3 3<.
 ENV ELEMENT_AGENTS_DEFAULT_STATE_DIR=/data HOST=0.0.0.0 PORT=8787
 EXPOSE 8787
 CMD ["node", "apps/agents/src/server.ts"]

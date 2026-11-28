@@ -42,9 +42,32 @@ docker compose up -d synapse
 
 Criar o usuário de laboratório pelo `register_new_matrix_user` do Synapse e obter sua credencial administrativa para `MATRIX_ADMIN_TOKEN`. Guardar as variáveis acima em `.env` local, protegido, e então executar `docker compose up -d --build agents`. O admin token pertence somente a este homeserver de laboratório. As portas de loopback podem ser acessadas por túnel SSH.
 
-Para o provider Codex no laboratório, colocar uma cópia autorizada apenas do token de acesso em `/data/codex-access.json`, no volume privado do serviço, com modo `0600` e dono do processo. Definir `PI_PROVIDER=openai-codex`, `PI_CODEX_ACCESS_FILE=/data/codex-access.json` e o `PI_MODEL` existente na instalação. O arquivo tem formato `{"access":"<token>","expires":<epoch em milissegundos>}`. O serviço relê o arquivo a cada resolução de autenticação e recusa tokens a menos de cinco minutos da expiração. A renovação fica com o dono da credencial. O laboratório não recebe refresh token e não altera o perfil Hermes. Uma nova cópia de acesso deve ser provisionada após a renovação da origem.
+No modo legado (antes do primeiro login próprio da API), colocar uma cópia autorizada apenas do token de acesso em `/data/codex-access.json`, no volume privado do serviço, com modo `0600` e dono do processo. Definir `PI_PROVIDER=openai-codex`, `PI_CODEX_ACCESS_FILE=/data/codex-access.json` e o `PI_MODEL` existente na instalação. O arquivo tem formato `{"access":"<token>","expires":<epoch em milissegundos>}`. O serviço relê o arquivo a cada resolução de autenticação e recusa tokens a menos de cinco minutos da expiração. A renovação fica com o dono da credencial. O laboratório não recebe refresh token e não altera o perfil Hermes. Uma nova cópia de acesso deve ser provisionada após a renovação da origem.
 
 O arquivo `element.config.example.json` configura o cliente para esse laboratório. O serviço web em desenvolvimento pode usar `ELEMENT_AGENTS_URL=http://127.0.0.1:18787`. Para validar o produto, criar o agente pela interface, enviar uma mensagem na DM e reiniciar o serviço, verificando a continuidade da conversa e da mesma sala.
+
+## Login Codex da API no CapRover
+
+Procedimento operacional para Felippe, **somente após autorização de deploy**. Os testes offline abaixo não fazem login nem demonstram que a conta consegue usar o modelo.
+
+1. No CapRover, identifique **apenas a aplicação da API `element-agents`**. Antes de alterar a aplicação, registre a imagem atual `img-captain-element-agents:1` **e confira o ID imutável no host**. Preserve essa imagem, os mounts, a configuração anterior e o arquivo de acesso legado privado. Não copie o conteúdo das credenciais. Não publique o frontend, Synapse ou worker; mantenha uma única réplica escritora no mesmo volume `/data`, sem sobreposição durante a troca de imagem.
+2. Implante a imagem da API revisada, construída com `apps/agents/Dockerfile` a partir da raiz. Mantenha o `PI_MODEL` atual e `PI_PROVIDER=openai-codex`. Defina `PI_CODEX_OAUTH_FILE=/data/codex-service/oauth.json` no ambiente da API. Esse caminho é exclusivo do serviço, em diretório privado do usuário `node` e distinto de `PI_CODEX_ACCESS_FILE`. Não substitua o arquivo legado: ele mantém a compatibilidade antes do primeiro login e permite voltar à imagem anterior enquanto o acesso legado for válido. Não monte diretórios do Hermes.
+3. **Felippe, em seu próprio TTY privado, sem gravação**, selecione o container ativo da API revisada. Não use console compartilhado, executor de agente, CI, `tee`, redirecionamentos, debug HTTP, tracing ou telemetria. No host autorizado, substitua `CONTAINER_DA_API` pelo identificador verificado e execute:
+
+    ```sh
+    docker exec -it --user node --workdir /app CONTAINER_DA_API \
+        env -i PATH=/usr/local/bin:/usr/bin:/bin PI_PROVIDER=openai-codex \
+        PI_CODEX_OAUTH_FILE=/data/codex-service/oauth.json node apps/agents/src/codex-device-login.ts
+    ```
+
+    A CLI apresenta somente `https://auth.openai.com/codex/device` e o código. Abra pessoalmente esse endereço e confirme a conta destinada ao serviço. Não envie código, URL de sessão, captura de tela ou tokens por chat. A CLI usa o device flow nativo do Pi, não abre servidor de callback e não consulta credenciais Hermes. Entrega os tokens diretamente ao store do serviço. A saída de sucesso é o status `0`, sem recibo com segredos. Em caso de falha ou expiração (limite de 15 minutos; 30 segundos por requisição), confira o status, o TTY e a configuração sem exibir arquivos; inicie um novo login privado se necessário.
+
+4. Após o login, abra **duas DMs privadas e criptografadas já existentes**, uma de cada agente alvo. Em cada DM, envie um desafio sintético distinto e confirme a resposta do bot correto com o resultado solicitado. A mensagem fixa de falha não conta. Não crie agentes ou salas; não envie os desafios em sala compartilhada. Registre somente imagem e resultado por DM, sem diálogo nem identificação privada.
+5. Se houver regressão, interrompa a nova réplica, restaure no CapRover a imagem anterior pelo ID conferido e as variáveis/mounts anteriores da **API apenas**. Preserve `/data` e o novo arquivo privado separado; o binário antigo usa `PI_CODEX_ACCESS_FILE`, não o refresh token. Se o acesso legado expirou, voltar à imagem não restabelece por si só o modelo. Não reverta bancos ou identidades. Confirme uma só réplica e repita o teste nas duas DMs.
+
+O primeiro login prepara a credencial antes de criar o marcador permanente `/data/codex-service.initialized`. Uma falha de escrita antes dessa confirmação mantém o acesso legado; depois dela, a API retoma uma ativação interrompida e nunca usa o legado para contornar perda ou revogação. Preserve o marcador junto com o volume; não edite arquivos `.pending` manualmente. A renovação usa o Pi nativo em um worker dedicado, com POST restrito ao endpoint de tokens e sem seguir redirecionamentos. O Dockerfile verifica a trava `/usr/bin/flock` como usuário `node` durante a construção.
+
+Testes offline do login e da renovação (sem TTY, rede ou credenciais reais): `cd apps/agents && node --test src/codex-device-login.test.ts src/ServiceCodexCredentials.test.ts`.
 
 ## Verificação
 

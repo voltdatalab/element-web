@@ -60,6 +60,7 @@ void test("selects Codex explicitly and resolves only the lab access credential"
         const { models, provider } = createInstallationModels({
             PI_PROVIDER: "openai-codex",
             PI_CODEX_ACCESS_FILE: file,
+            PI_CODEX_OAUTH_FILE: path.join(dir, "service", "oauth.json"),
             OPENAI_API_KEY: "must-not-use-this-provider",
         });
         assert.equal(provider, "openai-codex");
@@ -93,9 +94,10 @@ void test("keeps API-key support and rejects missing or unknown provider configu
     assert.equal(provider, "openai");
     assert.equal((await models.getAuth(provider))?.auth.apiKey, "test-only-api-key");
     assert.throws(() => createInstallationModels({}), /model_not_configured/);
-    assert.throws(
-        () => createInstallationModels({ PI_PROVIDER: "openai-codex", OPENAI_API_KEY: "wrong" }),
-        /model_not_configured/,
+    // Selecting Codex configures its default private paths, not the ambient OpenAI API key.
+    assert.equal(
+        createInstallationModels({ PI_PROVIDER: "openai-codex", OPENAI_API_KEY: "wrong" }).provider,
+        "openai-codex",
     );
     assert.throws(() => createInstallationModels({ PI_PROVIDER: "unknown" }), /model_provider_not_supported/);
 });
