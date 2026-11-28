@@ -12,7 +12,7 @@ import { lock } from "proper-lockfile";
 import MatrixBotSdk from "matrix-bot-sdk";
 import { AgentStore } from "./store.ts";
 import { AgentManager } from "./matrix.ts";
-import { createInstallationModels } from "./pi.ts";
+import { PiConversation } from "./pi.ts";
 
 /** Parse a bounded agent creation body without trusting owner identity from the browser. */
 export async function readCreation(
@@ -129,7 +129,9 @@ export async function main(): Promise<void> {
     const model = process.env.PI_MODEL;
     const { allowed, stateDir } = agentEnvironment();
     if (!homeserver || !serverName || !adminToken || !model || !allowed.size) throw new Error("service_not_configured");
-    createInstallationModels();
+    const { provider, models } = PiConversation.installationModels();
+    if (!models.getModel(provider, model)) throw new Error("model_not_supported");
+    if (!(await models.getAuth(provider))) throw new Error("model_not_configured");
     await mkdir(stateDir, { recursive: true, mode: 0o700 });
     await chmod(stateDir, 0o700);
     const release = await lock(stateDir, {
@@ -138,7 +140,14 @@ export async function main(): Promise<void> {
         stale: 10_000,
     });
     const store = new AgentStore(path.join(stateDir, "agents.sqlite"));
-    const manager = new AgentManager({ homeserver, serverName, adminToken, model, stateDir }, store);
+    let manager: AgentManager;
+    try {
+        manager = new AgentManager({ homeserver, serverName, adminToken, model, stateDir, provider }, store);
+    } catch (error) {
+        store.close();
+        await release();
+        throw error;
+    }
     const server = createAgentHttpServer(manager, allowed, serverName);
     server.requestTimeout = 30_000;
     server.listen(Number(process.env.PORT ?? 8787), process.env.HOST ?? "127.0.0.1");
@@ -164,7 +173,20 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(import.met
             typeof candidate === "string" && /^[A-Z0-9_]{1,40}$/.test(candidate)
                 ? candidate
                 : "configuration_or_runtime";
-        console.error("Agent service startup failed", code);
+        const reason =
+            error instanceof Error &&
+            [
+                "provider_transition_busy",
+                "provider_transition_requires_original",
+                "provider_transition_unsupported",
+                "provider_context_invalid",
+                "codex_root_continuity",
+                "anthropic_root_continuity",
+                "model_mismatch_existing_conversation",
+            ].includes(error.message)
+                ? error.message
+                : code;
+        console.error("Agent service startup failed", reason);
         process.exitCode = 1;
     });
 }

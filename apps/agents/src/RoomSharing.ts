@@ -45,7 +45,7 @@ export class RoomSharing {
         agent: Agent,
         bot: MatrixClient,
         store: AgentStore,
-        config: { serverName: string; stateDir: string; model: string },
+        config: { serverName: string; stateDir: string; model: string; provider?: string },
         open?: OpenConversation,
     ) {
         this.agent = agent;
@@ -56,11 +56,19 @@ export class RoomSharing {
         this.open =
             open ??
             ((file, authorize) =>
-                PiConversation.open(file, agent.name, agent.description, config.model, undefined, authorize));
+                PiConversation.open(
+                    file,
+                    agent.name,
+                    agent.description,
+                    config.model,
+                    undefined,
+                    authorize,
+                    config.provider,
+                ));
     }
 
     /** Call only from room.decrypted_event, synchronously before the SDK commits its sync token. */
-    public receive(roomId: string, event: SharedMessage): void {
+    public receive(roomId: string, event: SharedMessage, allowInput = true): void {
         if (
             this.closing ||
             event.content.msgtype !== "m.text" ||
@@ -76,11 +84,12 @@ export class RoomSharing {
             event.content.body.startsWith("!clawdia")
         ) {
             const command = this.parseControl(event.content.body);
+            if (!allowInput && command.kind !== "revoke") return;
             this.store.roomControl(this.agent.id, event.event_id, command.room, command.kind);
             this.abortInvalidConversations();
             return;
         }
-        if (event.content.body.startsWith("!clawdia")) return;
+        if (!allowInput || event.content.body.startsWith("!clawdia")) return;
         const grant = this.store.grant(this.agent.id, roomId);
         if (grant?.state === "checking") this.store.ignoreRoomEvents(this.agent.id, [event.event_id]);
         if (this.store.roomEventIgnored(this.agent.id, event.event_id)) return;
@@ -298,16 +307,21 @@ export class RoomSharing {
         return `/_matrix/client/v3/rooms/${encodeURIComponent(room)}/send/m.room.encrypted/${transaction}`;
     }
 
+    /** Locate the same revision for validation and execution. */
+    public static rootPath(folder: string, grant: RoomGrant): string {
+        return path.join(
+            folder,
+            createHash("sha256").update(grant.room_id).digest("hex"),
+            String(grant.revision),
+            "pi.sqlite",
+        );
+    }
+
     private async conversation(grant: RoomGrant): Promise<SharedConversation> {
         const key = grant.room_id + ":" + grant.revision;
         let entry = this.conversations.get(key);
         if (!entry) {
-            const file = path.join(
-                this.folder,
-                createHash("sha256").update(grant.room_id).digest("hex"),
-                String(grant.revision),
-                "pi.sqlite",
-            );
+            const file = RoomSharing.rootPath(this.folder, grant);
             const value = (async () => {
                 await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
                 await this.authorize(grant);

@@ -10,6 +10,13 @@ import { randomUUID } from "node:crypto";
 import type { MachineArtifact } from "./MachineArtifact.ts";
 import type { RoomGrant, RoomTurn, RoomControl } from "./roomSharingTypes.ts";
 
+type ValidateRoots = (selection: {
+    epoch: string;
+    fresh: boolean;
+    departingCodex: boolean;
+    requireCodexOrigin: boolean;
+}) => void;
+
 /** Persisted provisioning operation. Secrets are confined to the private service state directory. */
 export interface Agent {
     id: string;
@@ -31,6 +38,18 @@ export class AgentStore {
         this.database = new DatabaseSync(path);
         this.database.exec(`
             PRAGMA journal_mode = WAL;
+            CREATE TABLE IF NOT EXISTS provider_context (
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1), provider TEXT NOT NULL,
+                legacy TEXT NOT NULL, epoch TEXT NOT NULL, cutoff INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS anthropic_roots (
+                agent_id TEXT NOT NULL, epoch TEXT NOT NULL, session_id TEXT NOT NULL, PRIMARY KEY(agent_id,epoch)
+            );
+            CREATE TABLE IF NOT EXISTS codex_roots (agent_id TEXT PRIMARY KEY, session_id TEXT);
+            CREATE TABLE IF NOT EXISTS codex_departure (singleton INTEGER PRIMARY KEY CHECK(singleton=1), epoch TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS provider_sync (
+                agent_id TEXT PRIMARY KEY, epoch TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS agents (
                 id TEXT PRIMARY KEY, owner TEXT NOT NULL, request_key TEXT NOT NULL,
                 name TEXT NOT NULL, description TEXT NOT NULL, status TEXT NOT NULL,
@@ -65,6 +84,141 @@ export class AgentStore {
                 state TEXT NOT NULL DEFAULT 'pending', encrypted_json TEXT, PRIMARY KEY(agent_id, event_id)
             );
         `);
+    }
+
+    /** Commit the departure receipt and provider binding together, under the service writer lock. */
+    public selectProvider(provider: string, validateRoots: ValidateRoots): { epoch: string; cutoff: number } {
+        this.database.exec("BEGIN IMMEDIATE");
+        try {
+            const binding = this.bindProvider(provider, validateRoots);
+            this.database.exec("COMMIT");
+            return binding;
+        } catch (error) {
+            this.database.exec("ROLLBACK");
+            throw error;
+        }
+    }
+
+    private bindProvider(provider: string, validateRoots: ValidateRoots): { epoch: string; cutoff: number } {
+        if (!["openai", "openai-codex", "anthropic"].includes(provider))
+            throw new Error("model_provider_not_supported");
+        const previous = this.database.prepare("SELECT * FROM provider_context WHERE singleton=1").get();
+        if (
+            previous &&
+            (!["openai", "openai-codex"].includes(String(previous.legacy)) ||
+                (previous.provider !== previous.legacy && previous.provider !== "anthropic") ||
+                typeof previous.cutoff !== "number" ||
+                !Number.isSafeInteger(previous.cutoff) ||
+                previous.cutoff < 0 ||
+                typeof previous.epoch !== "string" ||
+                !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(previous.epoch))
+        )
+            throw new Error("provider_context_invalid");
+        if (previous?.provider === provider) {
+            validateRoots({
+                epoch: String(previous.epoch),
+                fresh: false,
+                departingCodex: false,
+                requireCodexOrigin: provider === "openai-codex" && previous.cutoff !== 0,
+            });
+            return { epoch: String(previous.epoch), cutoff: Number(previous.cutoff) };
+        }
+        if (previous && provider !== "anthropic" && provider !== previous.legacy)
+            throw new Error("provider_transition_unsupported");
+        if (!previous && provider === "anthropic" && this.database.prepare("SELECT 1 FROM agents LIMIT 1").get()) {
+            throw new Error("provider_transition_requires_original");
+        }
+        if (
+            previous &&
+            this.database
+                .prepare(`SELECT 1 WHERE
+            EXISTS(SELECT 1 FROM messages WHERE delivered != 1) OR EXISTS(SELECT 1 FROM artifacts WHERE delivered != 1) OR
+            EXISTS(SELECT 1 FROM room_controls WHERE delivered NOT IN (1,-1)) OR
+            EXISTS(SELECT 1 FROM room_grants WHERE state NOT IN ('revoked','suspended')) OR
+            EXISTS(SELECT 1 FROM room_turns WHERE state NOT IN ('delivered','blocked'))`)
+                .get()
+        ) {
+            throw new Error("provider_transition_busy");
+        }
+        const epoch = randomUUID();
+        const departingCodex = previous?.provider === "openai-codex" && provider === "anthropic";
+        if (
+            previous?.provider === "anthropic" &&
+            previous.cutoff !== 0 &&
+            provider === "openai-codex" &&
+            this.database.prepare("SELECT epoch FROM codex_departure WHERE singleton=1").get()?.epoch !== previous.epoch
+        ) {
+            throw new Error("codex_root_continuity");
+        }
+        validateRoots({
+            epoch,
+            fresh: true,
+            departingCodex,
+            requireCodexOrigin:
+                (provider === "openai-codex" && previous?.provider === "anthropic") ||
+                (departingCodex && previous?.cutoff !== 0),
+        });
+        if (departingCodex) this.database.prepare("INSERT OR REPLACE INTO codex_departure VALUES (1,?)").run(epoch);
+        const cutoff = previous ? Date.now() : 0;
+        const legacy = String(previous?.legacy ?? (provider === "anthropic" ? "openai-codex" : provider));
+        this.database
+            .prepare("INSERT OR REPLACE INTO provider_context VALUES (1,?,?,?,?)")
+            .run(provider, legacy, epoch, cutoff);
+        return { epoch, cutoff };
+    }
+
+    /** An opened Codex root is no longer a never-provisioned DM, even if its file later disappears. */
+    public commissionCodex(id: string): void {
+        this.database.prepare("INSERT OR IGNORE INTO codex_roots(agent_id) VALUES (?)").run(id);
+    }
+
+    /** Pin the original Pi session on departure; never learn a replacement on return. */
+    public checkCodexRoot(
+        id: string,
+        root: { sessionId?: string } | undefined,
+        mode: "use" | "depart" | "return",
+    ): void {
+        const known = this.database.prepare("SELECT session_id FROM codex_roots WHERE agent_id=?").get(id);
+        // A rollback is not a legacy bootstrap. Never learn an origin from a populated destination.
+        if (mode === "return" && root && !known?.session_id) throw new Error("codex_root_continuity");
+        if ((known && !root) || (known?.session_id != null && root?.sessionId !== known.session_id))
+            throw new Error("codex_root_continuity");
+        if (!root) return;
+        this.commissionCodex(id);
+        if (mode === "depart") {
+            if (!root.sessionId) throw new Error("codex_root_continuity");
+            this.database.prepare("UPDATE codex_roots SET session_id=? WHERE agent_id=?").run(root.sessionId, id);
+        }
+    }
+
+    /** Require the recorded session or an uninitialized DM for this exact Anthropic epoch. */
+    public checkAnthropicRoot(id: string, epoch: string, root: { sessionId?: string } | undefined): void {
+        const known = this.database
+            .prepare("SELECT session_id FROM anthropic_roots WHERE agent_id=? AND epoch=?")
+            .get(id, epoch);
+        if (known ? known.session_id !== root?.sessionId : root !== undefined)
+            throw new Error("anthropic_root_continuity");
+    }
+
+    /** Called only after validating the destination before open and creating/checking the root, but before resume. */
+    public pinDmRoot(id: string, provider: string, epoch: string, sessionId: string | undefined): void {
+        if (!sessionId)
+            throw new Error(provider === "anthropic" ? "anthropic_root_continuity" : "codex_root_continuity");
+        if (provider === "anthropic") {
+            this.database.prepare("INSERT OR IGNORE INTO anthropic_roots VALUES (?,?,?)").run(id, epoch, sessionId);
+            this.checkAnthropicRoot(id, epoch, { sessionId });
+        } else {
+            this.database.prepare("INSERT OR IGNORE INTO codex_roots VALUES (?,?)").run(id, sessionId);
+            this.checkCodexRoot(id, { sessionId }, "return");
+        }
+    }
+
+    public providerSynced(agentId: string, epoch: string): boolean {
+        return !!this.database.prepare("SELECT 1 FROM provider_sync WHERE agent_id=? AND epoch=?").get(agentId, epoch);
+    }
+
+    public providerSyncComplete(agentId: string, epoch: string): void {
+        this.database.prepare("INSERT OR REPLACE INTO provider_sync VALUES (?,?)").run(agentId, epoch);
     }
 
     public create(owner: string, key: string, name: string, description: string): Agent {

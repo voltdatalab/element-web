@@ -46,9 +46,12 @@ export interface SharedMessage {
     sender: string;
     type?: string;
     state_key?: string;
+    origin_server_ts?: number;
     content: {
         "body"?: string;
         "msgtype"?: string;
+        "format"?: string;
+        "formatted_body"?: string;
         "membership"?: string;
         "m.mentions"?: { user_ids?: string[] };
     };

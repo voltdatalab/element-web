@@ -48,7 +48,14 @@ export function prepareSharedBrowserAgent(
             store.token(agent.id, token);
             store.room(agent.id, dm);
             manager = new AgentManager(
-                { homeserver, serverName, adminToken: "unused-test-only", stateDir: folder, model: "faux-1" },
+                {
+                    homeserver,
+                    serverName,
+                    adminToken: "unused-test-only",
+                    stateDir: folder,
+                    model: "faux-1",
+                    provider: "openai",
+                },
                 store,
             );
             matrix = await manager.ensure(store.get(agent.id)!);

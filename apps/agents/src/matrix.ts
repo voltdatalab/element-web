@@ -24,6 +24,7 @@ export interface AgentConfig {
     adminToken: string;
     stateDir: string;
     model: string;
+    provider: string;
 }
 
 /** Provision and run the private Matrix device and Pi conversation of each agent. */
@@ -36,11 +37,34 @@ export class AgentManager {
 
     private readonly config: AgentConfig;
     public readonly store: AgentStore;
+    private readonly context: { epoch: string; cutoff: number };
     private readonly retry: ReturnType<typeof setInterval>;
 
     public constructor(config: AgentConfig, store: AgentStore) {
         this.config = config;
         this.store = store;
+        this.context = store.selectProvider(config.provider, ({ epoch, fresh, departingCodex, requireCodexOrigin }) => {
+            for (const { id } of store.all()) {
+                this.validateDm(id, epoch, fresh, requireCodexOrigin);
+                if (departingCodex) {
+                    const original = PiConversation.validateRoot(
+                        path.join(config.stateDir, id, "pi.sqlite"),
+                        "openai-codex",
+                        undefined,
+                        { privateDm: true },
+                    );
+                    store.checkCodexRoot(id, original, requireCodexOrigin ? "return" : "depart");
+                }
+                for (const grant of store.grants(id)) {
+                    if (grant.state !== "active" && grant.state !== "checking") continue;
+                    PiConversation.validateRoot(
+                        RoomSharing.rootPath(path.join(config.stateDir, id, "rooms"), grant),
+                        config.provider,
+                        config.model,
+                    );
+                }
+            }
+        });
         this.retry = setInterval(() => {
             for (const [id, work] of this.running) {
                 void work
@@ -51,6 +75,24 @@ export class AgentManager {
             }
         }, 5000);
         this.retry.unref();
+    }
+
+    private validateDm(id: string, epoch: string, fresh: boolean, requireCodexOrigin: boolean): void {
+        const { provider, model } = this.config;
+        const root = PiConversation.validateRoot(this.dmRoot(id, epoch), provider, model, {
+            fresh: fresh && provider === "anthropic",
+            privateDm: provider === "openai-codex" || provider === "anthropic",
+        });
+        if (provider === "openai-codex") this.store.checkCodexRoot(id, root, requireCodexOrigin ? "return" : "use");
+        if (provider === "anthropic") this.store.checkAnthropicRoot(id, epoch, root);
+    }
+
+    private dmRoot(id: string, epoch: string): string {
+        return path.join(
+            this.config.stateDir,
+            id,
+            this.config.provider === "anthropic" ? `pi-anthropic-${epoch}.sqlite` : "pi.sqlite",
+        );
     }
 
     public async matrixRequest(
@@ -149,46 +191,100 @@ export class AgentManager {
             const machineSocket = process.env.FIRECRACKER_LAB_SOCKET ?? process.env.CLAWDIA_FIRECRACKER_SOCKET;
             const machine = machineSocket ? new FirecrackerMachine(machineSocket, agent.id) : undefined;
             if (machine) await machine.ensure();
+            const { provider, model } = this.config;
+            const strictCodex = provider === "openai-codex" && this.context.cutoff !== 0;
+            const pin = provider === "anthropic" || strictCodex;
+            const file = this.dmRoot(agent.id, this.context.epoch);
+            // The DM may be provisioned after startup, or recovery may have stopped between binding and first open.
+            if (pin) this.validateDm(agent.id, this.context.epoch, false, strictCodex);
             const conversation = await PiConversation.open(
-                path.join(folder, "pi.sqlite"),
+                file,
                 agent.name,
                 agent.description,
                 this.config.model,
                 machine ? { machine, record: (id, file) => this.store.artifact(agent.id, id, file) } : undefined,
+                undefined,
+                provider,
+                pin
+                    ? () => {
+                          const root = PiConversation.validateRoot(file, provider, model, { privateDm: true });
+                          this.store.pinDmRoot(agent.id, provider, this.context.epoch, root?.sessionId);
+                      }
+                    : undefined,
             );
             this.conversations.set(agent.id, conversation);
+            if (provider === "openai-codex" && !strictCodex) this.store.commissionCodex(agent.id);
             const sharing = new RoomSharing(agent, bot, this.store, this.config);
             this.sharing.set(agent.id, sharing);
-            bot.beforeSync = (batch) => sharing.beforeSync(batch);
+            // Do not reset the device cursor: crypto still needs to process the entire batch.
+            let synced = !this.context.cutoff || this.store.providerSynced(agent.id, this.context.epoch);
+            const fresh = (ts: number | undefined): boolean =>
+                typeof ts === "number" && Number.isSafeInteger(ts) && ts > this.context.cutoff && ts <= Date.now();
+            // Until afterSync, trust only IDs observed in this timeline with a post-switch server timestamp.
+            const freshInBatch = new Set<string>();
+            bot.beforeSync = (batch) => {
+                freshInBatch.clear();
+                if (!synced) {
+                    for (const room of Object.values(batch.rooms?.join ?? {})) {
+                        const stale: string[] = [];
+                        for (const event of room.timeline?.events ?? []) {
+                            if (fresh(event.origin_server_ts)) freshInBatch.add(event.event_id);
+                            else stale.push(event.event_id);
+                        }
+                        this.store.ignoreRoomEvents(agent.id, stale);
+                    }
+                }
+                sharing.beforeSync(batch);
+            };
             bot.afterSync = (batch) => {
                 sharing.afterSync(batch);
+                if (!synced) {
+                    this.store.providerSyncComplete(agent.id, this.context.epoch);
+                    synced = true;
+                    freshInBatch.clear();
+                }
                 void sharing.tick();
+            };
+            // After a switch only fresh, standalone plaintext bodies are model input. Never expand a relation.
+            const eligible = (event: SharedMessage): boolean => {
+                if (!this.context.cutoff) return true;
+                const ts = event.origin_server_ts;
+                return (
+                    (synced || freshInBatch.has(event.event_id)) &&
+                    fresh(ts) &&
+                    typeof event.event_id === "string" &&
+                    !this.store.roomEventIgnored(agent.id, event.event_id) &&
+                    typeof event.content.body === "string" &&
+                    !/^\s*>/m.test(event.content.body) &&
+                    ((event.content.format === undefined && event.content.formatted_body === undefined) ||
+                        (event.content.format === "org.matrix.custom.html" &&
+                            typeof event.content.formatted_body === "string" &&
+                            !/<(?:mx-reply|blockquote)\b/i.test(event.content.formatted_body))) &&
+                    Object.keys(event.content).every((key) =>
+                        ["body", "msgtype", "m.mentions", "format", "formatted_body"].includes(key),
+                    )
+                );
             };
             bot.on("room.decrypted_event", (roomId: string, event: SharedMessage) => {
                 if (this.closing) return;
-                sharing.receive(roomId, event);
+                sharing.receive(roomId, event, eligible(event));
                 void sharing.tick();
             });
             // Admission is synchronous, so a persisted sync cursor cannot overtake the inbox insert.
-            bot.on(
-                "room.message",
-                (
-                    roomId: string,
-                    event: { event_id: string; sender: string; content: { msgtype: string; body: string } },
-                ) => {
-                    if (
-                        this.closing ||
-                        roomId !== agent.room_id ||
-                        event.sender !== agent.owner ||
-                        event.content.msgtype !== "m.text" ||
-                        event.content.body?.startsWith("!clawdia")
-                    )
-                        return;
-                    if (typeof event.content.body !== "string" || event.content.body.length > 20_000) return;
-                    this.store.admit(agent, event.event_id, event.content.body);
-                    void this.drain(agent, bot);
-                },
-            );
+            bot.on("room.message", (roomId: string, event: SharedMessage) => {
+                if (
+                    this.closing ||
+                    !eligible(event) ||
+                    roomId !== agent.room_id ||
+                    event.sender !== agent.owner ||
+                    event.content.msgtype !== "m.text" ||
+                    event.content.body?.startsWith("!clawdia")
+                )
+                    return;
+                if (typeof event.content.body !== "string" || event.content.body.length > 20_000) return;
+                this.store.admit(agent, event.event_id, event.content.body);
+                void this.drain(agent, bot);
+            });
             await bot.start();
             this.store.status(agent.id, "ready");
             void this.drain(agent, bot);
