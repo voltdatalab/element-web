@@ -5,6 +5,8 @@ SPDX-License-Identifier: AGPL-3.0-only
 Please see LICENSE in the repository root for full details.
 */
 
+import { lstatSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels, type Models, type ModelsDeferredFetchOptions } from "@earendil-works/pi-ai/models";
 import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-codex";
@@ -66,12 +68,89 @@ export function guardRoomModels(models: Models, authorize: () => Promise<void>):
     models.streamDeferred = (model, handle, original) => deferred(model, handle, options(original));
 }
 
+/** Inspect durable work without waking model generations, deferred fetches or tool checkpoints. */
+export async function assertIdlePi(harness: Harness): Promise<void> {
+    const inspection = await harness.inspect(BACKGROUND_CONTEXT);
+    if (inspection.tasks.length || inspection.submissions.length) throw new Error("pi_execution_quarantined");
+}
+
+/** Read a terminal input receipt from the pinned Pi 1.5.2 root conversation, never its scheduler. */
+export function finalPiAnswer(file: string, event: string, prompt: string): string | undefined {
+    let db: DatabaseSync | undefined;
+    try {
+        if (!lstatSync(file, { throwIfNoEntry: false })?.isFile()) return;
+        db = new DatabaseSync(file, { readOnly: true });
+        // Pi 1.5.2 mints the user entry then its submission on idle submit. The API runs one input
+        // at a time. Prove the generation and its result are inside that input's interval, even
+        // across tool calls; a terminal task alone may belong to an earlier or later request.
+        const row = db
+            .prepare(`SELECT a.record FROM submissions s
+            JOIN entries u ON u.id=json_extract(s.record,'$.entry') AND u.conversation_id=s.conversation_id
+            JOIN entries a ON a.id=json_extract(s.record,'$.answer') AND a.conversation_id=s.conversation_id
+            JOIN tasks t ON t.id=json_extract(a.record,'$.byTaskId') AND t.conversation_id=s.conversation_id
+            WHERE s.conversation_id=1 AND s.request_id=? AND s.status='done'
+            AND json_type(s.record,'$.entry')='integer' AND json_type(s.record,'$.answer')='integer'
+            AND json_type(a.record,'$.byTaskId')='integer'
+            AND u.id+1=s.id AND s.id<t.id AND t.id<a.id AND u.commit_seq<a.commit_seq
+            AND NOT EXISTS (SELECT 1 FROM submissions x WHERE x.conversation_id=s.conversation_id
+                AND x.id<>s.id AND (x.id BETWEEN s.id AND a.id OR json_extract(x.record,'$.entry')=u.id
+                    OR json_extract(x.record,'$.answer')=a.id))
+            AND NOT EXISTS (SELECT 1 FROM entries e WHERE e.conversation_id=s.conversation_id
+                AND e.id<>u.id AND e.id<>a.id AND e.commit_seq BETWEEN u.commit_seq AND a.commit_seq
+                AND (json_extract(e.record,'$.kind')='pi.user' OR (json_extract(e.record,'$.kind')='pi.assistant'
+                    AND json_extract(e.record,'$.model[0].stopReason') IS NOT 'toolUse')))
+            AND t.kind='"pi.generation"' AND t.status='terminal' AND t.background=0 AND t.abort_requested=0
+            AND json_extract(t.record,'$.id')=t.id AND json_extract(t.record,'$.conversationId')=t.conversation_id
+            AND json_extract(t.record,'$.kind')='pi.generation' AND json_extract(t.record,'$.version')=2
+            AND json_type(t.record,'$.background')='false' AND json_type(t.record,'$.abortRequested')='false'
+            AND json_extract(t.record,'$.state.status')='terminal' AND json_extract(t.record,'$.state.outcome.status')='completed'
+            AND json_type(t.record,'$.state.outcome.result.entryId')='integer'
+            AND json_extract(t.record,'$.state.outcome.result.entryId')=a.id
+            AND (SELECT count(*) FROM submissions WHERE conversation_id=1 AND request_id=s.request_id)=1
+            AND json_extract(s.record,'$.requestId')=? AND json_extract(s.record,'$.type')='input'
+            AND json_extract(s.record,'$.status')='done' AND json_extract(s.record,'$.id')=s.id
+            AND json_extract(s.record,'$.conversationId')=1 AND json_extract(u.record,'$.conversationId')=1
+            AND json_extract(u.record,'$.id')=u.id AND json_extract(u.record,'$.kind')='pi.user'
+            AND json_array_length(u.record,'$.model')=1 AND json_extract(u.record,'$.model[0].role')='user'
+            AND json_extract(u.record,'$.model[0].content')=? AND json_extract(a.record,'$.kind')='pi.assistant'
+            AND json_extract(a.record,'$.id')=a.id AND json_extract(a.record,'$.conversationId')=1`)
+            .get(JSON.stringify(event), event, prompt);
+        if (typeof row?.record !== "string") return;
+        const { model } = JSON.parse(row.record);
+        if (!Array.isArray(model)) return;
+        const text: string[] = [];
+        for (const message of model) {
+            if (
+                message.role !== "assistant" ||
+                !Array.isArray(message.content) ||
+                !["stop", "length"].includes(message.stopReason)
+            )
+                return;
+            const parts: string[] = [];
+            for (const part of message.content) {
+                if (part.type !== "text") continue;
+                if (typeof part.text !== "string") return;
+                parts.push(part.text);
+            }
+            if (parts.join("")) text.push(parts.join(""));
+        }
+        return text.join("\n") || undefined;
+    } catch {
+        // Missing schema or incomplete/corrupt record: never infer an answer or resubmit the request.
+        return undefined;
+    } finally {
+        db?.close();
+    }
+}
+
 /** Durable Pi conversation with the installation's explicitly configured model. */
 export class PiConversation {
     private readonly harness: Harness;
     private readonly authorize?: () => Promise<void>;
+    private prepare?: () => Promise<unknown>;
 
-    public constructor(harness: Harness, authorize?: () => Promise<void>) {
+    public constructor(harness: Harness, authorize?: () => Promise<void>, prepare?: () => Promise<unknown>) {
+        this.prepare = prepare;
         this.harness = harness;
         this.authorize = authorize;
     }
@@ -81,18 +160,25 @@ export class PiConversation {
         name: string,
         description: string,
         modelId: string,
-        workspace?: { machine: FirecrackerMachine; record: (callId: string, file: MachineArtifact) => void },
+        workspace?: {
+            prepare?: () => Promise<void>;
+            machine: FirecrackerMachine;
+            record: (callId: string, file: MachineArtifact) => void;
+        },
         authorize?: () => Promise<void>,
+        installation = createInstallationModels,
     ): Promise<PiConversation> {
         await authorize?.();
-        const { models, provider } = createInstallationModels();
+        const { models, provider } = installation();
         if (!models.getModel(provider, modelId)) throw new Error("model_not_supported");
-        if (!(await models.getAuth(provider))) throw new Error("model_not_configured");
         const registry = createRegistry();
         if (workspace) registry.install(createMachineTools(workspace.machine, workspace.record));
         if (authorize) guardRoomModels(models, authorize);
         const harness = await Harness.open(await openNodeSqliteStorage(path), { models, registry }, BACKGROUND_CONTEXT);
         try {
+            // submit(), wait() and abort() can all start the whole scheduler. Never expose a dirty harness.
+            await assertIdlePi(harness);
+            if (!(await models.getAuth(provider))) throw new Error("model_not_configured");
             await harness.root(BACKGROUND_CONTEXT, {
                 agent: {
                     model: { provider, modelId },
@@ -105,8 +191,12 @@ export class PiConversation {
                 },
             });
             await authorize?.();
-            harness.resume();
-            return new PiConversation(harness, authorize);
+            // The reconciled turn starts scheduling through submit(), never on open.
+            return new PiConversation(
+                harness,
+                authorize,
+                workspace ? (workspace.prepare ?? (() => workspace.machine.ensure())) : undefined,
+            );
         } catch (error) {
             await harness.close(BACKGROUND_CONTEXT);
             throw error;
@@ -115,6 +205,11 @@ export class PiConversation {
 
     public async reply(eventId: string, text: string): Promise<string> {
         await this.authorize?.();
+        // Machine preparation is also an external effect: only run it after the API execution claim.
+        if (this.prepare) {
+            await this.prepare();
+            this.prepare = undefined;
+        }
         const root = await this.harness.root(BACKGROUND_CONTEXT);
         await this.authorize?.();
         const submission = await root.submit({ type: "input", requestId: eventId, content: text }, BACKGROUND_CONTEXT);

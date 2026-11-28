@@ -10,7 +10,7 @@ import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import type { MatrixClient } from "matrix-bot-sdk";
 import type { Agent, AgentStore } from "./store.ts";
-import { PiConversation } from "./pi.ts";
+import { finalPiAnswer, PiConversation } from "./pi.ts";
 import type {
     RoomGrant,
     RoomControl,
@@ -37,6 +37,7 @@ export class RoomSharing {
     private readonly folder: string;
     private readonly open: OpenConversation;
     private readonly conversations = new Map<string, { grant: RoomGrant; value: Promise<SharedConversation> }>();
+    private readonly reconciled = new Set<string>();
     private readonly aborted = new Set<string>();
     private readonly work = new Map<string, Promise<void>>();
     private closing = false;
@@ -282,7 +283,7 @@ export class RoomSharing {
             "m.relates_to": { "m.in_reply_to": { event_id: control.event_id } },
         });
         await this.privateAudience();
-        if (this.closing || !this.store.controlPending(this.agent.id, control.event_id)) return;
+        if (this.closing || !this.store.beginControlDelivery(this.agent.id, control.event_id)) return;
         await this.bot.doRequest(
             "PUT",
             this.sendPath(this.agent.room_id!, "control:" + control.event_id),
@@ -298,16 +299,24 @@ export class RoomSharing {
         return `/_matrix/client/v3/rooms/${encodeURIComponent(room)}/send/m.room.encrypted/${transaction}`;
     }
 
+    private piFile(grant: RoomGrant): string {
+        return path.join(
+            this.folder,
+            createHash("sha256").update(grant.room_id).digest("hex"),
+            String(grant.revision),
+            "pi.sqlite",
+        );
+    }
+
+    private prompt(message: RoomTurn): string {
+        return `Solicitante Matrix: ${message.sender}\nMensagem na sala autorizada:\n${message.body}`;
+    }
+
     private async conversation(grant: RoomGrant): Promise<SharedConversation> {
         const key = grant.room_id + ":" + grant.revision;
         let entry = this.conversations.get(key);
         if (!entry) {
-            const file = path.join(
-                this.folder,
-                createHash("sha256").update(grant.room_id).digest("hex"),
-                String(grant.revision),
-                "pi.sqlite",
-            );
+            const file = this.piFile(grant);
             const value = (async () => {
                 await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
                 await this.authorize(grant);
@@ -321,17 +330,24 @@ export class RoomSharing {
     }
 
     private async processRoom(grant: RoomGrant): Promise<void> {
+        const key = grant.room_id + ":" + grant.revision;
+        if (!this.reconciled.has(key)) {
+            for (const message of this.store.roomTurns(grant, "execution_lost")) {
+                await this.authorize(grant);
+                const answer = finalPiAnswer(this.piFile(grant), message.event_id, this.prompt(message));
+                if (answer !== undefined) this.store.roomAnswer(message, answer);
+            }
+            this.reconciled.add(key);
+        }
         for (const message of this.store.roomTurns(grant)) {
             await this.authorize(grant);
             let answer = message.answer;
             if (answer === null) {
                 const conversation = await this.conversation(grant);
                 await this.authorize(grant);
+                if (!this.store.beginRoomExecution(message)) continue;
                 try {
-                    answer = await conversation.reply(
-                        message.event_id,
-                        `Solicitante Matrix: ${message.sender}\nMensagem na sala autorizada:\n${message.body}`,
-                    );
+                    answer = await conversation.reply(message.event_id, this.prompt(message));
                 } catch (error) {
                     if (
                         !(error instanceof Error) ||

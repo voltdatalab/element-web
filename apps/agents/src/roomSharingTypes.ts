@@ -25,7 +25,7 @@ export interface RoomTurn {
     sender: string;
     body: string;
     answer: string | null;
-    state: "pending" | "sending" | "delivered" | "blocked" | "uncertain";
+    state: "pending" | "execution_lost" | "delivered" | "blocked" | "delivery_uncertain";
     encrypted_json: string | null;
 }
 

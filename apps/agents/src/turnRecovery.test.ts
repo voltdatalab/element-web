@@ -1,0 +1,482 @@
+/*
+Copyright 2026 Volt Data Lab
+
+SPDX-License-Identifier: AGPL-3.0-only
+Please see LICENSE in the repository root for full details.
+*/
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { downgradeTurns } from "./turnRecovery.ts";
+import { AgentStore } from "./store.ts";
+import { AgentManager } from "./matrix.ts";
+import type { AgentMatrixClient } from "./AgentMatrixClient.ts";
+import { PiConversation } from "./pi.ts";
+import type { FirecrackerMachine } from "./FirecrackerMachine.ts";
+import { createModels } from "@earendil-works/pi-ai/models";
+import { fauxProvider, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+
+for (const cut of [
+    "admission",
+    "ensure",
+    "ready",
+    "pi-done",
+    "ambiguous",
+    "model",
+    "tool",
+    "upload",
+    "uploaded",
+    "file",
+    "file-confirmed",
+    "text",
+    "acknowledged",
+]) {
+    void test(`DM crash snapshot at ${cut} survives repeated startup and Matrix replay`, async (t) => {
+        const folder = mkdtempSync(path.join(tmpdir(), "turn-"));
+        t.after(() => rmSync(folder, { recursive: true, force: true }));
+        const live = path.join(folder, "live.sqlite");
+        const copy = path.join(folder, "restart.sqlite");
+        const store = new AgentStore(live);
+        const agent = store.create("@owner:test", "key", "Agent", "");
+        store.room(agent.id, "!dm:test");
+        store.token(agent.id, "fixture");
+        // This device completed its original machine provisioning before the turn under test.
+        store.confirmMachine(agent.id);
+        const ready = store.get(agent.id)!;
+        const config = {
+            homeserver: "https://invalid.invalid",
+            serverName: "test",
+            adminToken: "fixture",
+            stateDir: folder,
+            model: "faux-1",
+        };
+        let copied = false;
+        const snapshot = (at: string) => {
+            if (at !== cut || copied) return;
+            copied = true;
+            store.database.prepare("VACUUM INTO ?").run(copy);
+            if (at !== "admission") {
+                const db = new DatabaseSync(path.join(folder, agent.id, "pi.sqlite"), { readOnly: true });
+                try {
+                    db.prepare("VACUUM INTO ?").run(path.join(folder, "snapshot-pi.sqlite"));
+                } finally {
+                    db.close();
+                }
+            }
+        };
+        const saveAnswer = store.answer.bind(store);
+        t.mock.method(store, "answer", (event: string, answer: string) => {
+            snapshot("pi-done");
+            snapshot("ambiguous");
+            saveAnswer(event, answer);
+        });
+        let tools = 0;
+        let preparations = 0;
+        const model = fauxProvider();
+        const models = createModels();
+        models.setProvider(model.provider);
+        const install = () => ({ models, provider: "faux" });
+        model.setResponses([
+            () => {
+                snapshot("model");
+                return fauxAssistantMessage(fauxToolCall("write_file", { path: "a.txt", content: "fixture" }), {
+                    stopReason: "toolUse",
+                });
+            },
+            fauxAssistantMessage("answer"),
+        ]);
+        const machine = {
+            ensure: async () => {
+                preparations++;
+                snapshot("ensure");
+            },
+            file: async () => {
+                tools++;
+                snapshot("tool");
+                return { path: "a.txt", content: "fixture", sha256: "digest" };
+            },
+        } as unknown as FirecrackerMachine;
+        const open = PiConversation.open.bind(PiConversation);
+        let current = store;
+        const opens = t.mock.method(PiConversation, "open", async (...args: Parameters<typeof PiConversation.open>) =>
+            open(args[0], args[1], args[2], args[3], args[4], args[5], install),
+        );
+        const effects: string[] = [];
+        const client = Object.assign(new EventEmitter(), {
+            start: async () => {},
+            stop: () => {},
+            getJoinedRoomMembers: async () => [agent.owner],
+            crypto: {
+                encryptMedia: async () => {
+                    snapshot("ready");
+                    return { file: {}, buffer: Buffer.alloc(0) };
+                },
+                encryptRoomEvent: async (_r: string, _t: string, content: { msgtype: string }) => {
+                    snapshot(content.msgtype === "m.file" ? "uploaded" : "file-confirmed");
+                    return content;
+                },
+            },
+            uploadContent: async () => {
+                effects.push("upload");
+                snapshot("upload");
+                return "mxc://test/file";
+            },
+            doRequest: async (_m: string, _p: string, _q: unknown, body: { msgtype: string }) => {
+                const kind = body.msgtype === "m.file" ? "file" : "text";
+                effects.push(kind);
+                snapshot(kind);
+                return {};
+            },
+        });
+        class Manager extends AgentManager {
+            protected override machine() {
+                return machine;
+            }
+            protected override createClient(): AgentMatrixClient {
+                return client as unknown as AgentMatrixClient;
+            }
+        }
+        const event = { event_id: "$event", sender: agent.owner, content: { msgtype: "m.text", body: "request" } };
+        const manager = new Manager(config, store);
+        const bot = await manager.recover(ready);
+        await manager.drain(ready, bot);
+        client.emit("room.message", ready.room_id, event);
+        snapshot("admission");
+        await manager.drain(ready, bot);
+        snapshot("acknowledged");
+        assert.ok(copied);
+        await manager.close();
+        store.close();
+        client.removeAllListeners();
+        const priorOpens = opens.mock.callCount();
+        const before = model.state.callCount;
+        const restartConfig = { ...config, stateDir: path.join(folder, "restart") };
+        if (cut !== "admission") {
+            const dir = path.join(restartConfig.stateDir, agent.id);
+            mkdirSync(dir, { recursive: true });
+            copyFileSync(path.join(folder, "snapshot-pi.sqlite"), path.join(dir, "pi.sqlite"));
+            if (cut === "ambiguous") {
+                const db = new DatabaseSync(path.join(dir, "pi.sqlite"));
+                db.exec(`INSERT INTO submissions SELECT id+100,conversation_id,request_id,status,
+                    json_set(record,'$.id',id+100) FROM submissions`);
+                db.close();
+            }
+        }
+        if (cut === "model" || cut === "tool") {
+            const rollback = path.join(folder, "rollback");
+            mkdirSync(rollback);
+            const drained = new AgentStore(path.join(rollback, "agents.sqlite"));
+            const registered = drained.create("owner", "key", "agent", "");
+            drained.close();
+            const piDir = path.join(rollback, registered.id);
+            mkdirSync(piDir);
+            copyFileSync(path.join(folder, "snapshot-pi.sqlite"), path.join(piDir, "pi.sqlite"));
+            await assert.rejects(downgradeTurns(rollback), /pi_execution_quarantined/);
+            for (let i = 0; i < 2; i++)
+                await assert.rejects(
+                    open(
+                        path.join(folder, "snapshot-pi.sqlite"),
+                        "A",
+                        "",
+                        "faux-1",
+                        { machine, record: () => {} },
+                        undefined,
+                        install,
+                    ),
+                    /pi_execution_quarantined/,
+                );
+        }
+        if (cut === "admission") model.setResponses([fauxAssistantMessage("recovered")]);
+        effects.length = 0;
+        for (let i = 0; i < 2; i++) {
+            current = new AgentStore(copy);
+            const manager = new Manager(restartConfig, current);
+            const bot = await manager.recover(ready);
+            client.emit("room.message", ready.room_id, event);
+            await manager.drain(ready, bot);
+            assert.equal(current.database.prepare("SELECT body FROM messages").get()?.body, "request");
+            if (cut === "pi-done")
+                assert.equal(current.database.prepare("SELECT answer FROM messages").get()?.answer, "answer");
+            const classification = current.database
+                .prepare("SELECT classification FROM turn_recovery_counts WHERE scope='dm'")
+                .get()?.classification;
+            assert.equal(
+                classification,
+                ["ensure", "model", "tool", "ambiguous"].includes(cut)
+                    ? "execution_lost"
+                    : ["upload", "file", "text"].includes(cut)
+                      ? "delivery_uncertain"
+                      : undefined,
+            );
+            await manager.close();
+            current.close();
+            client.removeAllListeners();
+        }
+        assert.equal(model.state.callCount - before, cut === "admission" ? 1 : 0);
+        assert.equal(opens.mock.callCount() - priorOpens, cut === "admission" ? 1 : 0);
+        assert.equal(model.state.deferredFetchCount, 0);
+        assert.equal(tools, 1);
+        assert.equal(preparations, cut === "admission" ? 2 : 1);
+        assert.deepEqual(
+            effects,
+            cut === "admission" || cut === "file-confirmed"
+                ? ["text"]
+                : cut === "uploaded"
+                  ? ["file", "text"]
+                  : cut === "ready" || cut === "pi-done"
+                    ? ["upload", "file", "text"]
+                    : [],
+        );
+    });
+}
+
+void test("room persisted before machine ensure is not a provisioning receipt", async (t) => {
+    const folder = mkdtempSync(path.join(tmpdir(), "provision-"));
+    const store = new AgentStore(path.join(folder, "agents.sqlite"));
+    const agent = store.create("@owner:test", "key", "Agent", "");
+    store.token(agent.id, "fixture");
+    let calls = 0;
+    let fail = true;
+    const bot = Object.assign(new EventEmitter(), {
+        resolveRoom: async () => "!dm:test",
+        start: async () => {},
+        stop() {},
+    });
+    class Manager extends AgentManager {
+        protected override createClient() {
+            return bot as unknown as AgentMatrixClient;
+        }
+        protected override machine() {
+            return {
+                ensure: async () => {
+                    calls++;
+                    if (fail) throw new Error("unavailable");
+                },
+            } as unknown as FirecrackerMachine;
+        }
+    }
+    const manager = new Manager(
+        { homeserver: "", serverName: "test", adminToken: "", stateDir: folder, model: "faux-1" },
+        store,
+    );
+    t.after(async () => {
+        await manager.close();
+        store.close();
+        rmSync(folder, { recursive: true, force: true });
+    });
+    await assert.rejects(manager.ensure(store.get(agent.id)!), /unavailable/);
+    assert.equal(store.get(agent.id)?.room_id, "!dm:test");
+    await assert.rejects(manager.ensure(store.get(agent.id)!), /unavailable/);
+    assert.equal(store.get(agent.id)?.status, "failed");
+    await assert.rejects(manager.recover(store.get(agent.id)!), /unavailable/);
+    fail = false;
+    await manager.ensure(store.get(agent.id)!);
+    assert.equal(calls, 4);
+    assert.equal(store.get(agent.id)?.status, "ready");
+});
+
+void test("a failed Pi open leaves model order intact and drains ready DM text", async (t) => {
+    const folder = mkdtempSync(path.join(tmpdir(), "dm-order-"));
+    const store = new AgentStore(path.join(folder, "agents.sqlite"));
+    const agent = store.create("@owner:test", "key", "Agent", "");
+    store.token(agent.id, "fixture");
+    store.room(agent.id, "!dm:test");
+    for (const id of ["$a", "$b", "$c"]) store.admit(agent, id, id);
+    store.beginExecution("$b");
+    store.answer("$b", "ready B");
+    const sent: string[] = [],
+        calls: string[] = [];
+    const client = Object.assign(new EventEmitter(), {
+        start: async () => {},
+        stop() {},
+        getJoinedRoomMembers: async () => [agent.owner],
+        crypto: { encryptRoomEvent: async (_room: string, _type: string, content: object) => content },
+        doRequest: async (_m: string, _p: string, _q: unknown, body: { body: string }) => {
+            sent.push(body.body);
+        },
+    });
+    let ensures = 0;
+    class Manager extends AgentManager {
+        protected override createClient() {
+            return client as unknown as AgentMatrixClient;
+        }
+        protected override machine() {
+            return {
+                ensure: async () => {
+                    ensures++;
+                },
+            } as unknown as FirecrackerMachine;
+        }
+    }
+    const manager = new Manager(
+        { homeserver: "", serverName: "test", adminToken: "", stateDir: folder, model: "faux-1" },
+        store,
+    );
+    t.after(async () => {
+        await manager.close();
+        store.close();
+        rmSync(folder, { recursive: true, force: true });
+    });
+    let fail = true;
+    const deliveriesAtOpen: number[] = [];
+    const opens = t.mock.method(PiConversation, "open", async () => {
+        deliveriesAtOpen.push(sent.length);
+        if (fail) throw new Error("model_not_supported");
+        return {
+            reply: async (id: string) => {
+                calls.push(id);
+                return id;
+            },
+            close: async () => {},
+        };
+    });
+    const registered = store.get(agent.id)!;
+    const bot = await manager.recover(registered);
+    await manager.drain(registered, bot);
+    assert.deepEqual(sent, ["ready B"]);
+    assert.deepEqual(calls, []);
+    assert.equal(ensures, 0);
+    assert.notEqual(store.get(agent.id)?.status, "ready");
+    fail = false;
+    await manager.drain(registered, bot);
+    assert.deepEqual(calls, ["$a", "$c"]);
+    assert.deepEqual(sent, ["ready B", "$a", "$c"]);
+    await manager.ensure(registered);
+    assert.equal(ensures, 1);
+    assert.equal(store.get(agent.id)?.status, "ready");
+    assert.ok(opens.mock.callCount() >= 2);
+    assert.equal(deliveriesAtOpen[0], 1);
+});
+
+void test("only the originating Pi execution can authorize a recovered PUT", async (t) => {
+    const folder = mkdtempSync(path.join(tmpdir(), "pi-origin-"));
+    t.after(() => rmSync(folder, { recursive: true, force: true }));
+    const source = path.join(folder, "source.sqlite");
+    const model = fauxProvider();
+    const models = createModels();
+    models.setProvider(model.provider);
+    model.setResponses([fauxAssistantMessage("A1"), fauxAssistantMessage("A2")]);
+    const prompt = "identical input";
+    const pi = await PiConversation.open(source, "Agent", "", "faux-1", undefined, undefined, () => ({
+        models,
+        provider: "faux",
+    }));
+    try {
+        assert.equal(await pi.reply("$one", prompt), "A1");
+        assert.equal(await pi.reply("$two", prompt), "A2");
+    } finally {
+        await pi.close();
+    }
+    const opens = t.mock.method(PiConversation, "open", () => {
+        throw new Error("unexpected open");
+    });
+    for (const scenario of [
+        "copied",
+        "earlier",
+        "later",
+        "input",
+        "producer",
+        "result",
+        "unfinished",
+        "failed",
+        "intact-first",
+        "intact",
+    ]) {
+        await t.test(scenario, async (t) => {
+            const store = new AgentStore(":memory:");
+            const agent = store.create("@owner:test", "key", "Agent", "");
+            store.room(agent.id, "!dm:test");
+            store.token(agent.id, "fixture");
+            const event = scenario === "later" || scenario === "intact-first" ? "$one" : "$two";
+            store.admit(agent, event, prompt);
+            assert.ok(store.beginExecution(event));
+            const dir = path.join(folder, agent.id);
+            mkdirSync(dir);
+            const file = path.join(dir, "pi.sqlite");
+            copyFileSync(source, file);
+            const db = new DatabaseSync(file);
+            try {
+                const [one, two] = db
+                    .prepare(`SELECT s.id, json_extract(s.record,'$.entry') AS input,
+                    a.id AS answer, json_extract(a.record,'$.byTaskId') AS producer FROM submissions s
+                    JOIN entries a ON a.id=json_extract(s.record,'$.answer') ORDER BY s.id`)
+                    .all();
+                if (scenario === "copied") {
+                    db.prepare(`UPDATE submissions SET record=json_set(record,'$.answer',?) WHERE id=?`).run(
+                        one.answer,
+                        two.id,
+                    );
+                } else if (scenario === "earlier" || scenario === "later") {
+                    // Swap both pointers: neither uniqueness nor matching prompt text proves ownership.
+                    db.prepare(
+                        `UPDATE submissions SET record=json_set(record,'$.answer',CASE id WHEN ? THEN ? ELSE ? END)`,
+                    ).run(one.id, two.answer, one.answer);
+                } else if (scenario === "input") {
+                    db.prepare(`UPDATE submissions SET record=json_set(record,'$.entry',?) WHERE id=?`).run(
+                        one.input,
+                        two.id,
+                    );
+                } else if (scenario === "producer") {
+                    db.prepare(`UPDATE entries SET record=json_set(record,'$.byTaskId',?) WHERE id=?`).run(
+                        one.producer,
+                        two.answer,
+                    );
+                } else if (scenario === "result") {
+                    db.prepare(
+                        `UPDATE tasks SET record=json_set(record,'$.state.outcome.result.entryId',?) WHERE id=?`,
+                    ).run(one.answer, two.producer);
+                } else if (scenario === "unfinished") {
+                    db.prepare("UPDATE tasks SET status='running' WHERE id=?").run(two.producer);
+                } else if (scenario === "failed") {
+                    db.prepare(
+                        `UPDATE tasks SET record=json_set(record,'$.state.outcome.status','failed') WHERE id=?`,
+                    ).run(two.producer);
+                }
+            } finally {
+                db.close();
+            }
+            const sent: string[] = [];
+            const client = Object.assign(new EventEmitter(), {
+                start: async () => {},
+                stop() {},
+                getJoinedRoomMembers: async () => [agent.owner],
+                crypto: { encryptRoomEvent: async (_r: string, _t: string, content: object) => content },
+                doRequest: async (method: string, _p: string, _q: unknown, body: { body: string }) => {
+                    sent.push(`${method}:${body.body}`);
+                },
+            });
+            class Manager extends AgentManager {
+                protected override machine() {
+                    return undefined;
+                }
+                protected override createClient() {
+                    return client as unknown as AgentMatrixClient;
+                }
+            }
+            const manager = new Manager(
+                { homeserver: "", serverName: "test", adminToken: "", stateDir: folder, model: "faux-1" },
+                store,
+            );
+            t.after(async () => {
+                await manager.close();
+                store.close();
+            });
+            const registered = store.get(agent.id)!;
+            const bot = await manager.recover(registered);
+            await manager.drain(registered, bot);
+            assert.deepEqual(sent, scenario === "intact" ? ["PUT:A2"] : scenario === "intact-first" ? ["PUT:A1"] : []);
+            assert.equal(
+                store.database.prepare("SELECT classification FROM turn_recovery_counts WHERE scope='dm'").get()
+                    ?.classification,
+                scenario.startsWith("intact") ? undefined : "execution_lost",
+            );
+            assert.equal(opens.mock.callCount(), 0);
+            assert.equal(model.state.callCount, 2);
+        });
+    }
+});

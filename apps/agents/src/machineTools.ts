@@ -27,7 +27,7 @@ export function createMachineTools(
                 required: op === "write" ? ["path", "content"] : ["path"],
                 additionalProperties: false,
             },
-            replay: "safe",
+            replay: "unsafe",
             executionMode: "sequential",
             execute: async (raw: unknown, api) => {
                 // The Harness validates the JSON Schema before execution; the guest checks paths and byte limits too.
@@ -43,7 +43,7 @@ export function createMachineTools(
         description:
             "Stop and start your own microVM using its same persistent workspace disk. Use only when the user requests a restart. Returns a new boot ID.",
         parameters: { type: "object", properties: {}, additionalProperties: false },
-        replay: "safe",
+        replay: "unsafe",
         executionMode: "sequential",
         execute: async (_args, api) => ({
             output: [{ type: "text", text: JSON.stringify(await machine.request("restart", api.callId)) }],

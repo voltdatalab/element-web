@@ -143,7 +143,7 @@ export async function main(): Promise<void> {
     server.requestTimeout = 30_000;
     server.listen(Number(process.env.PORT ?? 8787), process.env.HOST ?? "127.0.0.1");
     for (const agent of store.all())
-        void manager.ensure(agent).catch(() => console.error("Agent recovery failed", agent.id));
+        void manager.recover(agent).catch(() => console.error("Agent recovery failed", agent.id));
     const stop = async (): Promise<void> => {
         server.close();
         await manager.close();

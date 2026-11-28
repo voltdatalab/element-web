@@ -12,7 +12,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxProvider, fauxAssistantMessage } from "@earendil-works/pi-ai/providers/faux";
 import { Harness, createRegistry } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import { PiConversation } from "../pi.ts";
+import { assertIdlePi, PiConversation } from "../pi.ts";
 
 if (process.env.NODE_ENV !== "test") throw new Error("Test fixture requires NODE_ENV=test");
 mock.method(PiConversation, "open", async (path: string, name: string, description: string) => {
@@ -31,6 +31,6 @@ mock.method(PiConversation, "open", async (path: string, name: string, descripti
             instructions: `${name}. ${description}`,
         },
     });
-    harness.resume();
+    await assertIdlePi(harness);
     return new PiConversation(harness);
 });

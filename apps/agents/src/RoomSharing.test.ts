@@ -12,6 +12,9 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import type { MatrixClient } from "matrix-bot-sdk";
 import { AgentStore } from "./store.ts";
+import { PiConversation } from "./pi.ts";
+import { createModels } from "@earendil-works/pi-ai/models";
+import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
 import { RoomSharing } from "./RoomSharing.ts";
 import type { SharedMessage } from "./roomSharingTypes.ts";
 
@@ -223,7 +226,7 @@ void test("two people mention the same agent; other rooms, nonmentions and unaut
 void test("room processing never opens the private transcript or queries its queued artifacts", async (t) => {
     const f = await fixture(t);
     f.store.admit(f.agent, "$private", "PRIVATE_SENTINEL");
-    f.store.artifact(f.agent.id, "private-file", {
+    f.store.artifact(f.agent.id, "private-file", "$private", {
         path: "private.txt",
         content: "PRIVATE_SENTINEL",
         sha256: "private-hash",
@@ -387,7 +390,7 @@ void test("transient membership changes and limited timelines invalidate a pendi
     assert.deepEqual(f.calls, []);
 });
 
-void test("active outbox recovery reuses the same encrypted event and transaction without invoking Pi again", async (t) => {
+void test("active outbox recovery never resends after a lost receipt", async (t) => {
     const f = await fixture(t);
     await f.activate();
     f.hooks.send = async (endpoint) => {
@@ -397,17 +400,17 @@ void test("active outbox recovery reuses the same encrypted event and transactio
     await f.sharing.tick();
     assert.equal(f.roomSends().length, 1);
     assert.equal(f.calls.length, 1);
-    const first = f.roomSends()[0];
+    // The fake homeserver accepted the first request but lost the receipt.
     await f.restart();
     f.hooks.send = async () => {};
     await f.sharing.tick();
     assert.equal(f.calls.length, 1);
     assert.equal(f.opened.length, 1);
-    assert.deepEqual(f.roomSends()[1], first);
+    assert.equal(f.roomSends().length, 1);
     assert.equal([...f.accepted.keys()].filter((endpoint) => endpoint.includes(encodeURIComponent(room))).length, 1);
     assert.equal(
         f.store.database.prepare("SELECT state FROM room_turns WHERE event_id='$pending'").get()?.state,
-        "delivered",
+        "delivery_uncertain",
     );
 });
 
@@ -429,7 +432,7 @@ void test("revocation classifies an in-flight send as uncertain and never retrie
     f.command("$revoke", "revogar");
     assert.equal(
         f.store.database.prepare("SELECT state FROM room_turns WHERE event_id='$pending'").get()?.state,
-        "uncertain",
+        "delivery_uncertain",
     );
     await f.sharing.tick();
     assert.equal(f.store.controls(f.agent.id).length, 0);
@@ -441,7 +444,7 @@ void test("revocation classifies an in-flight send as uncertain and never retrie
     assert.equal(f.roomSends().length, 1);
     assert.equal(
         f.store.database.prepare("SELECT state FROM room_turns WHERE event_id='$pending'").get()?.state,
-        "uncertain",
+        "delivery_uncertain",
     );
 });
 
@@ -579,4 +582,124 @@ void test("a terminal Pi error cannot publish a failure notice after revocation"
         f.store.database.prepare("SELECT state FROM room_turns WHERE event_id='$failed'").get()?.state,
         "blocked",
     );
+});
+void test("room restart resumes only admitted work or an unsent ready answer", async (t) => {
+    for (const cut of ["admitted", "executing", "ready", "control-send"])
+        await t.test(cut, async (t) => {
+            const f = await fixture(t);
+            await f.activate();
+            if (cut === "control-send") {
+                const before = f.attempts.length;
+                f.hooks.send = async () => {
+                    throw new Error("receipt lost");
+                };
+                f.command("$help", "ajuda");
+                await f.sharing.tick();
+                for (let i = 0; i < 2; i++) {
+                    await f.restart();
+                    f.command("$help", "ajuda");
+                    await f.sharing.tick();
+                }
+                assert.equal(f.attempts.length - before, 1);
+                assert.equal(
+                    f.store.database
+                        .prepare("SELECT classification FROM turn_recovery_counts WHERE scope='control'")
+                        .get()?.classification,
+                    "delivery_uncertain",
+                );
+                return;
+            }
+            f.sharing.receive(room, f.message("$cut"));
+            if (cut !== "admitted") {
+                if (cut === "executing")
+                    f.hooks.reply = async () => {
+                        throw new Error("interrupted");
+                    };
+                else
+                    f.hooks.encrypt = async () => {
+                        throw new Error("interrupted");
+                    };
+                await f.sharing.tick();
+            }
+            for (let i = 0; i < 2; i++) {
+                await f.restart();
+                f.hooks.encrypt = async () => {};
+                f.sharing.receive(room, f.message("$cut"));
+                await f.sharing.tick();
+            }
+            assert.equal(f.calls.length, 1);
+            assert.equal(f.roomSends().length, cut === "executing" ? 0 : 1);
+            assert.equal(
+                f.store.database.prepare("SELECT state FROM room_turns WHERE event_id='$cut'").get()?.state,
+                cut === "executing" ? "execution_lost" : "delivered",
+            );
+        });
+});
+
+void test("a failed Pi open leaves model order intact and drains ready room text", async (t) => {
+    const f = await fixture(t);
+    await f.activate();
+    const grant = f.store.grant(f.agent.id, room)!;
+    for (const id of ["$a", "$b", "$c"]) f.sharing.receive(room, f.message(id));
+    const b = f.store.roomTurns(grant)[1];
+    assert.ok(f.store.beginRoomExecution(b));
+    f.store.roomAnswer(b, "ready B");
+    let opens = 0;
+    const deliveredBeforeOpen: number[] = [];
+    f.hooks.open = async () => {
+        deliveredBeforeOpen.push(f.roomSends().length);
+        if (++opens === 1) throw new Error("model_not_supported");
+    };
+    await f.sharing.tick();
+    assert.deepEqual(
+        f.encrypted.filter((e) => e.room === room).map((e) => e.content.body),
+        ["ready B"],
+    );
+    assert.equal(f.calls.length, 0);
+    assert.equal(opens, 1);
+    assert.deepEqual(deliveredBeforeOpen, [1]);
+    await f.sharing.tick();
+    assert.deepEqual(
+        f.calls.map((c) => c.event),
+        ["$a", "$c"],
+    );
+    assert.equal(f.roomSends().length, 3);
+});
+
+void test("room restart imports the exact final Pi answer before outbox persistence", async (t) => {
+    const f = await fixture(t);
+    await f.activate();
+    const provider = fauxProvider();
+    const models = createModels();
+    models.setProvider(provider.provider);
+    provider.setResponses([fauxAssistantMessage("resposta final")]);
+    f.hooks.reply = async () => {
+        const { file, event, text } = f.calls[0];
+        const pi = await PiConversation.open(file, "Agent", "", "faux-1", undefined, undefined, () => ({
+            models,
+            provider: "faux",
+        }));
+        try {
+            return await pi.reply(event, text);
+        } finally {
+            await pi.close();
+        }
+    };
+    t.mock.method(f.store, "roomAnswer", () => {
+        throw new Error("simulated crash");
+    });
+    f.sharing.receive(room, f.message("$cut"));
+    await f.sharing.tick();
+    assert.equal(f.roomSends().length, 0);
+    for (let i = 0; i < 2; i++) {
+        await f.restart();
+        await f.sharing.tick();
+    }
+    assert.deepEqual(
+        f.encrypted.filter((e) => e.room === room).map((e) => e.content.body),
+        ["resposta final"],
+    );
+    assert.equal(f.opened.length, 1);
+    assert.equal(provider.state.callCount, 1);
+    assert.equal(provider.state.deferredFetchCount, 0);
 });

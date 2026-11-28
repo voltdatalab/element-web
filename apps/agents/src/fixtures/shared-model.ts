@@ -10,7 +10,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxProvider, fauxAssistantMessage } from "@earendil-works/pi-ai/providers/faux";
 import { Harness, createRegistry } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import { PiConversation, guardRoomModels } from "../pi.ts";
+import { assertIdlePi, PiConversation, guardRoomModels } from "../pi.ts";
 
 /** Explicit browser-test fixture: real Pi/SQLite and deterministic responses, without credentials or machines. */
 export async function openSharedTestConversation(
@@ -40,7 +40,7 @@ export async function openSharedTestConversation(
             agent: { model: { provider: "faux", modelId: "faux-1" }, instructions: `${name}. ${description}` },
         });
         await authorize?.();
-        harness.resume();
+        await assertIdlePi(harness);
         return new PiConversation(harness, authorize);
     } catch (error) {
         await harness.close(BACKGROUND_CONTEXT);
