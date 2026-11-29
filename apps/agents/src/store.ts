@@ -38,6 +38,11 @@ export class AgentStore {
                 password TEXT NOT NULL, bot_token TEXT, room_id TEXT,
                 UNIQUE(owner, request_key)
             );
+            CREATE TABLE IF NOT EXISTS usage_calls (
+                receipt TEXT PRIMARY KEY, conversation TEXT NOT NULL, scope TEXT NOT NULL, day TEXT NOT NULL,
+                provider TEXT NOT NULL, model TEXT NOT NULL, kind TEXT NOT NULL,
+                outcome TEXT, input_tokens INTEGER, output_tokens INTEGER
+            ) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS provisioned_machines (agent_id TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS artifacts (
                 id TEXT NOT NULL, agent_id TEXT NOT NULL, path TEXT NOT NULL,

@@ -10,6 +10,7 @@ import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import type { MatrixClient } from "matrix-bot-sdk";
 import type { Agent, AgentStore } from "./store.ts";
+import { ConversationUsage } from "./conversationUsage.ts";
 import { finalPiAnswer, PiConversation } from "./pi.ts";
 import type {
     RoomGrant,
@@ -26,7 +27,7 @@ interface RoomState {
     content: Record<string, unknown>;
 }
 
-type OpenConversation = (file: string, authorize: () => Promise<void>) => Promise<SharedConversation>;
+type OpenConversation = (file: string, authorize: () => Promise<void>, grant: RoomGrant) => Promise<SharedConversation>;
 
 /** Authorize exact room audiences and route text without opening the DM's transcript or artifact queue. */
 export class RoomSharing {
@@ -56,8 +57,17 @@ export class RoomSharing {
         this.folder = path.join(config.stateDir, agent.id, "rooms");
         this.open =
             open ??
-            ((file, authorize) =>
-                PiConversation.open(file, agent.name, agent.description, config.model, undefined, authorize));
+            ((file, authorize, grant) =>
+                PiConversation.open(
+                    file,
+                    agent.name,
+                    agent.description,
+                    config.model,
+                    undefined,
+                    authorize,
+                    undefined,
+                    new ConversationUsage(store.database, agent.id, grant),
+                ));
     }
 
     /** Call only from room.decrypted_event, synchronously before the SDK commits its sync token. */
@@ -320,7 +330,7 @@ export class RoomSharing {
             const value = (async () => {
                 await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
                 await this.authorize(grant);
-                return this.open(file, () => this.authorize(grant));
+                return this.open(file, () => this.authorize(grant), grant);
             })();
             entry = { grant, value };
             this.conversations.set(key, entry);

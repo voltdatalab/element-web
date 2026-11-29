@@ -143,6 +143,47 @@ Com o serviço **parado**, em `apps/agents`, use `node src/turnRecovery.ts statu
 
 Os testes `RoomSharing.test.ts`, `AgentMatrixClient.test.ts`, `store.test.ts` e `pi.test.ts` cobrem identidade, audiência, fila, revogação concorrente, recuperação e isolamento. O cenário `playwright/e2e/agents/shared-agent.spec.ts` usa Synapse descartável, duas instâncias do Element, E2EE real e Pi/SQLite com provider determinístico. As fixtures `shared-model.ts` e `shared-browser-agent.ts` são importadas explicitamente pelo teste; não usam credenciais reais nem o socket Firecracker. Esse teste local não acessa o laboratório.
 
+## Contadores locais por conversa
+
+Na pasta `apps/agents`, execute `node src/conversationUsage.ts counts <diretório-de-estado>`. A CLI abre somente `agents.sqlite` em modo de leitura. Não cria banco, não inicializa Pi, não consulta o provedor e não expõe endpoint HTTP. `[]` significa nenhuma chamada registrada; um banco ausente ou anterior à migração resulta em erro, não em contadores zerados.
+
+Cada linha agrupa por conversa opaca, escopo (`dm` ou `room`), dia UTC do despacho, provedor e modelo do catálogo. Uma nova revisão da autorização de sala começa outra conversa Pi. O registro adicional não contém mensagens, nomes de agentes/ferramentas, argumentos, caminhos, identificadores Matrix legíveis ou credenciais. A chave opaca por chamada não aparece no relatório. Não há backfill por leitura de históricos privados.
+
+- `model_calls` conta invocações lógicas ao adaptador Pi após a autorização final de despacho, não mensagens Matrix nem tentativas internas de transporte. Inclui novas gerações após ferramentas, retries do Pi, compactações que realmente chamam o modelo e chamadas que falham. `model_errors` conta erros e abortos terminais; `model_unfinished` conta despachos sem resultado terminal observado.
+- `tool_calls` conta entradas em `execute`, inclusive se a ferramenta falhar. Uma solicitação rejeitada pelo Pi antes da execução não conta. Preparar a máquina e reenviar uma resposta Matrix não são ferramentas do modelo.
+- `input_tokens` e `output_tokens` somam só os campos numéricos informados nos eventos Responses do provedor (entrada inclui cache se o provedor o incluir). `null` significa nenhum valor informado naquele grupo; `0` é um zero explícito. `input_unknown` e `output_unknown` contam chamadas sem o campo correspondente: quando não são zero, a soma é parcial. Não se usam estimativas nem os zeros iniciais do SDK. Custo OAuth **não disponível** (`cost: "unavailable"`); a CLI também não calcula preços para API keys.
+
+Exemplo de saída da CLI, exercitada com SQLite descartável, Pi e resposta sintética:
+
+```json
+[
+    {
+        "conversation": "03f7b0b6b19ad06db13db9fad778934d18b5fe465e59e0ae4f7a0d3026551737",
+        "scope": "dm",
+        "day": "2026-11-29",
+        "provider": "faux",
+        "model": "faux-1",
+        "model_calls": 1,
+        "tool_calls": 0,
+        "model_errors": 0,
+        "model_unfinished": 0,
+        "input_tokens": 9,
+        "output_tokens": 2,
+        "input_unknown": 0,
+        "output_unknown": 0,
+        "cost": "unavailable"
+    }
+]
+```
+
+Falhas de escrita exclusivas das métricas não alteram a resposta do modelo nem a execução das ferramentas. O serviço emite `Usage counts may be incomplete` uma vez por observador afetado, sem imprimir o erro SQLite ou identificadores. Nesse caso o relatório pode subcontar chamadas, tokens ou resultados; não há recálculo nem retry para completar a medição. A autorização da sala e a reserva de execução continuam obrigatórias. Após reabrir o banco Pi, a ferramenta é atribuída à geração que a solicitou, mesmo que o modelo configurado na abertura tenha mudado.
+
+**Falha entre despacho e SQLite.** A reserva durável da API continua precedendo `reply`. O recibo de modelo deriva da execução e do ordinal da chamada; o de ferramenta usa a tarefa Pi. Cada recibo ocupa no máximo uma linha; tokens e resultado atualizam essa linha. Um crash pode deixar a intenção registrada sem que o provedor tenha recebido a requisição, ou perder o resultado ou os tokens depois que o provedor já trabalhou. Não é possível decidir isso retroativamente. O relatório mede o lado observado pela API: não garante exactly-once no provedor, não é fatura e não provoca novo despacho para preencher lacunas. Recuperar a resposta Pi ou repetir a entrega Matrix não altera os contadores.
+
+**Atualização e reversão.** Pare o único escritor e faça backup consistente dos bancos e WAL antes de trocar o binário. Ao subir sobre `fcb91291a3`, a API acrescenta `usage_calls` sem reescrever o estado de recuperação. Para voltar **a essa base**, pare a versão nova e use o binário anterior: ele ignora a tabela, portanto o intervalo nessa versão não gera métricas. Para voltar **a antes de turnRecovery**, aplique o procedimento de drenagem e `turnRecovery.ts downgrade` acima. As métricas não bloqueiam nem liberam a drenagem. A tabela permanece e seus dados reaparecem na atualização seguinte. Não a apague para forçar uma reversão.
+
+Não há factory ou filhos provisionados por esta API. Quando houver, cada conversa de filho deve ter identidade própria de contabilização; não atribuir automaticamente seu consumo ao pai.
+
 ## Laboratório sintético de memória
 
 O experimento independente em [`../../spikes/scoped-memory`](../../spikes/scoped-memory/README.md) valida

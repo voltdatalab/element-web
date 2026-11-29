@@ -12,6 +12,7 @@ import { createHash } from "node:crypto";
 import { type MatrixClient, SimpleFsStorageProvider, RustSdkCryptoStorageProvider } from "matrix-bot-sdk";
 import type { AgentStore, Agent } from "./store.ts";
 import { FirecrackerMachine } from "./FirecrackerMachine.ts";
+import { ConversationUsage } from "./conversationUsage.ts";
 import { finalPiAnswer, PiConversation } from "./pi.ts";
 import { AgentMatrixClient } from "./AgentMatrixClient.ts";
 import { RoomSharing } from "./RoomSharing.ts";
@@ -219,6 +220,9 @@ export class AgentManager {
                               },
                           }
                         : undefined,
+                    undefined,
+                    undefined,
+                    new ConversationUsage(this.store.database, agent.id),
                 );
             });
             const sharing = new RoomSharing(agent, bot, this.store, this.config);

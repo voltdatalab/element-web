@@ -5,6 +5,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 Please see LICENSE in the repository root for full details.
 */
 
+import type { ConversationUsage } from "./conversationUsage.ts";
 import { lstatSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -147,9 +148,16 @@ export function finalPiAnswer(file: string, event: string, prompt: string): stri
 export class PiConversation {
     private readonly harness: Harness;
     private readonly authorize?: () => Promise<void>;
+    private readonly usage?: ConversationUsage;
     private prepare?: () => Promise<unknown>;
 
-    public constructor(harness: Harness, authorize?: () => Promise<void>, prepare?: () => Promise<unknown>) {
+    public constructor(
+        harness: Harness,
+        authorize?: () => Promise<void>,
+        prepare?: () => Promise<unknown>,
+        usage?: ConversationUsage,
+    ) {
+        this.usage = usage;
         this.prepare = prepare;
         this.harness = harness;
         this.authorize = authorize;
@@ -167,12 +175,17 @@ export class PiConversation {
         },
         authorize?: () => Promise<void>,
         installation = createInstallationModels,
+        usage?: ConversationUsage,
     ): Promise<PiConversation> {
         await authorize?.();
         const { models, provider } = installation();
         if (!models.getModel(provider, modelId)) throw new Error("model_not_supported");
         const registry = createRegistry();
-        if (workspace) registry.install(createMachineTools(workspace.machine, workspace.record));
+        if (usage) for (const installed of models.getProviders()) usage.observe(models, installed.id);
+        if (workspace)
+            registry.install(
+                createMachineTools(workspace.machine, workspace.record, (task, callId) => usage?.invoked(task, callId)),
+            );
         if (authorize) guardRoomModels(models, authorize);
         const harness = await Harness.open(await openNodeSqliteStorage(path), { models, registry }, BACKGROUND_CONTEXT);
         try {
@@ -196,6 +209,7 @@ export class PiConversation {
                 harness,
                 authorize,
                 workspace ? (workspace.prepare ?? (() => workspace.machine.ensure())) : undefined,
+                usage,
             );
         } catch (error) {
             await harness.close(BACKGROUND_CONTEXT);
@@ -212,6 +226,7 @@ export class PiConversation {
         }
         const root = await this.harness.root(BACKGROUND_CONTEXT);
         await this.authorize?.();
+        this.usage?.begin(eventId);
         const submission = await root.submit({ type: "input", requestId: eventId, content: text }, BACKGROUND_CONTEXT);
         const settled = await submission.wait(BACKGROUND_CONTEXT);
         if (settled.status !== "done" || settled.type !== "input") throw new Error("model_turn_failed");

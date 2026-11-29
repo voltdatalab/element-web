@@ -78,9 +78,11 @@ for (const cut of [
         let tools = 0;
         let preparations = 0;
         const model = fauxProvider();
-        const models = createModels();
-        models.setProvider(model.provider);
-        const install = () => ({ models, provider: "faux" });
+        const install = () => {
+            const models = createModels();
+            models.setProvider(model.provider);
+            return { models, provider: "faux" };
+        };
         model.setResponses([
             () => {
                 snapshot("model");
@@ -104,7 +106,7 @@ for (const cut of [
         const open = PiConversation.open.bind(PiConversation);
         let current = store;
         const opens = t.mock.method(PiConversation, "open", async (...args: Parameters<typeof PiConversation.open>) =>
-            open(args[0], args[1], args[2], args[3], args[4], args[5], install),
+            open(args[0], args[1], args[2], args[3], args[4], args[5], install, args[7]),
         );
         const effects: string[] = [];
         const client = Object.assign(new EventEmitter(), {
@@ -150,6 +152,16 @@ for (const cut of [
         await manager.drain(ready, bot);
         snapshot("acknowledged");
         assert.ok(copied);
+        const totals = store.database
+            .prepare("SELECT kind,count(*) AS n FROM usage_calls GROUP BY kind ORDER BY kind")
+            .all();
+        assert.deepEqual(
+            totals.map((r) => [r.kind, r.n]),
+            [
+                ["model", 2],
+                ["tool", 1],
+            ],
+        );
         await manager.close();
         store.close();
         client.removeAllListeners();
@@ -213,6 +225,14 @@ for (const cut of [
                       ? "delivery_uncertain"
                       : undefined,
             );
+            const rows = current.database.prepare("SELECT kind,outcome FROM usage_calls").all();
+            const expectedModels = cut === "ensure" ? 0 : ["admission", "model", "tool"].includes(cut) ? 1 : 2;
+            assert.equal(rows.filter((r) => r.kind === "model").length, expectedModels);
+            assert.equal(
+                rows.filter((r) => r.kind === "tool").length,
+                ["admission", "ensure", "model"].includes(cut) ? 0 : 1,
+            );
+            assert.equal(rows.filter((r) => r.kind === "model" && r.outcome === null).length, cut === "model" ? 1 : 0);
             await manager.close();
             current.close();
             client.removeAllListeners();

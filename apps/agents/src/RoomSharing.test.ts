@@ -15,6 +15,7 @@ import { AgentStore } from "./store.ts";
 import { PiConversation } from "./pi.ts";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
+import { usageCounts } from "./conversationUsage.ts";
 import { RoomSharing } from "./RoomSharing.ts";
 import type { SharedMessage } from "./roomSharingTypes.ts";
 
@@ -31,7 +32,7 @@ function deferred<T = void>() {
     return { promise, resolve };
 }
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, realPi = false) {
     const folder = await mkdtemp(path.join(tmpdir(), "clawdia-sharing-"));
     const filename = path.join(folder, "agents.sqlite");
     let store = new AgentStore(filename);
@@ -102,22 +103,30 @@ async function fixture(t: TestContext) {
     };
     const config = { serverName: "test", stateDir: folder, model: "faux-1" };
     const build = () =>
-        new RoomSharing(agent, bot as unknown as MatrixClient, store, config, async (file, authorize) => {
-            await hooks.open();
-            await authorize();
-            opened.push(file);
-            return {
-                reply: async (event, text) => {
-                    await authorize();
-                    calls.push({ file, event, text });
-                    return hooks.reply();
-                },
-                abort: async () => {
-                    aborts += 1;
-                },
-                close: async () => {},
-            };
-        });
+        new RoomSharing(
+            agent,
+            bot as unknown as MatrixClient,
+            store,
+            config,
+            realPi
+                ? undefined
+                : async (file, authorize) => {
+                      await hooks.open();
+                      await authorize();
+                      opened.push(file);
+                      return {
+                          reply: async (event, text) => {
+                              await authorize();
+                              calls.push({ file, event, text });
+                              return hooks.reply();
+                          },
+                          abort: async () => {
+                              aborts += 1;
+                          },
+                          close: async () => {},
+                      };
+                  },
+        );
     let sharing = build();
     const message = (id: string, sender = peer, body = "Olá", mention = true): SharedMessage => ({
         event_id: id,
@@ -702,4 +711,82 @@ void test("room restart imports the exact final Pi answer before outbox persiste
     assert.equal(f.opened.length, 1);
     assert.equal(provider.state.callCount, 1);
     assert.equal(provider.state.deferredFetchCount, 0);
+});
+
+void test("shared room counts dispatch failures and reported usage without charging recovery or denied mentions", async (t) => {
+    const f = await fixture(t, true);
+    const provider = fauxProvider();
+    const original = PiConversation.open.bind(PiConversation);
+    t.mock.method(PiConversation, "open", (...args: Parameters<typeof PiConversation.open>) =>
+        original(
+            args[0],
+            args[1],
+            args[2],
+            args[3],
+            args[4],
+            args[5],
+            () => {
+                const models = createModels();
+                models.setProvider(provider.provider);
+                return { models, provider: "faux" };
+            },
+            args[7],
+        ),
+    );
+    provider.setResponses([
+        async (_context, options, _state, model) => {
+            for (let i = 0; i < 2; i++)
+                await options?.onProviderStreamEvent?.(
+                    { type: "response.completed", response: { usage: { input_tokens: 7, output_tokens: 0 } } },
+                    model,
+                );
+            return fauxAssistantMessage("answer");
+        },
+        fauxAssistantMessage("", { stopReason: "error", errorMessage: "invalid request" }),
+    ]);
+    await f.activate();
+    f.sharing.receive(room, f.message("$denied", "@unknown:test"));
+    f.sharing.receive(room, f.message("$a"));
+    f.sharing.receive(room, f.message("$b"));
+    await f.sharing.tick();
+    await f.restart();
+    f.sharing.receive(room, f.message("$a"));
+    await f.sharing.tick();
+    assert.equal(provider.state.callCount, 2);
+    const [row] = usageCounts(f.folder);
+    assert.deepEqual(
+        { ...row, conversation: undefined, day: undefined },
+        {
+            conversation: undefined,
+            day: undefined,
+            scope: "room",
+            provider: "faux",
+            model: "faux-1",
+            model_calls: 2,
+            tool_calls: 0,
+            model_errors: 1,
+            model_unfinished: 0,
+            input_tokens: 7,
+            output_tokens: 0,
+            input_unknown: 1,
+            output_unknown: 1,
+            cost: "unavailable",
+        },
+    );
+    assert.match(String(row.conversation), /^[a-f0-9]{64}$/);
+    const data = JSON.stringify(f.store.database.prepare("SELECT * FROM usage_calls").all());
+    for (const forbidden of [
+        room,
+        owner,
+        peer,
+        f.agent.id,
+        "invalid request",
+        "$denied",
+        "$a",
+        "$b",
+        "Olá",
+        "answer",
+        f.folder,
+    ])
+        assert.ok(!data.includes(forbidden));
 });
