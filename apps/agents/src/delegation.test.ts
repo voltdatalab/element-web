@@ -408,6 +408,13 @@ void test("criterion 4: a delegation that needs the owner waits for the DM comma
     assert.match(row.id, /^[a-f0-9]{8}$/);
     assert.deepEqual(await f.toolResults(), [`pending_owner_approval ${row.id}`]);
     assert.equal((await f.children()).length, 0);
+    const action = f.binding.factory.stations.find((station) => station.id === row.station)?.do;
+    assert.equal(
+        noticeBody(row, action),
+        `Delegação ${row.id}. Papel: analista. Estação: entregar. Ação: ` +
+            "Publicar, gastar ou agir fora do sistema só depois do OK do dono. Mostrar antes o que sai e para onde. " +
+            `Só o dono decide. Envie !clawdia aprovar ${row.id} ou !clawdia recusar ${row.id}.`,
+    );
     assert.deepEqual(approvalNotices(f.store, f.agent.id, "$ask"), [
         {
             delegationId: row.id,

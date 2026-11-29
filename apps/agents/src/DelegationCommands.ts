@@ -120,12 +120,12 @@ export function noticeTransaction(eventId: string, delegationId: string): string
 /** Render manifest labels as a short plain-text action, never a brief or a legacy objective preview. */
 export function noticeBody(row: Pick<Delegation, "id" | "role" | "station">, action?: string): string {
     const line = action
-        ?.replaceAll(/[^\p{L}\p{M}\p{N} ,;-]+/gu, " ")
+        ?.replaceAll(/[^\p{L}\p{M}\p{N} .,;-]+/gu, " ")
         .replaceAll(/\s+/g, " ")
         .trim();
-    const label = line ? [...line].slice(0, 100).join("").trimEnd() : `executar a estação ${row.station}`;
+    const label = line ? [...line].slice(0, 102).join("").trimEnd() : `executar a estação ${row.station}`;
     return (
-        `Delegação ${row.id}. Papel: ${row.role}. Estação: ${row.station}. Ação: ${label}. ` +
+        `Delegação ${row.id}. Papel: ${row.role}. Estação: ${row.station}. Ação: ${label}${label.endsWith(".") ? "" : "."} ` +
         `Só o dono decide. Envie !clawdia aprovar ${row.id} ou !clawdia recusar ${row.id}.`
     );
 }
