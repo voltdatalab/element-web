@@ -84,6 +84,21 @@ export class AgentStore {
                 agent_id TEXT NOT NULL, event_id TEXT NOT NULL, delegation_id TEXT NOT NULL, kind TEXT NOT NULL,
                 PRIMARY KEY(agent_id, event_id)
             );
+            CREATE TABLE IF NOT EXISTS owner_sync (
+                agent_id TEXT PRIMARY KEY, cursor TEXT
+            );
+            CREATE TABLE IF NOT EXISTS owner_warning_rate (
+                agent_id TEXT PRIMARY KEY, last_delivery INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS owner_notices (
+                agent_id TEXT NOT NULL, event_id TEXT NOT NULL, delegation_id TEXT NOT NULL, kind TEXT NOT NULL,
+                delivered INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(agent_id,event_id,delegation_id,kind)
+            );
+            CREATE INDEX IF NOT EXISTS owner_notice_pending ON owner_notices(agent_id) WHERE delivered=0;
+            INSERT OR IGNORE INTO owner_notices (agent_id,event_id,delegation_id,kind)
+                SELECT d.agent_id,d.request_event_id,d.id,'request' FROM delegations d JOIN messages m
+                ON m.agent_id=d.agent_id AND m.event_id=d.request_event_id
+                WHERE d.state='awaiting_owner' AND m.delivered=0;
         `);
     }
 
@@ -130,10 +145,19 @@ export class AgentStore {
             .run(eventId, agent.id, body);
     }
 
-    public pending(agentId: string): { event_id: string; body: string; answer: string | null }[] {
+    public pending(
+        agentId: string,
+        separateNotices = false,
+    ): { event_id: string; body: string; answer: string | null }[] {
         return this.database
-            .prepare("SELECT event_id, body, answer FROM messages WHERE agent_id = ? AND delivered = 0 ORDER BY rowid")
-            .all(agentId) as unknown as { event_id: string; body: string; answer: string | null }[];
+            .prepare(`SELECT event_id, body, answer FROM messages m WHERE agent_id=? AND delivered=0
+                AND (?=0 OR NOT EXISTS (SELECT 1 FROM owner_notices n WHERE n.agent_id=m.agent_id
+                    AND n.event_id=m.event_id AND n.kind='fixed')) ORDER BY rowid`)
+            .all(agentId, Number(separateNotices)) as unknown as {
+            event_id: string;
+            body: string;
+            answer: string | null;
+        }[];
     }
 
     public answer(eventId: string, answer: string): void {
@@ -367,10 +391,6 @@ export class AgentStore {
                 )
                     return { kind: "refused", code: "approval_turn_only" };
                 own = approved;
-            } else if (!own && request.needsOwner) {
-                own = this.database
-                    .prepare(select + "args_sha256=? AND state='approved' AND task_id IS NULL ORDER BY rowid LIMIT 1")
-                    .get(request.agentId, request.argsSha256) as unknown as Delegation | undefined;
             }
             if (own) {
                 if (own.args_sha256 !== request.argsSha256) return { kind: "refused", code: "delegation_conflict" };
@@ -387,6 +407,9 @@ export class AgentStore {
                 }
                 if (own.state === "awaiting_owner") return { kind: "awaiting_owner", delegation: own };
                 if (own.state !== "approved") return { kind: "run", delegation: own };
+                // A replay of the original tool task cannot consume the approval turn's authority.
+                if (request.requestEventId !== own.approval_event_id)
+                    return { kind: "refused", code: "approval_turn_only" };
                 if (this.runningDelegations(request.agentId) >= request.maxParallelChildren)
                     return { kind: "refused", code: "max_parallel_children" };
                 this.database
@@ -426,8 +449,73 @@ export class AgentStore {
                     request.inputsChars,
                     request.evidenceChars,
                 );
+            if (request.needsOwner)
+                this.queueOwnerNotice(request.agentId, request.requestEventId, request.id, "request");
             const delegation = this.delegation(request.agentId, request.id)!;
             return request.needsOwner ? { kind: "awaiting_owner", delegation } : { kind: "run", delegation };
+        });
+    }
+
+    /** Last contiguous sync processed for this DM. No cursor means its next timeline is history. */
+    public ownerCursor(agent: string): string | undefined {
+        return this.database.prepare("SELECT cursor FROM owner_sync WHERE agent_id=?").get(agent)?.cursor as
+            | string
+            | undefined;
+    }
+
+    public ownerSync(agent: string, cursor: string | null): void {
+        this.database.prepare("INSERT OR REPLACE INTO owner_sync VALUES (?,?)").run(agent, cursor);
+    }
+
+    /** Never retain the sender, supplied command or its target. Even suppressed events cannot alert on replay. */
+    public unauthorizedAttempt(agent: string, event: string): boolean {
+        return this.transaction(() => {
+            if (this.roomEventIgnored(agent, event)) return false;
+            this.ignoreRoomEvents(agent, [event]);
+            if (
+                this.database
+                    .prepare(`SELECT 1 FROM owner_notices WHERE agent_id=? AND kind='warning' AND delivered=0
+                UNION ALL SELECT 1 FROM owner_warning_rate WHERE agent_id=? AND last_delivery > unixepoch()-3600 LIMIT 1`)
+                    .get(agent, agent)
+            )
+                return false;
+            this.queueOwnerNotice(agent, event, "", "warning");
+            return true;
+        });
+    }
+
+    private queueOwnerNotice(
+        agent: string,
+        event: string,
+        id: string,
+        kind: "request" | "approved" | "fixed" | "warning",
+    ): void {
+        this.database
+            .prepare("INSERT INTO owner_notices (agent_id,event_id,delegation_id,kind) VALUES (?,?,?,?)")
+            .run(agent, event, id, kind);
+    }
+
+    /** Oldest undelivered notice, independent of the model turn and ordinary DM queue. */
+    public nextOwnerNotice(
+        agent: string,
+    ): { event_id: string; delegation_id: string; kind: string; answer: string | null } | undefined {
+        return this.database
+            .prepare(`SELECT n.event_id,n.delegation_id,n.kind,m.answer FROM owner_notices n
+            LEFT JOIN messages m ON n.kind='fixed' AND m.event_id=n.event_id AND m.agent_id=n.agent_id
+            WHERE n.agent_id=? AND n.delivered=0 AND (n.kind!='fixed' OR m.delivered=0) ORDER BY n.rowid LIMIT 1`)
+            .get(agent) as { event_id: string; delegation_id: string; kind: string; answer: string | null } | undefined;
+    }
+
+    /** Mark both parts of a fixed command reply delivered together. */
+    public ownerNoticeDelivered(agent: string, event: string, id: string, kind: string): void {
+        this.transaction(() => {
+            this.database
+                .prepare(`UPDATE owner_notices SET delivered=1
+                WHERE agent_id=? AND event_id=? AND delegation_id=? AND kind=?`)
+                .run(agent, event, id, kind);
+            if (kind === "warning")
+                this.database.prepare("INSERT OR REPLACE INTO owner_warning_rate VALUES (?,unixepoch())").run(agent);
+            if (kind === "fixed") this.delivered(event);
         });
     }
 
@@ -494,8 +582,9 @@ export class AgentStore {
         return this.transaction(() => {
             if (
                 this.database
-                    .prepare("SELECT 1 FROM delegation_commands WHERE agent_id=? AND event_id=?")
-                    .get(agentId, eventId)
+                    .prepare(`SELECT 1 FROM delegation_commands WHERE agent_id=? AND event_id=?
+                        UNION ALL SELECT 1 FROM messages WHERE event_id=? LIMIT 1`)
+                    .get(agentId, eventId, eventId)
             )
                 return { outcome: "duplicate" };
             const row = this.delegation(agentId, id);
@@ -508,6 +597,14 @@ export class AgentStore {
                     )
                     .run(agentId, id);
                 outcome = "factory_changed";
+            } else if (kind === "invalid") {
+                outcome = "rejected";
+            } else if (kind === "deny") {
+                const changed = this.database
+                    .prepare(`UPDATE delegations SET state='aborted',refusal='owner_denied'
+                    WHERE agent_id=? AND id=? AND state='awaiting_owner'`)
+                    .run(agentId, id).changes;
+                outcome = changed === 1 ? "applied" : "rejected";
             } else {
                 const changed =
                     kind === "approve"
@@ -532,7 +629,9 @@ export class AgentStore {
                     .run(message("approval_closed").answer, row.approval_event_id, agentId);
             }
             this.database.prepare("INSERT INTO delegation_commands VALUES (?,?,?,?)").run(agentId, eventId, id, kind);
+            if (kind === "approve" && outcome === "applied") this.queueOwnerNotice(agentId, eventId, id, "approved");
             const reply = message(outcome);
+            if (reply.answer !== null) this.queueOwnerNotice(agentId, eventId, id, "fixed");
             this.database
                 .prepare("INSERT OR IGNORE INTO messages (event_id, agent_id, body, answer) VALUES (?,?,?,?)")
                 .run(eventId, agentId, reply.body, reply.answer);

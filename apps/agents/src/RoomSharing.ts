@@ -11,7 +11,7 @@ import path from "node:path";
 import type { MatrixClient } from "matrix-bot-sdk";
 import type { Agent, AgentStore } from "./store.ts";
 import { PiConversation } from "./pi.ts";
-import type { DelegationCommands } from "./DelegationCommands.ts";
+import { isDecisionEdit, looksLikeDecision, type DelegationCommands } from "./DelegationCommands.ts";
 import type {
     RoomGrant,
     RoomControl,
@@ -64,7 +64,7 @@ export class RoomSharing {
     }
 
     /** Call only from room.decrypted_event, synchronously before the SDK commits its sync token. */
-    public receive(roomId: string, event: SharedMessage): void {
+    public receive(roomId: string, event: SharedMessage, privateAudience = true): void | boolean {
         if (
             this.closing ||
             event.content.msgtype !== "m.text" ||
@@ -74,13 +74,19 @@ export class RoomSharing {
             event.sender === this.botId
         )
             return;
+        if (this.delegation && isDecisionEdit(event.content)) return;
+        if (this.delegation && looksLikeDecision(event.content.body)) {
+            if (roomId !== this.agent.room_id || this.store.roomEventIgnored(this.agent.id, event.event_id)) return;
+            if (event.sender === this.agent.owner)
+                this.delegation.handle(event.event_id, event.content.body, privateAudience);
+            else return this.store.unauthorizedAttempt(this.agent.id, event.event_id);
+            return;
+        }
         if (
             roomId === this.agent.room_id &&
             event.sender === this.agent.owner &&
             event.content.body.startsWith("!clawdia")
         ) {
-            // Delegation commands exist only while delegation is on; otherwise they fall through to help as before.
-            if (this.delegation?.handle(event.event_id, event.content.body)) return;
             const command = this.parseControl(event.content.body);
             this.store.roomControl(this.agent.id, event.event_id, command.room, command.kind);
             this.abortInvalidConversations();

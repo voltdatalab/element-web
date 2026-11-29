@@ -35,7 +35,7 @@ export interface Delegation {
     readonly state: DelegationState;
     readonly child_conversation_id: string | null;
     readonly approval_event_id: string | null;
-    /** Objective as one line without control characters, at most 300 code points, for the approval notice. */
+    /** Legacy objective preview. Never displayed; new requests leave it empty. */
     readonly preview: string;
     /** Total length of the inputs, in code points; the notice shows the size, never the content. */
     readonly inputs_chars: number;
@@ -81,7 +81,7 @@ export type DelegationClaim =
     | { readonly kind: "run"; readonly delegation: Delegation };
 
 /** An owner command about a delegation. */
-export type DelegationCommandKind = "approve" | "cancel";
+export type DelegationCommandKind = "approve" | "deny" | "cancel" | "invalid";
 
 /**
  * Which DM reply an owner command produces: the command applied, refused for the delegation's state, refused because

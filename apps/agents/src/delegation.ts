@@ -16,11 +16,9 @@ const MAX_OBJECTIVE = 2000;
 const MAX_INPUT = 4000;
 const MAX_INPUTS = 8;
 const MAX_EVIDENCE = 1000;
-/** Longest objective shown to the owner in the approval notice, in code points. */
-const MAX_PREVIEW = 300;
-
 /** What the DM conversation of an orchestrator needs to delegate: its agent, its factory and the service store. */
 export interface DelegationBinding {
+    readonly notifyOwner?: () => void;
     readonly agentId: string;
     /** The factory loaded at startup; every delegation records its hash. */
     readonly factory: ResolvedFactory;
@@ -69,15 +67,6 @@ function delegableRoles(factory: ResolvedFactory): string[] {
 /** Code points of a text, so the owner sees the same count whatever the script. */
 function length(value: string): number {
     return [...value].length;
-}
-
-/** The objective as one line: control and format characters become spaces, then it is cut to `MAX_PREVIEW`. */
-function preview(objective: string): string {
-    const line = objective
-        .replaceAll(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ")
-        .replaceAll(/\s+/g, " ")
-        .trim();
-    return [...line].slice(0, MAX_PREVIEW).join("");
 }
 
 /** Paragraph added to the DM instructions of a bound orchestrator. */
@@ -213,7 +202,7 @@ export function createDelegationExtension(binding: DelegationBinding): ReturnTyp
                 modelTier: role.model,
                 argsSha256: createHash("sha256").update(canonical(args)).digest("hex"),
                 needsOwner,
-                preview: preview(args.objective),
+                preview: "",
                 inputsChars: args.inputs.reduce((total, item) => total + length(item), 0),
                 evidenceChars: length(args.evidence),
                 maxChildrenPerRequest: factory.limits.max_children_per_request,
@@ -235,7 +224,10 @@ export function createDelegationExtension(binding: DelegationBinding): ReturnTyp
                 if (claim.code === "factory_changed" || claim.code === "delegation_aborted") await abortChildren();
                 return refused(claim.code);
             }
-            if (claim.kind === "awaiting_owner") return output(`pending_owner_approval ${claim.delegation.id}`);
+            if (claim.kind === "awaiting_owner") {
+                binding.notifyOwner?.();
+                return output(`pending_owner_approval ${claim.delegation.id}`);
+            }
             const delegation = claim.delegation;
             const model = (await api.agent(context)).model;
             const child = await api.commit(async (tx) => {

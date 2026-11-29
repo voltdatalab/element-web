@@ -438,3 +438,35 @@ void test("round 3: notices list only the delegations of the asked turn", () => 
         store.close();
     }
 });
+void test("upgrading preserves old IDs and recovers only outstanding legacy notices", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "approval-upgrade-"));
+    const file = path.join(dir, "agents.sqlite");
+    let store = new AgentStore(file);
+    try {
+        const agent = store.create("@owner:test", "key", "Agent", "");
+        const request = delegationRequest({ agentId: agent.id, needsOwner: true, preview: "LEGACY_PRIVATE" });
+        store.admit(agent, request.requestEventId, "first");
+        store.claimDelegation(request);
+        store.delivered(request.requestEventId);
+        store.admit(agent, "$other", "second");
+        store.claimDelegation({ ...request, id: "bbbb0001", requestEventId: "$other", taskId: "other" });
+        store.database.exec("DROP TABLE owner_notices");
+        store.close();
+        store = new AgentStore(file);
+        assert.equal(store.nextOwnerNotice(agent.id)?.delegation_id, "bbbb0001");
+        store.ownerNoticeDelivered(agent.id, "$other", "bbbb0001", "request");
+        assert.equal(store.nextOwnerNotice(agent.id), undefined);
+        const reply = () => ({ body: "resume", answer: null });
+        store.delegationCommand(agent.id, "$approve", "approve", request.id, request.factoryHash, reply);
+        // Identical briefs do not transfer approval to a different task or another Matrix turn.
+        assert.equal(
+            store.claimDelegation({ ...request, id: "cccc0001", taskId: "unrelated", requestEventId: "$later" }).kind,
+            "awaiting_owner",
+        );
+        assert.equal(store.delegation(agent.id, request.id)?.state, "approved");
+        assert.equal(store.claimDelegation({ ...request, taskId: "approved", requestEventId: "$approve" }).kind, "run");
+    } finally {
+        store.close();
+        rmSync(dir, { recursive: true, force: true });
+    }
+});

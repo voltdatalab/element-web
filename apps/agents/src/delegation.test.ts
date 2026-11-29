@@ -28,14 +28,31 @@ import {
 } from "./delegation.ts";
 import {
     DelegationCommands,
-    approvalNotices,
+    noticeBody,
     noticeTransaction,
     sendApprovalNotices,
+    type ApprovalNotice,
     type NoticeClient,
 } from "./DelegationCommands.ts";
 import { RoomSharing } from "./RoomSharing.ts";
 import type { FirecrackerMachine } from "./FirecrackerMachine.ts";
 import type { MatrixClient } from "matrix-bot-sdk";
+import { setTimeout as sleep } from "node:timers/promises";
+import { AgentManager } from "./matrix.ts";
+import { AgentMatrixClient } from "./AgentMatrixClient.ts";
+
+/** Render the station-ID fallback for rows without the originating manifest. */
+function approvalNotices(
+    store: Pick<AgentStore, "awaitingDelegations">,
+    agentId: string,
+    eventId: string,
+): ApprovalNotice[] {
+    return store.awaitingDelegations(agentId, eventId).map((row) => ({
+        delegationId: row.id,
+        transaction: noticeTransaction(eventId, row.id),
+        body: noticeBody(row),
+    }));
+}
 
 const FACTORIES = path.join(import.meta.dirname, "factories");
 const DESCRIPTION = "PARENT_DESCRIPTION_SENTINEL coordena a factory.";
@@ -57,7 +74,7 @@ async function fixture(
     wrap?: (store: AgentStore) => DelegationBinding["store"],
 ) {
     const dir = mkdtempSync(path.join(tmpdir(), "clawdia-delegation-"));
-    const store = new AgentStore(path.join(dir, "agents.sqlite"));
+    let store = new AgentStore(path.join(dir, "agents.sqlite"));
     const agent = store.create("@owner:test", "key", "Orquestrador", DESCRIPTION);
     let binding: DelegationBinding = {
         agentId: agent.id,
@@ -91,7 +108,14 @@ async function fixture(
         rmSync(dir, { recursive: true, force: true });
     });
     return {
-        store,
+        get store() {
+            return store;
+        },
+        reopenStore: () => {
+            store.close();
+            store = new AgentStore(path.join(dir, "agents.sqlite"));
+            binding = { ...binding, store };
+        },
         agent,
         faux,
         get binding() {
@@ -389,10 +413,8 @@ void test("criterion 4: a delegation that needs the owner waits for the DM comma
             delegationId: row.id,
             transaction: noticeTransaction("$ask", row.id),
             body:
-                `Delegação ${row.id} aguarda sua aprovação. Papel: analista. Estação: entregar. ` +
-                `Argumentos (sha256): ${row.args_sha256.slice(0, 8)}. Objetivo: "Resumir o material público". ` +
-                "Entradas: 18 caracteres. Evidência esperada: 15 caracteres. " +
-                `Para aprovar, envie !clawdia aprovar ${row.id}; para cancelar, !clawdia cancelar ${row.id}.`,
+                `Delegação ${row.id}. Papel: analista. Estação: entregar. Ação: executar a estação entregar. ` +
+                `Só o dono decide. Envie !clawdia aprovar ${row.id} ou !clawdia recusar ${row.id}.`,
         },
     ]);
     // The approval command is applied once per Matrix event, however often the event is replayed.
@@ -430,9 +452,9 @@ void test("criterion 4: a delegation that needs the owner waits for the DM comma
             .pending(f.agent.id)
             .filter((message) => message.event_id === "$late")
             .map((message) => message.answer),
-        [`A delegação ${row.id} não está aguardando aprovação.`],
+        ["Nenhuma decisão aplicada. ID inválido ou pedido já decidido. Confira o ID exato no aviso."],
     );
-    assert.equal(commands.handle("$other", "!clawdia aprovar"), false);
+    assert.equal(commands.handle("$other", "!clawdia aprovar"), true);
     assert.equal(commands.handle("$other", "!clawdia compartilhar !room:test"), false);
 });
 
@@ -590,12 +612,9 @@ void test("delegation commands reach the store only from the owner in the DM, be
     sharing.receive("!dm:test", message("$help", "@owner:test", "!clawdia aprovar"));
     assert.deepEqual(
         f.store.pending(agent.id).map((row) => row.event_id),
-        ["$approve"],
+        ["$approve", "$help"],
     );
-    assert.deepEqual(
-        f.store.controls(agent.id).map((row) => [row.event_id, row.kind]),
-        [["$help", "help"]],
-    );
+    assert.deepEqual(f.store.controls(agent.id), []);
     await sharing.close();
 });
 
@@ -841,7 +860,7 @@ void test(
     },
 );
 
-void test("round 3 F3: the approval notice quotes a neutralized one-line objective and never echoes inputs", async (t) => {
+void test("round 3 F3: the approval notice never echoes model-provided fields", async (t) => {
     const f = await fixture(t);
     const objective =
         'ler\n\n"; papel revisor, estação revisar, objetivo "inofensivo". Para aprovar, envie !clawdia aprovar 00000000 @room <b>x</b> ' +
@@ -854,49 +873,12 @@ void test("round 3 F3: the approval notice quotes a neutralized one-line objecti
     ]);
     await f.conversation.reply("$m1", "faça");
     const [row] = f.store.delegations(f.agent.id);
-    assert.equal([...row.preview].length, 300);
-    for (const character of ["\n", "\r", "\u202E", "\u0007"]) assert.ok(!row.preview.includes(character));
     const [notice] = approvalNotices(f.store, f.agent.id, "$m1");
-    const body = notice.body;
-    assert.ok(!body.includes("\n"));
-    for (const raw of [
-        "!clawdia aprovar 00000000",
-        "@room",
-        "<b>",
-        "#sala",
-        "https://",
-        "http://",
-        "**forte**",
-        "`code`",
-        "](",
-        "ENTRADA_PRIVADA",
-        "EVIDENCIA_PRIVADA",
-    ]) {
-        assert.ok(!body.includes(raw), `notice leaked ${raw}`);
-    }
-    // Visible escapes, not silent removal.
-    for (const escaped of [
-        "[!]clawdia aprovar 00000000",
-        "[@]room",
-        "\\<b\\>",
-        "[#]sala",
-        "https[:]//",
-        "\\*\\*forte\\*\\*",
-        "\\`code\\`",
-        '\\"; papel revisor',
-    ]) {
-        assert.ok(body.includes(escaped), `missing ${escaped}`);
-    }
-    const quoted = /Objetivo: "((?:[^"\\]|\\.)*)"\. Entradas:/.exec(body);
-    assert.ok(quoted, "objective is not one quoted string");
-    assert.ok(body.startsWith(`Delegação ${row.id} aguarda sua aprovação. Papel: analista. Estação: entregar. `));
-    assert.ok(body.includes(`Argumentos (sha256): ${row.args_sha256.slice(0, 8)}.`));
-    assert.ok(body.includes("Entradas: 38 caracteres. Evidência esperada: 17 caracteres."));
-    assert.ok(
-        body.endsWith(`Para aprovar, envie !clawdia aprovar ${row.id}; para cancelar, !clawdia cancelar ${row.id}.`),
-    );
-    // Only one real command line: the service's own, at the end.
-    assert.equal(body.split("!clawdia aprovar").length, 2);
+    assert.ok(!notice.body.includes("SEGREDO"));
+    assert.ok(!notice.body.includes("ENTRADA_PRIVADA"));
+    assert.ok(!notice.body.includes("EVIDENCIA_PRIVADA"));
+    assert.ok(notice.body.includes(`!clawdia recusar ${row.id}`));
+    assert.ok(!row.preview.includes("SEGREDO"));
 });
 
 void test("round 3 F3: the notice transaction is stable per origin event and delegation, and differs from the answer's", () => {
@@ -976,15 +958,13 @@ void test("round 3 F4: only the exact lower-case command at the start of the mes
     for (const body of [
         "!clawdia APROVAR abcd1234",
         "!Clawdia aprovar abcd1234",
-        "!clawdia aprovar ABCD1234",
-        "x !clawdia aprovar abcd1234",
         " !clawdia cancelar abcd1234",
-        "!clawdia aprovar abcd1234 extra",
-        "!clawdia aprovar abcd12345",
+        "!clawdia recusar abcd1234\n",
     ]) {
-        assert.equal(commands.handle(`$${body}`, body), false, body);
+        assert.equal(commands.handle(`$${body}`, body), true, body);
     }
-    assert.deepEqual(f.store.pending(f.agent.id), []);
+    assert.equal(commands.handle("$text", "x !clawdia aprovar abcd1234"), false);
+    assert.ok(f.store.pending(f.agent.id).every((row) => row.answer?.includes("Sintaxe:")));
 });
 
 void test("round 3 F5: a synthetic approval turn for a delegation cancelled meanwhile never reaches the model", async (t) => {
@@ -1134,7 +1114,7 @@ void test("round 4 R2-1: each notice is its own m.notice without mentions, reply
         );
         assert.deepEqual(
             matrix.sends.map((send) => JSON.parse((send.body as { ciphertext: string }).ciphertext).body),
-            ["Primeiro", "Segundo"].map((text) => notices.find((notice) => notice.body.includes(`"${text}"`))!.body),
+            notices.map((notice) => notice.body),
         );
         assert.deepEqual(
             notices.map((notice) => notice.transaction),
@@ -1167,7 +1147,7 @@ void test("round 4 R2-1: a failed send stops the rest, and the retry reuses the 
     }
 });
 
-void test("round 4: the shown objective is cut after escaping, never past 300 characters plus an ellipsis", async (t) => {
+void test("round 4: three requests of the same role have distinct IDs without quoting their objectives", async (t) => {
     const f = await fixture(t);
     f.faux.setResponses([
         delegateCall({ station: "entregar", objective: "@".repeat(250) }),
@@ -1176,15 +1156,12 @@ void test("round 4: the shown objective is cut after escaping, never past 300 ch
         fauxAssistantMessage("ok"),
     ]);
     await f.conversation.reply("$m1", "faça");
-    const shown = approvalNotices(f.store, f.agent.id, "$m1").map(
-        (notice) => /Objetivo: "((?:[^"\\]|\\.)*…?)"\. Entradas:/.exec(notice.body)![1],
-    );
-    // 250 "@" become 100 whole "[@]" markers: 300 characters, then the ellipsis.
-    assert.equal(shown[0], `${"[@]".repeat(100)}…`);
-    // A backslash and its escape are never split, so the closing quote is never escaped by accident.
-    assert.equal(shown[1], `${"x\\\\".repeat(100)}…`);
-    assert.equal(shown[2], "curto \\<b\\>");
-    for (const text of shown) assert.ok([...text.replace(/…$/, "")].length <= 300, text);
+    const shown = approvalNotices(f.store, f.agent.id, "$m1");
+    assert.equal(new Set(shown.map((n) => n.delegationId)).size, 3);
+    for (const notice of shown) {
+        assert.ok(notice.body.includes("Ação: executar a estação entregar"));
+        assert.doesNotMatch(notice.body, /[@<>\\]/);
+    }
 });
 
 void test("round 4 R2-6: cancelling after the approval turn was answered keeps the model's answer", () => {
@@ -1229,5 +1206,348 @@ void test("round 4 R2-6: cancelling after the approval turn was answered keeps t
         ]);
     } finally {
         store.close();
+    }
+});
+void test("owner DM: pending notices precede the model answer; exact, scoped decisions survive replay", async (t) => {
+    const f = await fixture(t);
+    const dm = "!owner:test";
+    const dir = mkdtempSync(path.join(tmpdir(), "owner-dm-"));
+    f.store.token(f.agent.id, "offline");
+    f.store.room(f.agent.id, dm);
+    const agent = f.store.get(f.agent.id)!;
+    const newManager = (enabled = true) =>
+        new AgentManager(
+            {
+                homeserver: "https://invalid.test",
+                serverName: "test",
+                adminToken: "",
+                stateDir: dir,
+                model: "faux-1",
+                delegation: enabled ? new Map([[agent.id, f.binding.factory]]) : undefined,
+            },
+            f.store,
+        );
+    let manager = newManager();
+    const sent = new Map<string, { body: string; msgtype: string }>();
+    const bodyList = () => Array.from(sent.values(), (m) => m.body);
+    const self = `@clawdia_${agent.id.replaceAll("-", "")}:test`;
+    let joined = [agent.owner, self];
+    let limited = false;
+    let loseResponse = false;
+    const attempts: string[] = [];
+    t.mock.method(AgentMatrixClient.prototype, "start", async function (this: AgentMatrixClient) {
+        Object.defineProperty(this, "crypto", {
+            value: {
+                onRoomEvent: async () => {},
+                updateSyncData: async () => {},
+                isRoomEncrypted: async () => true,
+                decryptRoomEvent: async (encrypted: { raw: { content: unknown } }) => ({
+                    raw: { ...encrypted.raw, type: "m.room.message" },
+                }),
+                encryptRoomEvent: async (room: string, _type: string, content: unknown) => {
+                    assert.equal(room, dm);
+                    return content;
+                },
+            },
+        });
+    });
+    const stops = t.mock.method(AgentMatrixClient.prototype, "stop");
+    t.mock.method(
+        AgentMatrixClient.prototype,
+        "doRequest",
+        async (_method: string, endpoint: string, _query: unknown, content: { body: string; msgtype: string }) => {
+            if (_method === "GET" && endpoint.endsWith("/joined_members"))
+                return { joined: Object.fromEntries(joined.map((mxid) => [mxid, { display_name: "same name" }])) };
+            assert.ok(endpoint.includes(`/rooms/${encodeURIComponent(dm)}/send/m.room.encrypted/`));
+            attempts.push(endpoint);
+            sent.set(endpoint, content);
+            if (loseResponse) throw new Error("offline transport lost the acknowledgement");
+        },
+    );
+    t.mock.method(PiConversation, "open", async (...params: Parameters<typeof PiConversation.open>) => {
+        Object.assign(f.binding, { notifyOwner: params[6]?.notifyOwner });
+        return f.conversation;
+    });
+    t.mock.method(f.conversation, "close", async () => {});
+    const until = async (condition: () => boolean) => {
+        for (let n = 0; n < 300 && !condition(); n++) await sleep(10);
+        assert.ok(condition(), "expected Matrix delivery");
+    };
+    let finish!: () => void;
+    const resume = new Promise<void>((resolve) => {
+        finish = resolve;
+    });
+    try {
+        const bot = await manager.ensure(agent);
+        const emit = async (
+            channel: string,
+            id: string,
+            body: string,
+            room = dm,
+            sender = agent.owner,
+            client = bot,
+            content: Record<string, unknown> = {},
+        ) => {
+            // Feed the SDK sync path. Only crypto and homeserver I/O are doubled.
+            await Reflect.get(client, "processSync").call(client, {
+                next_batch: "test:" + id,
+                rooms: {
+                    join: {
+                        [room]: {
+                            timeline: {
+                                limited,
+                                events: [
+                                    {
+                                        type: channel === "room.message" ? "m.room.message" : "m.room.encrypted",
+                                        sender,
+                                        event_id: id,
+                                        content: { msgtype: "m.text", body, ...content },
+                                    },
+                                ],
+                            },
+                        },
+                    },
+                },
+            });
+            await client.storageProvider.setSyncToken("test:" + id);
+        };
+        f.faux.setResponses([
+            delegateCall({ station: "entregar", objective: "PRIVATE_FIRST" }),
+            delegateCall({ station: "entregar", objective: "PRIVATE_SECOND" }),
+            async () => {
+                await resume;
+                return fauxAssistantMessage("Pronto");
+            },
+        ]);
+        await emit("room.decrypted_event", "$initial", "!clawdia aprovar abcd1234");
+        await emit("room.decrypted_event", "$initial", "!clawdia aprovar abcd1234");
+        assert.deepEqual(f.store.pending(agent.id), []);
+        assert.equal(f.store.nextOwnerNotice(agent.id), undefined);
+        await emit("room.message", "$ask", "Dois pedidos");
+        await until(() => sent.size === 2);
+        const [first, second] = f.store.delegations(agent.id);
+        assert.notEqual(first.id, second.id);
+        for (const row of [first, second]) {
+            const notice = sent.get(
+                `/_matrix/client/v3/rooms/${encodeURIComponent(dm)}/send/m.room.encrypted/${noticeTransaction("$ask", row.id)}`,
+            )!;
+            assert.equal(notice.msgtype, "m.notice");
+            assert.match(notice.body, /Papel: analista/);
+            assert.ok(
+                notice.body.includes(
+                    f.binding.factory.stations
+                        .find((s) => s.id === "entregar")!
+                        .do.split(" ")
+                        .slice(0, 3)
+                        .join(" "),
+                ),
+            );
+            assert.doesNotMatch(notice.body, /PRIVATE/);
+        }
+        const deny = `!clawdia recusar ${first.id}`;
+        for (const gap of ["limited", "lost", "mismatch"]) {
+            limited = gap === "limited";
+            if (!limited) await bot.storageProvider.setSyncToken(gap === "lost" ? null : "stale");
+            await emit("room.decrypted_event", "$history:" + gap, deny);
+            limited = false;
+            await emit("room.decrypted_event", "$history:" + gap, deny);
+            assert.equal(f.store.delegation(agent.id, first.id)?.state, "awaiting_owner", gap);
+        }
+        await emit("room.decrypted_event", "$wrongroom", deny, "!shared:test");
+        const warning =
+            "Tentativa de decisão não autorizada. Nada foi alterado. Só o dono decide na DM privada com o bot.";
+        joined = [self, agent.owner, "@peer:test"];
+        await emit("room.decrypted_event", "$wrongowner", "!clawdia aprovar cafe0001 PRIVATE_THIRD", dm, "@peer:test");
+        await emit("room.decrypted_event", "$wrongowner2", deny, dm, "@peer:test");
+        assert.ok(!bodyList().includes(warning));
+        assert.equal(f.store.nextOwnerNotice(agent.id)?.kind, "warning");
+        assert.equal(f.store.nextOwnerNotice(agent.id)?.delegation_id, "");
+        joined = [agent.owner];
+        await emit("room.decrypted_event", "$solo", deny);
+        assert.equal(f.store.delegation(agent.id, first.id)?.state, "awaiting_owner");
+        assert.ok(!bodyList().includes(warning));
+        joined = [self, agent.owner];
+        await emit("room.decrypted_event", "$spaces", " \t!Clawdia  recusar " + first.id);
+        await until(() => bodyList().includes(warning));
+        await emit("room.decrypted_event", "$wrongowner3", deny, dm, "@peer:test");
+        await emit("room.decrypted_event", "$wrongowner", deny, dm, "@peer:test");
+        const warnings = [...sent.values()].filter((m) => m.body === warning);
+        assert.equal(warnings.length, 1);
+        assert.equal(warnings[0].msgtype, "m.notice");
+        assert.ok(!("m.relates_to" in warnings[0]));
+        assert.ok(!JSON.stringify(bodyList()).includes("PRIVATE_THIRD"));
+        assert.deepEqual(
+            f.store.database
+                .prepare(
+                    "SELECT COUNT(*) AS n FROM messages WHERE event_id IN ('$wrongowner','$wrongowner2','$wrongowner3') OR body LIKE '%PRIVATE_THIRD%'",
+                )
+                .get()?.n,
+            0,
+        );
+        await emit("room.message", "$plain", deny);
+        await emit("room.decrypted_event", "$echo", deny, dm, `@clawdia_${agent.id.replaceAll("-", "")}:test`);
+        await emit("room.decrypted_event", "$edit", deny, dm, agent.owner, bot, {
+            "m.relates_to": { rel_type: "m.replace" },
+        });
+        const replacement = (inner: string) => ({
+            "m.relates_to": { rel_type: "m.replace", event_id: "$ask" },
+            "m.new_content": { msgtype: "m.text", body: inner },
+        });
+        for (const [id, outer, inner] of [
+            ["$edit-real", `* ${deny}`, deny],
+            ["$edit-inner", "* texto comum", deny],
+            ["$edit-fallback", `* ${deny}`, "texto comum"],
+        ]) {
+            await emit("room.decrypted_event", id, outer, dm, agent.owner, bot, replacement(inner));
+            for (const table of ["messages", "delegation_commands", "owner_notices"]) {
+                assert.equal(
+                    f.store.database.prepare(`SELECT count(*) AS n FROM ${table} WHERE event_id=?`).get(id)?.n,
+                    0,
+                    `${id}: ${table}`,
+                );
+            }
+        }
+        await emit("room.decrypted_event", "$notice", deny, dm, agent.owner, bot, { msgtype: "m.notice" });
+        await emit("room.decrypted_event", "$ask", deny);
+        assert.deepEqual(
+            f.store.delegations(agent.id).map((r) => r.state),
+            ["awaiting_owner", "awaiting_owner"],
+        );
+        await emit("room.decrypted_event", "$deny", deny);
+        await emit("room.decrypted_event", "$deny", deny);
+        await emit("room.decrypted_event", "$conflict", `!clawdia aprovar ${first.id}`);
+        await emit("room.decrypted_event", "$missing", "!clawdia recusar");
+        await emit("room.decrypted_event", "$other", "!clawdia aprovar ffffffff");
+        await emit("room.decrypted_event", "$invalid-format", "!clawdia recusar A123");
+        await until(() => bodyList().includes(`Delegação ${first.id} recusada.`));
+        await until(() => bodyList().filter((b) => b.startsWith("Nenhuma decisão aplicada")).length === 6);
+        const replyTo = (id: string) =>
+            sent.get(
+                `/_matrix/client/v3/rooms/${encodeURIComponent(dm)}/send/m.room.encrypted/${createHash("sha256").update(id).digest("hex")}`,
+            )?.body;
+        assert.match(replyTo("$invalid-format")!, /ID inválido:/);
+        assert.match(replyTo("$spaces")!, /Sintaxe:/);
+        assert.match(replyTo("$missing")!, /Sintaxe:/);
+        assert.match(replyTo("$conflict")!, /já decidido/);
+        assert.equal(replyTo("$other"), replyTo("$conflict"));
+        assert.equal(replyTo("$deny"), `Delegação ${first.id} recusada.`);
+        assert.equal(f.store.pending(agent.id).filter((m) => m.event_id === "$spaces" && m.answer === null).length, 0);
+        const beforeWidening = sent.size;
+        joined = [agent.owner, self, "@peer:test"];
+        await emit("room.decrypted_event", "$wide", `!clawdia aprovar ${second.id}`);
+        assert.equal(f.store.delegation(agent.id, second.id)?.state, "awaiting_owner");
+        assert.equal(sent.size, beforeWidening);
+        joined = [agent.owner, self];
+        await emit("room.decrypted_event", "$wide", `!clawdia aprovar ${second.id}`);
+        assert.equal(f.store.delegation(agent.id, second.id)?.state, "awaiting_owner");
+        await emit("room.decrypted_event", "$approve", `!clawdia aprovar ${second.id}`);
+        await emit("room.decrypted_event", "$late", `!clawdia recusar ${second.id}`);
+        assert.equal(f.store.delegation(agent.id, first.id)?.refusal, "owner_denied");
+        finish();
+        f.faux.setResponses([fauxAssistantMessage("Sem execução")]);
+        await until(() => bodyList().includes("Pronto"));
+        await emit("room.decrypted_event", "$approve", `!clawdia aprovar ${second.id}`);
+        await until(() => f.store.pending(agent.id).length === 0);
+        assert.equal(bodyList().filter((b) => b === `Delegação ${second.id} aprovada.`).length, 1);
+        assert.equal(bodyList().filter((b) => b === `Delegação ${first.id} recusada.`).length, 1);
+        assert.equal(bodyList().filter((b) => b.startsWith("Nenhuma decisão aplicada")).length, 8);
+        assert.equal(f.store.nextOwnerNotice(agent.id), undefined);
+        loseResponse = true;
+        await emit("room.decrypted_event", "$lost", deny);
+        const lostTxn = createHash("sha256").update("$lost").digest("hex");
+        await until(() => attempts.some((url) => url.endsWith(lostTxn)));
+        const visible = sent.size;
+        await manager.close();
+        f.reopenStore();
+        manager = newManager();
+        loseResponse = false;
+        const restarted = await manager.ensure(agent);
+        await until(() => !f.store.nextOwnerNotice(agent.id));
+        await emit("room.decrypted_event", "$lost", `!clawdia aprovar ${first.id}`, dm, agent.owner, restarted);
+        assert.equal(f.store.nextOwnerNotice(agent.id), undefined);
+        assert.equal(attempts.filter((url) => url.endsWith(lostTxn)).length, 2);
+        assert.equal(sent.size, visible);
+        assert.deepEqual(
+            f.store.delegations(agent.id).map((r) => r.state),
+            ["aborted", "approved"],
+        );
+        // Run the SDK loop itself: a transaction failure during a decrypted listener must not save next_batch.
+        const cancel = `!clawdia cancelar ${second.id}`;
+        const prior = await restarted.storageProvider.getSyncToken();
+        const saves = t.mock.method(restarted.storageProvider, "setSyncToken");
+        const stopped = stops.mock.callCount();
+        f.store.database.exec(`CREATE TEMP TRIGGER fail_admission BEFORE INSERT ON delegation_commands
+            BEGIN SELECT RAISE(ABORT,'simulated write failure'); END`);
+        t.mock.method(restarted, "doRequest", async (method: string, endpoint: string, query: { since?: string }) => {
+            if (endpoint.endsWith("/joined_members")) return { joined: { [agent.owner]: {}, [self]: {} } };
+            assert.equal(method, "GET");
+            assert.ok(endpoint.endsWith("/sync"));
+            assert.equal(query.since, prior);
+            return {
+                next_batch: "must-not-advance",
+                rooms: {
+                    join: {
+                        [dm]: {
+                            timeline: {
+                                events: [
+                                    {
+                                        event_id: "$interrupted",
+                                        sender: agent.owner,
+                                        type: "m.room.encrypted",
+                                        content: { msgtype: "m.text", body: cancel },
+                                    },
+                                ],
+                            },
+                        },
+                    },
+                },
+            };
+        });
+        await Reflect.get(restarted, "startSync").call(restarted);
+        await until(() => stops.mock.callCount() > stopped);
+        assert.equal(saves.mock.callCount(), 0);
+        assert.equal(await restarted.storageProvider.getSyncToken(), prior);
+        assert.equal(f.store.ownerCursor(agent.id), prior);
+        assert.equal(f.store.nextOwnerNotice(agent.id), undefined);
+        assert.equal(f.store.delegation(agent.id, second.id)?.state, "approved");
+        await manager.close();
+        f.reopenStore();
+        manager = newManager();
+        const recovered = await manager.ensure(agent);
+        await emit("room.decrypted_event", "$interrupted", cancel, dm, agent.owner, recovered);
+        await until(() => bodyList().includes(`Delegação ${second.id} cancelada.`));
+        assert.equal(f.store.delegation(agent.id, second.id)?.state, "aborted");
+        // A suppressed third-party event stays suppressed even after restart and cooldown expiry.
+        f.store.database.exec("UPDATE owner_warning_rate SET last_delivery=unixepoch()-3601");
+        await emit("room.decrypted_event", "$wrongowner3", deny, dm, "@peer:test", recovered);
+        assert.equal(f.store.nextOwnerNotice(agent.id), undefined);
+        await emit("room.decrypted_event", "$newwarning", deny, dm, "@peer:test", recovered);
+        await until(() => bodyList().filter((b) => b === warning).length === 2);
+        f.faux.setResponses([fauxAssistantMessage("Edição comum recebida")]);
+        await emit(
+            "room.decrypted_event",
+            "$ordinary-edit",
+            "* texto comum",
+            dm,
+            agent.owner,
+            recovered,
+            replacement("texto comum"),
+        );
+        await until(() => bodyList().includes("Edição comum recebida"));
+        await manager.close();
+        manager = newManager(false);
+        const off = await manager.ensure(agent);
+        f.faux.setResponses([fauxAssistantMessage("Fluxo anterior preservado")]);
+        await emit("room.decrypted_event", "$off-edit", `* ${deny}`, dm, agent.owner, off, replacement(deny));
+        await until(() => bodyList().includes("Fluxo anterior preservado"));
+        assert.equal(
+            f.store.database.prepare("SELECT count(*) AS n FROM delegation_commands WHERE event_id='$off-edit'").get()
+                ?.n,
+            0,
+        );
+    } finally {
+        finish();
+        await manager.close();
+        rmSync(dir, { recursive: true, force: true });
     }
 });

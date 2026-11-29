@@ -597,10 +597,12 @@ void test("without delegation the new owner commands still get the help reply", 
     const f = await fixture(t);
     f.sharing.receive(dm, f.message("$approve", owner, "!clawdia aprovar abcd1234", false));
     f.sharing.receive(dm, f.message("$cancel", owner, "!clawdia cancelar abcd1234", false));
+    f.sharing.receive(dm, f.message("$deny", owner, "!clawdia recusar abcd1234", false));
     await f.sharing.tick();
     assert.deepEqual(
         f.encrypted.filter((event) => event.room === dm).map((event) => event.content.body),
         [
+            "Use !clawdia compartilhar <link da sala> ou !clawdia revogar <link da sala>.",
             "Use !clawdia compartilhar <link da sala> ou !clawdia revogar <link da sala>.",
             "Use !clawdia compartilhar <link da sala> ou !clawdia revogar <link da sala>.",
         ],

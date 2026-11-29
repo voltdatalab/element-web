@@ -104,14 +104,23 @@ Um agente vinculado a uma factory (`src/factories`) pode delegar uma tarefa a um
 
 O recurso vem desligado. `ELEMENT_AGENTS_DELEGATION=1` o liga; qualquer outro valor, ou a ausência, mantém o comportamento anterior. `ELEMENT_AGENTS_FACTORY_BINDINGS` vincula agentes a factories em JSON, por exemplo `{"<id-do-agente>": "principal"}`. O id do agente é o UUID do store e o id da factory segue o formato dos manifestos. Com o recurso ligado, JSON inválido, id inválido ou manifesto inválido interrompem a inicialização. O log mostra o código do erro e, para manifesto, o caminho do arquivo, que contém o id da factory; nunca mostra o JSON configurado nem o conteúdo do arquivo. Os manifestos são lidos uma vez na inicialização, e cada delegação grava o hash da versão com que foi autorizada.
 
-Quando uma delegação precisa do dono, o serviço envia na DM um aviso próprio (`m.notice`) com papel, estação, id, prefixo do sha256 dos argumentos, o objetivo entre aspas e o tamanho das entradas. O dono responde na DM:
+Ao entrar em `awaiting_owner`, **cada** pedido gera um `m.notice` cifrado na DM original, mesmo que o modelo ainda não tenha terminado o turno. Exemplo (ID ilustrativo):
 
 ```text
-!clawdia aprovar <id>
-!clawdia cancelar <id>
+Delegação 7ca013bf. Papel: analista. Estação: entregar. Ação: Publicar, gastar ou agir fora do sistema só depois do OK do dono Mostrar antes o que sai e para onde. Só o dono decide. Envie !clawdia aprovar 7ca013bf ou !clawdia recusar 7ca013bf.
 ```
 
-Com o recurso desligado, esses comandos recebem a mesma resposta de ajuda de antes. Cancelar aborta o filho em execução. Depois de cancelada, a delegação não produz resultado nem volta a ser aprovada. Se o serviço cair entre o cancelamento e a parada do filho, o filho pode fazer uma chamada ao modelo na retomada; esse resultado é descartado.
+A ação é uma linha curta derivada da estação no manifesto autorizado, não um resumo do encargo. Se a versão original não estiver disponível, o aviso identifica a estação sem usar o texto de outro manifesto. O aviso não mostra objetivo livre, entradas, evidência, histórico nem prévias antigas; ele é separado da resposta normal do modelo na DM. Pedidos do mesmo papel têm IDs distintos naquela DM; os IDs anteriores de oito caracteres continuam válidos.
+
+Só a mensagem de texto descriptografada do MXID do dono na DM original decide. Copie o comando com o ID inteiro. A primeira decisão vence: aprovar autoriza retomar **aqueles argumentos**; recusar encerra o pedido sem executar o filho. A confirmação do serviço não significa que o filho já executou. Revisão, resposta do modelo, edição de mensagem ou texto de outro membro não valem como aprovação. O comando é literal: verbo em minúsculas, um espaço entre os campos, ID de oito caracteres hexadecimais minúsculos e nada depois. Uma tentativa com sintaxe incorreta recebe ajuda, não vira entrada para o modelo. ID desconhecido e pedido já decidido recebem o mesmo erro, sem confirmar a existência de um alvo.
+
+Se outra pessoa tentar decidir na DM original, nada muda. O serviço avisa **somente o dono**, quando a DM tiver exatamente o dono e o bot: “Tentativa de decisão não autorizada. Nada foi alterado. Só o dono decide na DM privada com o bot.” O aviso não cita a mensagem nem guarda o remetente, o texto ou o ID de delegação fornecido. O ID do evento Matrix impede repetição; há no máximo um aviso pendente e um intervalo mínimo de uma hora após a entrega. Não há resposta em grupo, contato com o terceiro nem aviso por eco do bot.
+
+Na primeira timeline da DM, em timeline limitada ou quando o cursor não coincide com o último lote registrado, o serviço descarta os comandos históricos e guarda os IDs de evento **antes** de descriptografar. Reenviar o mesmo evento não o torna válido; após restabelecer a continuidade, o dono precisa enviar uma nova mensagem. Uma falha local de admissão interrompe o sync sem avançar o cursor do SDK.
+
+Decisão e fila de confirmação são gravadas na mesma transação SQLite. Aprovar ou recusar exige também uma conferência da audiência do lote de sincronização; se falhar, o dono precisa enviar um novo comando na DM privada. O serviço verifica a audiência antes de cifrar e antes de enviar cada aviso; uma audiência ampliada ou uma falha de envio deixa o aviso pendente. Após reinício tenta de novo com a mesma transação Matrix no mesmo dispositivo. Eventos repetidos não aplicam uma segunda decisão. Um envio já aceito pelo servidor não pode ser recolhido se a audiência mudar depois.
+
+`!clawdia cancelar <id>` continua independente: também pode interromper um filho já em execução. Depois de cancelada, a delegação não produz resultado nem volta a ser aprovada. Se o serviço cair entre o cancelamento e a parada do filho, ele pode fazer uma chamada ao modelo na retomada; o resultado é descartado. Com a delegação desligada, os comandos continuam no fluxo de ajuda anterior.
 
 Limites desta etapa: o filho não tem ferramentas e vê só o encargo serializado pelo backend, nunca o histórico da DM; papéis persistentes e papéis que exigem isolamento (`container`, `microvm`) são sempre recusados; o filho usa o mesmo modelo configurado do serviço, e a faixa de modelo do papel fica só registrada.
 
