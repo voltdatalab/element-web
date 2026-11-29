@@ -1,0 +1,61 @@
+# Copyright 2026 Volt Data Lab
+#
+# SPDX-License-Identifier: AGPL-3.0-only
+# Please see LICENSE in the repository root for full details.
+#
+# Mapa de risco da factory principal. Toda área aqui exige o OK do dono antes de agir.
+
+version: 1
+owner: Example Owner
+
+areas:
+    - id: factory
+      why: Muda as regras que o orquestrador e os especialistas seguem.
+      evidence: Diff dos manifestos com os testes do validador passando.
+      match:
+          paths:
+              - apps/agents/src/factories/**
+              - apps/agents/src/FactoryManifest.ts
+              - apps/agents/src/FactoryManifest.test.ts
+              - apps/agents/src/factoryTypes.ts
+              - apps/agents/package.json
+              - pnpm-lock.yaml
+
+    - id: identidades
+      why: Cria uma identidade que continua existindo depois do pedido.
+      evidence: Nome, papel e motivo da nova identidade, aprovados pelo dono.
+      match:
+          actions:
+              - criar_papel_persistente
+              - criar_conta_matrix
+
+    - id: credenciais
+      why: Um segredo vazado dá acesso às contas e serviços do dono.
+      evidence: Lista do que muda em segredos, sem mostrar nenhum valor.
+      match:
+          paths:
+              - "**/.env"
+              - "**/.env.*"
+              - apps/agents/src/CodexAccessCredentials.ts
+          actions:
+              - ler_segredo
+              - criar_credencial
+              - trocar_credencial
+
+    - id: acoes-externas
+      why: Uma ação fora do sistema não se desfaz voltando um commit.
+      evidence: O que vai sair, para quem e quanto custa, mostrado antes de agir.
+      match:
+          actions:
+              - publicar
+              - gastar
+              - enviar_mensagem_externa
+
+    - id: infra
+      why: Mexer em servidor pode derrubar o serviço e as conversas de todos.
+      evidence: Comando exato, servidor alvo e como voltar atrás.
+      match:
+          actions:
+              - alterar_servidor
+              - reiniciar_servico
+              - criar_maquina

@@ -69,7 +69,10 @@ export class ServiceCodexCredentials implements CredentialStore {
     private readonly marker: string;
     private readonly legacy: CodexAccessCredentials;
 
-    public constructor(file: string, legacy = "/data/codex-access.json") {
+    private readonly ownedOnly: boolean;
+
+    public constructor(file: string, legacy = "/data/codex-access.json", ownedOnly = false) {
+        this.ownedOnly = ownedOnly;
         if (
             !path.isAbsolute(file) ||
             [path.resolve(file), `${path.resolve(file)}.pending`].includes(path.resolve(legacy))
@@ -82,10 +85,11 @@ export class ServiceCodexCredentials implements CredentialStore {
     }
 
     /** Use the same path resolution in the service and in the operator bootstrap. */
-    public static fromEnv(env: NodeJS.ProcessEnv): ServiceCodexCredentials {
+    public static fromEnv(env: NodeJS.ProcessEnv, ownedOnly = false): ServiceCodexCredentials {
         return new ServiceCodexCredentials(
             env.PI_CODEX_OAUTH_FILE ?? "/data/codex-service/oauth.json",
             env.PI_CODEX_ACCESS_FILE,
+            ownedOnly,
         );
     }
 
@@ -209,6 +213,7 @@ export class ServiceCodexCredentials implements CredentialStore {
         if (id !== provider) return undefined;
         return this.locked(async (volume) => {
             const current = await this.state(volume);
+            if (this.ownedOnly && (!current || current === "legacy")) throw new Error("service_oauth_required");
             return current === "legacy" ? this.legacy.read(id) : current;
         }, options);
     }

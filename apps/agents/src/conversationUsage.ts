@@ -26,14 +26,23 @@ function tokens(value: unknown): number | null {
 export class ConversationUsage {
     private readonly db: DatabaseSync;
     private readonly conversation: string;
-    private readonly scope: "dm" | "room";
+    private readonly scope: "dm" | "room" | "child";
     private execution?: string;
     private ordinal = 0;
     private warned = false;
     private readonly requestedTools = new Map<string, { provider: string; model: string }>();
 
-    public constructor(db: DatabaseSync, agent: string, grant?: { room_id: string; revision: number }) {
+    public constructor(
+        db: DatabaseSync,
+        agent: string,
+        grant?: { room_id: string; revision: number } | { child: string },
+    ) {
         this.db = db;
+        if (grant && "child" in grant) {
+            this.scope = "child";
+            this.conversation = opaque("child", agent, grant.child);
+            return;
+        }
         this.scope = grant ? "room" : "dm";
         this.conversation = grant ? opaque("room", agent, grant.room_id, grant.revision) : opaque("dm", agent);
     }

@@ -16,7 +16,8 @@
         "@earendil-works/pi-ai": "1.5.2",
         "@earendil-works/pi-durable": "1.5.2",
         "matrix-bot-sdk": "0.8.0",
-        "proper-lockfile": "4.1.2"
+        "proper-lockfile": "4.1.2",
+        "yaml": "2.9.1"
     },
     "devDependencies": {
         "@types/node": "catalog:",

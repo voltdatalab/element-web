@@ -12,16 +12,21 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels, type Models, type ModelsDeferredFetchOptions } from "@earendil-works/pi-ai/models";
 import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-codex";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
-import { AssistantEntry, createRegistry, Harness } from "@earendil-works/pi-durable";
+import { AssistantEntry, createRegistry, Harness, type Registry } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { createMachineTools } from "./machineTools.ts";
+import { createDelegationExtension, delegationInstructions, type DelegationBinding } from "./delegation.ts";
+import type { ResolvedFactory } from "./factoryTypes.ts";
 import type { FirecrackerMachine } from "./FirecrackerMachine.ts";
 import type { MachineArtifact } from "./MachineArtifact.ts";
 import { ServiceCodexCredentials } from "./ServiceCodexCredentials.ts";
 import { refreshServiceCodex } from "./codexRefresh.ts";
 
 /** Resolve only the installation's explicitly selected provider and private credentials. */
-export function createInstallationModels(env: NodeJS.ProcessEnv = process.env): {
+export function createInstallationModels(
+    env: NodeJS.ProcessEnv = process.env,
+    ownedOnly = false,
+): {
     models: ReturnType<typeof createModels>;
     provider: string;
 } {
@@ -29,7 +34,7 @@ export function createInstallationModels(env: NodeJS.ProcessEnv = process.env): 
     if (provider !== "openai" && provider !== "openai-codex") throw new Error("model_provider_not_supported");
     if (provider === "openai" && !env.OPENAI_API_KEY) throw new Error("model_not_configured");
     const models = createModels({
-        credentials: provider === "openai-codex" ? ServiceCodexCredentials.fromEnv(env) : undefined,
+        credentials: provider === "openai-codex" ? ServiceCodexCredentials.fromEnv(env, ownedOnly) : undefined,
         authContext: { env: (name) => Promise.resolve(env[name]), fileExists: () => Promise.resolve(false) },
     });
     if (provider === "openai-codex") {
@@ -144,6 +149,36 @@ export function finalPiAnswer(file: string, event: string, prompt: string): stri
     }
 }
 
+/**
+ * Tools of one Pi file: the machine tools with a workspace, and `delegate` only for a DM bound to a factory. Room
+ * conversations pass neither, so they never get either.
+ */
+export function createConversationRegistry(
+    workspace?: { machine: FirecrackerMachine; record: (callId: string, file: MachineArtifact) => void },
+    delegation?: DelegationBinding,
+): Registry {
+    const registry = createRegistry();
+    if (workspace) registry.install(createMachineTools(workspace.machine, workspace.record));
+    if (delegation) registry.install(createDelegationExtension(delegation));
+    return registry;
+}
+
+/** Instructions of a DM or room conversation; a bound factory adds one paragraph about `delegate`. */
+export function conversationInstructions(
+    name: string,
+    description: string,
+    workspace: boolean,
+    factory?: ResolvedFactory,
+): string {
+    return (
+        `Your name is ${name}. ${description} Reply in the user's language. ` +
+        (workspace
+            ? "Use the provided tools for all files and machine operations. Never claim a file was created or read without a successful tool result. File tools automatically attach the actual file to the DM. Your workspace is private to you and persists across machine restarts."
+            : "") +
+        (factory ? delegationInstructions(factory) : "")
+    );
+}
+
 /** Durable Pi conversation with the installation's explicitly configured model. */
 export class PiConversation {
     private readonly harness: Harness;
@@ -176,9 +211,13 @@ export class PiConversation {
         authorize?: () => Promise<void>,
         installation = createInstallationModels,
         usage?: ConversationUsage,
+        delegation?: DelegationBinding,
+        childTurns?: number,
     ): Promise<PiConversation> {
         await authorize?.();
-        const { models, provider } = installation();
+        const { models, provider } = installation(undefined, !!(delegation || childTurns));
+        if ((delegation || childTurns) && provider !== "openai-codex")
+            throw new Error("delegation_requires_service_codex");
         if (!models.getModel(provider, modelId)) throw new Error("model_not_supported");
         const registry = createRegistry();
         if (usage) for (const installed of models.getProviders()) usage.observe(models, installed.id);
@@ -186,23 +225,82 @@ export class PiConversation {
             registry.install(
                 createMachineTools(workspace.machine, workspace.record, (task, callId) => usage?.invoked(task, callId)),
             );
+        if (delegation)
+            registry.install(
+                createDelegationExtension({
+                    ...delegation,
+                    runChild:
+                        delegation.runChild ??
+                        (async () => {
+                            throw new Error("child_runner_unavailable");
+                        }),
+                    invoked: (task, call) => usage?.invoked(task, call),
+                }),
+            );
         if (authorize) guardRoomModels(models, authorize);
+        if (childTurns) await authorize?.();
         const harness = await Harness.open(await openNodeSqliteStorage(path), { models, registry }, BACKGROUND_CONTEXT);
         try {
             // submit(), wait() and abort() can all start the whole scheduler. Never expose a dirty harness.
             await assertIdlePi(harness);
             if (!(await models.getAuth(provider))) throw new Error("model_not_configured");
-            await harness.root(BACKGROUND_CONTEXT, {
+            const root = await harness.root(BACKGROUND_CONTEXT, {
                 agent: {
                     model: { provider, modelId },
-                    instructions:
-                        `Your name is ${name}. ${description} Reply in the user's language. ` +
-                        (workspace
-                            ? "Use the provided tools for all files and machine operations. Never claim a file was created or read without a successful tool result. File tools automatically attach the actual file to the DM. Your workspace is private to you and persists across machine restarts."
-                            : ""),
-                    maxTurns: workspace ? 8 : 4,
+                    instructions: conversationInstructions(name, description, !!workspace),
+                    maxTurns: childTurns ?? (workspace ? 8 : 4),
                 },
             });
+            if (delegation) {
+                // root(options) leaves existing :5 configuration untouched. Capture that exact persisted value
+                // once per activation, before configure() can replace anything (including the model).
+                const db = new DatabaseSync(path);
+                try {
+                    db.exec(`BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS factory_root_baselines(id INTEGER PRIMARY KEY,document_id INTEGER NOT NULL,content TEXT NOT NULL);
+                        CREATE TABLE IF NOT EXISTS factory_root_restored(id INTEGER PRIMARY KEY)`);
+                    if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='factory_instruction_pairs'").get())
+                        throw new Error("factory_origin_unknown");
+                    if (
+                        !db
+                            .prepare(
+                                "SELECT 1 FROM factory_root_baselines WHERE id NOT IN (SELECT id FROM factory_root_restored)",
+                            )
+                            .get()
+                    ) {
+                        const rows = db
+                            .prepare(
+                                `SELECT r.* FROM documents d JOIN document_revisions r ON r.document_id=d.id WHERE d.kind='"pi.agent"' AND d.scope_kind='conversation' AND d.owner_id=1 AND d.retired_at IS NULL ORDER BY r.seq DESC`,
+                            )
+                            .all();
+                        const current = rows[0];
+                        if (
+                            new Set(rows.map((r) => r.document_id)).size !== 1 ||
+                            current.kind !== "base" ||
+                            current.version !== 1 ||
+                            typeof current.content !== "string"
+                        )
+                            throw new Error("factory_origin_unknown");
+                        db.prepare("INSERT INTO factory_root_baselines(document_id,content) VALUES (?,?)").run(
+                            current.document_id,
+                            current.content,
+                        );
+                    }
+                    db.exec("COMMIT");
+                } finally {
+                    db.close();
+                }
+            }
+            if (delegation || childTurns) {
+                // root(options) initializes only a new root. Rebind the effective model on existing DMs.
+                await root.configure(
+                    {
+                        model: { provider, modelId },
+                        instructions: conversationInstructions(name, description, !!workspace, delegation?.factory),
+                        ...(childTurns ? { extensions: [], tools: [], modelTools: [], maxTurns: childTurns } : {}),
+                    },
+                    BACKGROUND_CONTEXT,
+                );
+            }
             await authorize?.();
             // The reconciled turn starts scheduling through submit(), never on open.
             return new PiConversation(

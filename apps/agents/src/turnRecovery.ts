@@ -29,8 +29,55 @@ async function checkPi(file: string): Promise<void> {
     }
 }
 
+/** Restore the pre-activation root configuration without rewriting the transcript. */
+function projectParent(file: string): void {
+    const pi = new DatabaseSync(file);
+    try {
+        pi.exec("BEGIN IMMEDIATE");
+        const roots = pi
+            .prepare(
+                `SELECT r.* FROM document_revisions r JOIN documents d ON d.id=r.document_id WHERE d.kind='"pi.agent"' AND d.owner_id=1 AND d.scope_kind='conversation' AND d.retired_at IS NULL ORDER BY r.seq DESC`,
+            )
+            .all();
+        if (new Set(roots.map((r) => r.document_id)).size !== 1) throw new Error("factory_root_unknown");
+        const current = roots[0];
+        if (!current || current.kind !== "base" || current.version !== 1 || typeof current.content !== "string")
+            throw new Error("factory_root_unknown");
+        if (pi.prepare("SELECT 1 FROM sqlite_master WHERE name='factory_instruction_pairs'").get())
+            throw new Error("factory_origin_unknown");
+        if (pi.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='factory_root_baselines'").get()) {
+            const rows = pi
+                .prepare("SELECT * FROM factory_root_baselines WHERE id NOT IN (SELECT id FROM factory_root_restored)")
+                .all();
+            if (rows.length > 1) throw new Error("factory_root_unknown");
+            const prior = rows[0];
+            if (prior) {
+                if (prior.document_id !== current.document_id || typeof prior.content !== "string")
+                    throw new Error("factory_root_unknown");
+                pi.exec(
+                    "CREATE TABLE IF NOT EXISTS factory_projected_configs (document_id INTEGER, seq INTEGER, content TEXT, PRIMARY KEY(document_id,seq,content))",
+                );
+                pi.prepare("INSERT OR IGNORE INTO factory_projected_configs VALUES (?,?,?)").run(
+                    current.document_id,
+                    current.seq,
+                    current.content,
+                );
+                pi.prepare("UPDATE document_revisions SET content=? WHERE document_id=? AND seq=?").run(
+                    prior.content,
+                    current.document_id,
+                    current.seq,
+                );
+                pi.prepare("INSERT INTO factory_root_restored VALUES (?)").run(prior.id);
+            }
+        }
+        pi.exec("COMMIT");
+    } finally {
+        pi.close();
+    }
+}
+
 /** Reverse only a drained migration. An interrupted downgrade leaves the old startup gate installed. */
-export async function downgradeTurns(folder: string): Promise<void> {
+export async function downgradeTurns(folder: string, factoryOnly = false): Promise<void> {
     const release = await lock(folder, {
         realpath: true,
         lockfilePath: path.join(folder, "writer.lock"),
@@ -44,10 +91,75 @@ export async function downgradeTurns(folder: string): Promise<void> {
         try {
             db.exec("BEGIN IMMEDIATE");
             if (db.prepare("SELECT 1 FROM turn_recovery_counts LIMIT 1").get()) throw new Error("turns_not_drained");
+            const factorySchema = !!db
+                .prepare("SELECT 1 FROM sqlite_master WHERE type='view' AND name='factory_recovery_counts'")
+                .get();
+            if (
+                !factorySchema &&
+                db
+                    .prepare(
+                        "SELECT 1 FROM sqlite_master WHERE name IN ('delegations','factory_parents','child_work','require_factory_writer','owner_notices')",
+                    )
+                    .get()
+            )
+                throw new Error("factory_schema_unknown");
+            if (factorySchema && db.prepare("SELECT 1 FROM factory_recovery_counts LIMIT 1").get())
+                throw new Error("factory_not_drained");
+            if (
+                factorySchema &&
+                db
+                    .prepare(
+                        "SELECT 1 FROM factory_ignored_dm i WHERE NOT EXISTS(SELECT 1 FROM factory_dm_class c WHERE c.agent_id=i.agent_id AND c.event_id=i.event_id) LIMIT 1",
+                    )
+                    .get()
+            )
+                throw new Error("factory_dm_unresolved");
+            const parents: string[] = [];
             for (const { id } of db.prepare("SELECT id FROM agents").all()) {
                 if (typeof id !== "string" || !/^[a-z0-9-]+$/i.test(id)) throw new Error("invalid_agent_directory");
                 const agent = path.join(folder, id);
+                const folderStat = await lstat(agent).catch((e: NodeJS.ErrnoException) => {
+                    if (e.code !== "ENOENT") throw e;
+                });
+                if (folderStat && !folderStat.isDirectory()) throw new Error("invalid_agent_directory");
+                if (
+                    factorySchema &&
+                    db.prepare("SELECT 1 FROM delegations WHERE agent_id=? LIMIT 1").get(id) &&
+                    !(await lstat(path.join(agent, "pi.sqlite"))).isFile()
+                )
+                    throw new Error("invalid_parent_path");
                 await checkPi(path.join(agent, "pi.sqlite"));
+                if (
+                    factorySchema &&
+                    folderStat &&
+                    db
+                        .prepare(
+                            "SELECT 1 FROM factory_parents WHERE agent=? AND agent NOT IN (SELECT agent FROM factory_released)",
+                        )
+                        .get(id) &&
+                    (await lstat(path.join(agent, "pi.sqlite")).catch((e: NodeJS.ErrnoException) => {
+                        if (e.code !== "ENOENT") throw e;
+                    }))
+                )
+                    parents.push(path.join(agent, "pi.sqlite"));
+                const files = await readdir(agent, { withFileTypes: true }).catch((e: NodeJS.ErrnoException) => {
+                    if (e.code !== "ENOENT") throw e;
+                    return [];
+                });
+                if (factorySchema)
+                    for (const work of db
+                        .prepare("SELECT id FROM child_work WHERE agent=? AND phase='dispatch'")
+                        .all(id)) {
+                        if (!files.some((f) => f.name === `child-${work.id}.sqlite` && f.isFile()))
+                            throw new Error("missing_child_file");
+                    }
+                for (const child of files.filter((f) => f.name.startsWith("child-"))) {
+                    if (!/^child-[a-f0-9]{8}\.sqlite(?:-wal|-shm)?$/.test(child.name) || !child.isFile())
+                        throw new Error("invalid_child_path");
+                    const base = child.name.replace(/-(wal|shm)$/u, "");
+                    if (!files.some((f) => f.name === base && f.isFile())) throw new Error("invalid_child_path");
+                    await checkPi(path.join(agent, base));
+                }
                 const rooms = path.join(agent, "rooms");
                 const children = await readdir(rooms, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
                     if (error.code !== "ENOENT") throw error;
@@ -60,6 +172,19 @@ export async function downgradeTurns(folder: string): Promise<void> {
                         await checkPi(path.join(rooms, room.name, revision.name, "pi.sqlite"));
                     }
                 }
+            }
+            if (factorySchema) {
+                for (const parent of parents) projectParent(parent);
+                // :5 recognizes these IDs before parsing any share/revoke/help effect. Preserve the original receipts.
+                db.exec(`INSERT OR IGNORE INTO room_controls(agent_id,event_id,room_id,revision,kind,reply,delivered)
+                    SELECT agent_id,event_id,'',0,'help',NULL,1 FROM delegation_commands UNION SELECT agent_id,event_id,'',0,'help',NULL,1 FROM factory_dm_class WHERE kind='command';
+                    INSERT OR IGNORE INTO messages(agent_id,event_id,body,delivered) SELECT agent_id,event_id,'',1 FROM factory_dm_class WHERE kind='command';
+                    INSERT OR IGNORE INTO factory_released SELECT agent FROM factory_parents;
+                    DROP TRIGGER IF EXISTS require_factory_writer; DROP TRIGGER IF EXISTS require_factory_creator;`);
+            }
+            if (factoryOnly) {
+                db.exec("COMMIT");
+                return;
             }
             db.exec(`DROP TABLE provisioned_machines; DROP VIEW turn_recovery_counts; DROP TRIGGER require_turn_recovery_writer;
                 ALTER TABLE artifacts DROP COLUMN event_id; COMMIT`);
@@ -75,8 +200,30 @@ export async function downgradeTurns(folder: string): Promise<void> {
 export function recoveryCounts(folder: string): { scope: string; classification: string; total: number }[] {
     const db = new DatabaseSync(path.join(folder, "agents.sqlite"), { readOnly: true });
     try {
+        const factory = db
+            .prepare("SELECT 1 FROM sqlite_master WHERE type='view' AND name='factory_recovery_counts'")
+            .get();
+        if (
+            !factory &&
+            db
+                .prepare(
+                    "SELECT 1 FROM sqlite_master WHERE name IN ('delegations','factory_parents','child_work','owner_notices')",
+                )
+                .get()
+        )
+            throw new Error("factory_schema_unknown");
+        const classified = db
+            .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='factory_dm_class'")
+            .get();
         return db
-            .prepare("SELECT scope,classification,total FROM turn_recovery_counts ORDER BY scope,classification")
+            .prepare(
+                "SELECT scope,classification,total FROM turn_recovery_counts " +
+                    (classified
+                        ? "UNION ALL SELECT 'factory_dm','unresolved_ciphertext',count(*) FROM factory_ignored_dm i WHERE NOT EXISTS(SELECT 1 FROM factory_dm_class c WHERE c.agent_id=i.agent_id AND c.event_id=i.event_id) HAVING count(*)>0 "
+                        : "") +
+                    (factory ? "UNION ALL SELECT scope,classification,total FROM factory_recovery_counts " : "") +
+                    "ORDER BY scope,classification",
+            )
             .all() as { scope: string; classification: string; total: number }[];
     } finally {
         db.close();
@@ -88,6 +235,7 @@ async function main(): Promise<void> {
         const [command, folder, ...extra] = process.argv.slice(2);
         if (!folder || extra.length) throw new Error("invalid_arguments");
         if (command === "status") console.log(JSON.stringify(recoveryCounts(folder)));
+        else if (command === "factory-off") await downgradeTurns(folder, true);
         else if (command === "downgrade") await downgradeTurns(folder);
         else throw new Error("invalid_command");
     } catch {

@@ -13,6 +13,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { downgradeTurns, recoveryCounts } from "./turnRecovery.ts";
 import { AgentStore } from "./store.ts";
+import type { DelegationRequest } from "./delegationTypes.ts";
 
 void test("creation retry recovers the same private agent and rejects a changed payload", () => {
     const store = new AgentStore(":memory:");
@@ -195,6 +196,377 @@ void test("legacy rows without dispatch fences migrate conservatively without to
             store.close();
         }
     } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+function delegationRequest(overrides: Partial<DelegationRequest> = {}): DelegationRequest {
+    return {
+        agentId: "agent-1",
+        id: "aaaa0001",
+        requestEventId: "$turn",
+        taskId: "task-1",
+        factoryId: "principal",
+        factoryHash: "f".repeat(64),
+        role: "analista",
+        station: "executar",
+        modelTier: "hard",
+        argsSha256: "a".repeat(64),
+        needsOwner: false,
+        preview: "Resumir o material",
+        inputsChars: 18,
+        evidenceChars: 15,
+        maxChildrenPerRequest: 2,
+        maxParallelChildren: 1,
+        ...overrides,
+    };
+}
+
+void test("delegation records are idempotent per call and enforce per-request and parallel limits", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "clawdia-delegations-"));
+    let store = new AgentStore(path.join(dir, "agents.sqlite"));
+    try {
+        const first = store.claimDelegation(delegationRequest());
+        assert.equal(first.kind, "run");
+        assert.equal(store.claimDelegation(delegationRequest()).kind, "run");
+        assert.equal(store.delegations("agent-1").length, 1);
+        assert.deepEqual(store.claimDelegation(delegationRequest({ argsSha256: "b".repeat(64) })), {
+            kind: "refused",
+            code: "delegation_conflict",
+        });
+        // A second child of the same turn waits for the running one: the parallel limit is 1 here.
+        assert.deepEqual(store.claimDelegation(delegationRequest({ id: "aaaa0002", taskId: "task-2" })), {
+            kind: "refused",
+            code: "max_parallel_children",
+        });
+        store.delegationChild("agent-1", "aaaa0001", "conversation-1");
+        store.delegationChild("agent-1", "aaaa0001", "conversation-1");
+        assert.throws(() => store.delegationChild("agent-1", "aaaa0001", "conversation-2"), /delegation_conflict/);
+        assert.equal(store.finishDelegation("agent-1", "aaaa0001", "done"), true);
+        assert.equal(store.finishDelegation("agent-1", "aaaa0001", "failed"), false);
+        store.close();
+        store = new AgentStore(path.join(dir, "agents.sqlite"));
+        assert.equal(store.delegation("agent-1", "aaaa0001")?.state, "done");
+        assert.equal(store.delegation("agent-1", "aaaa0001")?.child_conversation_id, "conversation-1");
+        assert.equal(store.claimDelegation(delegationRequest({ id: "aaaa0002", taskId: "task-2" })).kind, "run");
+        store.finishDelegation("agent-1", "aaaa0002", "done");
+        assert.deepEqual(store.claimDelegation(delegationRequest({ id: "aaaa0003", taskId: "task-3" })), {
+            kind: "refused",
+            code: "max_children_per_request",
+        });
+        assert.equal(store.delegations("agent-1").length, 2);
+        assert.equal(
+            store.claimDelegation(delegationRequest({ id: "aaaa0003", taskId: "task-3", requestEventId: "$next" }))
+                .kind,
+            "run",
+        );
+        assert.equal(store.delegations("agent-2").length, 0);
+    } finally {
+        store.close();
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+void test("owner approval moves only an awaiting delegation and admits one synthetic turn per event", () => {
+    const store = new AgentStore(":memory:");
+    try {
+        const agent = store.create("@owner:test", "key", "Orquestrador", "");
+        const request = delegationRequest({ agentId: agent.id, needsOwner: true });
+        const pending = store.claimDelegation(request);
+        assert.equal(pending.kind, "awaiting_owner");
+        assert.equal(store.claimDelegation(request).kind, "awaiting_owner");
+        assert.deepEqual(
+            store.awaitingDelegations(agent.id, "$turn").map((row) => row.id),
+            ["aaaa0001"],
+        );
+        const message = (outcome: string) =>
+            outcome === "applied"
+                ? { body: "O dono aprovou a delegação aaaa0001", answer: null }
+                : { body: "!clawdia aprovar aaaa0001", answer: "Não está aguardando aprovação." };
+        assert.deepEqual(
+            store.delegationCommand(agent.id, "$approve", "approve", "aaaa0001", "f".repeat(64), message),
+            {
+                outcome: "applied",
+                previous: "awaiting_owner",
+            },
+        );
+        assert.deepEqual(
+            store.delegationCommand(agent.id, "$approve", "approve", "aaaa0001", "f".repeat(64), message),
+            {
+                outcome: "duplicate",
+            },
+        );
+        assert.deepEqual(
+            store.pending(agent.id).map((row) => ({ ...row })),
+            [{ event_id: "$approve", body: "O dono aprovou a delegação aaaa0001", answer: null }],
+        );
+        assert.equal(store.delegation(agent.id, "aaaa0001")?.state, "approved");
+        assert.equal(store.delegation(agent.id, "aaaa0001")?.approval_event_id, "$approve");
+        assert.deepEqual(store.awaitingDelegations(agent.id, "$turn"), []);
+        // A second approval event finds nothing awaiting and gets a fixed reply instead of a model turn.
+        assert.deepEqual(store.delegationCommand(agent.id, "$again", "approve", "aaaa0001", "f".repeat(64), message), {
+            outcome: "rejected",
+            previous: "approved",
+        });
+        assert.equal(
+            store.pending(agent.id).find((m) => m.event_id === "$again")?.answer,
+            "Não está aguardando aprovação.",
+        );
+        // A later call with the same arguments claims the approval; other arguments are a new delegation.
+        const other = store.claimDelegation({
+            ...request,
+            id: "bbbb0001",
+            taskId: "task-9",
+            argsSha256: "c".repeat(64),
+        });
+        assert.equal(other.kind, "awaiting_owner");
+        const claimed = store.claimDelegation({
+            ...request,
+            id: "cccc0001",
+            taskId: "task-2",
+            requestEventId: "$approve",
+        });
+        assert.equal(claimed.kind, "run");
+        assert.equal(claimed.kind === "run" && claimed.delegation.id, "aaaa0001");
+        assert.equal(store.delegation(agent.id, "aaaa0001")?.task_id, "task-2");
+        assert.equal(store.delegation(agent.id, "cccc0001"), undefined);
+        const again = store.claimDelegation({ ...request, id: "dddd0001", taskId: "task-3", requestEventId: "$x" });
+        assert.equal(again.kind, "awaiting_owner");
+    } finally {
+        store.close();
+    }
+});
+
+void test("cancelling aborts any live delegation for good and reports a running one", () => {
+    const store = new AgentStore(":memory:");
+    try {
+        const agent = store.create("@owner:test", "key", "Orquestrador", "");
+        const message = (outcome: string) => ({ body: "!clawdia cancelar", answer: `cancel:${outcome}` });
+        store.claimDelegation(delegationRequest({ agentId: agent.id, needsOwner: true }));
+        assert.deepEqual(store.delegationCommand(agent.id, "$cancel", "cancel", "aaaa0001", "f".repeat(64), message), {
+            outcome: "applied",
+            previous: "awaiting_owner",
+        });
+        assert.deepEqual(
+            store.delegationCommand(agent.id, "$approve", "approve", "aaaa0001", "f".repeat(64), message),
+            {
+                outcome: "rejected",
+                previous: "aborted",
+            },
+        );
+        assert.equal(store.delegation(agent.id, "aaaa0001")?.state, "aborted");
+        assert.deepEqual(store.claimDelegation(delegationRequest({ agentId: agent.id, needsOwner: true })), {
+            kind: "refused",
+            code: "delegation_aborted",
+        });
+        store.claimDelegation(delegationRequest({ agentId: agent.id, id: "bbbb0001", taskId: "task-2" }));
+        assert.deepEqual(store.delegationCommand(agent.id, "$stop", "cancel", "bbbb0001", "f".repeat(64), message), {
+            outcome: "applied",
+            previous: "running",
+        });
+        assert.equal(store.finishDelegation(agent.id, "bbbb0001", "done"), false);
+        assert.deepEqual(
+            store.claimDelegation(delegationRequest({ agentId: agent.id, id: "bbbb0001", taskId: "task-2" })),
+            {
+                kind: "refused",
+                code: "delegation_aborted",
+            },
+        );
+        assert.deepEqual(store.delegationCommand(agent.id, "$unknown", "cancel", "ffff0000", "f".repeat(64), message), {
+            outcome: "rejected",
+        });
+        assert.deepEqual(
+            store.pending(agent.id).map((row) => row.answer),
+            ["cancel:applied", "cancel:rejected", "cancel:applied", "cancel:rejected"],
+        );
+    } finally {
+        store.close();
+    }
+});
+
+void test("the delegation tables are added without touching existing rows", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "clawdia-delegation-migration-"));
+    const filename = path.join(dir, "agents.sqlite");
+    let store = new AgentStore(filename);
+    try {
+        const agent = store.create("@owner:test", "key", "Agente", "");
+        store.admit(agent, "$event", "Olá");
+        const before = store.database.prepare("SELECT sql FROM sqlite_schema WHERE name='messages'").get();
+        store.close();
+        store = new AgentStore(filename);
+        assert.deepEqual(store.database.prepare("SELECT sql FROM sqlite_schema WHERE name='messages'").get(), before);
+        assert.equal(store.pending(agent.id).length, 1);
+        const tables = store.database
+            .prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name LIKE 'delegation%' ORDER BY name")
+            .all()
+            .map((row) => row.name);
+        assert.deepEqual(tables, ["delegation_commands", "delegations"]);
+    } finally {
+        store.close();
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+void test("round 2: resuming under another factory hash refuses the delegation for good", () => {
+    const store = new AgentStore(":memory:");
+    try {
+        const agent = store.create("@owner:test", "key", "Orquestrador", "");
+        store.claimDelegation(delegationRequest({ agentId: agent.id }));
+        const changed = "e".repeat(64);
+        assert.deepEqual(store.claimDelegation(delegationRequest({ agentId: agent.id, factoryHash: changed })), {
+            kind: "refused",
+            code: "factory_changed",
+        });
+        assert.equal(store.delegation(agent.id, "aaaa0001")?.state, "refused");
+        assert.equal(store.delegation(agent.id, "aaaa0001")?.refusal, "factory_changed");
+        // Even the original version cannot bring it back, and it no longer holds a parallel slot.
+        assert.deepEqual(store.claimDelegation(delegationRequest({ agentId: agent.id })), {
+            kind: "refused",
+            code: "factory_changed",
+        });
+        assert.equal(
+            store.claimDelegation(delegationRequest({ agentId: agent.id, id: "bbbb0001", taskId: "task-2" })).kind,
+            "run",
+        );
+        const owner = delegationRequest({ agentId: agent.id, id: "cccc0001", taskId: "task-3", needsOwner: true });
+        store.claimDelegation({ ...owner, argsSha256: "c".repeat(64), requestEventId: "$owner" });
+        const message = () => ({ body: "x", answer: null });
+        store.delegationCommand(agent.id, "$approve", "approve", "cccc0001", "f".repeat(64), message);
+        store.finishDelegation(agent.id, "bbbb0001", "done");
+        assert.deepEqual(
+            store.claimDelegation({
+                ...owner,
+                id: "dddd0001",
+                taskId: "task-4",
+                argsSha256: "c".repeat(64),
+                requestEventId: "$approve",
+                factoryHash: changed,
+            }),
+            { kind: "refused", code: "factory_changed" },
+        );
+        assert.equal(store.delegation(agent.id, "cccc0001")?.state, "refused");
+        assert.equal(store.delegation(agent.id, "cccc0001")?.task_id, "task-4");
+        assert.deepEqual(
+            store.delegationCommand(agent.id, "$cancel", "cancel", "cccc0001", "f".repeat(64), message).outcome,
+            "rejected",
+        );
+    } finally {
+        store.close();
+    }
+});
+
+void test("round 2: an owner command naming another agent's delegation changes nothing", () => {
+    const store = new AgentStore(":memory:");
+    try {
+        const mine = store.create("@owner:test", "mine", "Orquestrador", "");
+        const theirs = store.create("@other:test", "theirs", "Outro", "");
+        store.claimDelegation(delegationRequest({ agentId: theirs.id, needsOwner: true }));
+        store.claimDelegation(delegationRequest({ agentId: theirs.id, id: "bbbb0001", taskId: "task-2" }));
+        const message = (outcome: string) => ({ body: "cmd", answer: outcome });
+        assert.deepEqual(store.delegationCommand(mine.id, "$a", "approve", "aaaa0001", "f".repeat(64), message), {
+            outcome: "rejected",
+        });
+        assert.deepEqual(store.delegationCommand(mine.id, "$c", "cancel", "bbbb0001", "f".repeat(64), message), {
+            outcome: "rejected",
+        });
+        assert.equal(store.delegation(theirs.id, "aaaa0001")?.state, "awaiting_owner");
+        assert.equal(store.delegation(theirs.id, "bbbb0001")?.state, "running");
+        assert.deepEqual(store.pending(theirs.id), []);
+        assert.deepEqual(
+            store.pending(mine.id).map((row) => row.answer),
+            ["rejected", "rejected"],
+        );
+    } finally {
+        store.close();
+    }
+});
+
+void test("round 3: claiming an approved delegation respects the parallel limit", () => {
+    const store = new AgentStore(":memory:");
+    try {
+        const agent = store.create("@owner:test", "key", "Orquestrador", "");
+        const message = () => ({ body: "x", answer: null });
+        store.claimDelegation(delegationRequest({ agentId: agent.id, needsOwner: true }));
+        store.delegationCommand(agent.id, "$approve", "approve", "aaaa0001", "f".repeat(64), message);
+        store.claimDelegation(
+            delegationRequest({ agentId: agent.id, id: "bbbb0001", taskId: "busy", argsSha256: "b".repeat(64) }),
+        );
+        assert.deepEqual(
+            store.claimDelegation(
+                delegationRequest({
+                    agentId: agent.id,
+                    id: "cccc0001",
+                    taskId: "task-2",
+                    requestEventId: "$approve",
+                    needsOwner: true,
+                }),
+            ),
+            { kind: "refused", code: "max_parallel_children" },
+        );
+        assert.equal(store.delegation(agent.id, "aaaa0001")?.state, "approved");
+    } finally {
+        store.close();
+    }
+});
+
+void test("round 3: notices list only the delegations of the asked turn", () => {
+    const store = new AgentStore(":memory:");
+    try {
+        const agent = store.create("@owner:test", "key", "Orquestrador", "");
+        store.claimDelegation(delegationRequest({ agentId: agent.id, needsOwner: true, requestEventId: "$m1" }));
+        store.claimDelegation(
+            delegationRequest({
+                agentId: agent.id,
+                id: "bbbb0001",
+                taskId: "task-2",
+                needsOwner: true,
+                requestEventId: "$m2",
+            }),
+        );
+        assert.deepEqual(
+            store.awaitingDelegations(agent.id, "$m1").map((row) => row.id),
+            ["aaaa0001"],
+        );
+        assert.deepEqual(
+            store.awaitingDelegations(agent.id, "$m2").map((row) => row.id),
+            ["bbbb0001"],
+        );
+    } finally {
+        store.close();
+    }
+});
+void test("upgrading preserves old IDs and recovers only outstanding legacy notices", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "approval-upgrade-"));
+    const file = path.join(dir, "agents.sqlite");
+    let store = new AgentStore(file);
+    try {
+        const agent = store.create("@owner:test", "key", "Agent", "");
+        const request = delegationRequest({ agentId: agent.id, needsOwner: true, preview: "LEGACY_PRIVATE" });
+        store.admit(agent, request.requestEventId, "first");
+        store.claimDelegation(request);
+        store.beginExecution(request.requestEventId);
+        store.answer(request.requestEventId, "done");
+        store.beginDelivery(request.requestEventId);
+        store.delivered(request.requestEventId);
+        store.admit(agent, "$other", "second");
+        store.claimDelegation({ ...request, id: "bbbb0001", requestEventId: "$other", taskId: "other" });
+        store.database.exec("DROP TABLE owner_notices");
+        store.close();
+        store = new AgentStore(file);
+        assert.equal(store.nextOwnerNotice(agent.id)?.delegation_id, "bbbb0001");
+        store.ownerNoticeDelivered(agent.id, "$other", "bbbb0001", "request");
+        assert.equal(store.nextOwnerNotice(agent.id), undefined);
+        const reply = () => ({ body: "resume", answer: null });
+        store.delegationCommand(agent.id, "$approve", "approve", request.id, request.factoryHash, reply);
+        // Identical briefs do not transfer approval to a different task or another Matrix turn.
+        assert.equal(
+            store.claimDelegation({ ...request, id: "cccc0001", taskId: "unrelated", requestEventId: "$later" }).kind,
+            "awaiting_owner",
+        );
+        assert.equal(store.delegation(agent.id, request.id)?.state, "approved");
+        assert.equal(store.claimDelegation({ ...request, taskId: "approved", requestEventId: "$approve" }).kind, "run");
+    } finally {
+        store.close();
         rmSync(dir, { recursive: true, force: true });
     }
 });

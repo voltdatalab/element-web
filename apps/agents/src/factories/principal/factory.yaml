@@ -1,0 +1,71 @@
+# Copyright 2026 Volt Data Lab
+#
+# SPDX-License-Identifier: AGPL-3.0-only
+# Please see LICENSE in the repository root for full details.
+#
+# Factory principal: como o orquestrador do dono leva um pedido até a entrega.
+
+extends: core@1
+factory: principal
+owner: Example Owner
+as_of: "2000-01-01"
+
+objective:
+    outcome: Pedidos do dono viram entregas verificadas sem expor conversas privadas.
+    measure: entregas_verificadas_sem_retrabalho
+    guards:
+        - isolamento_das_dms
+        - sala_somente_texto
+        - acoes_sem_aprovacao
+
+roles:
+    analista:
+        kind: temporary
+        purpose: Ler material e responder perguntas com fontes, sem mexer em arquivos.
+        model: hard
+        capabilities: [text]
+        isolation: none
+        create_needs: agent
+        may_delegate: false
+
+    executor:
+        kind: temporary
+        purpose: Fazer uma mudança delimitada nos arquivos do espaço de trabalho e devolver a evidência.
+        model: hard
+        capabilities: [text, workspace_files]
+        isolation: microvm
+        create_needs: agent
+        may_delegate: false
+
+    revisor:
+        kind: temporary
+        purpose: Revisar o resultado em sessão nova e apontar achados com cenário.
+        model: hard
+        capabilities: [text]
+        isolation: none
+        create_needs: agent
+        may_delegate: false
+
+    infra:
+        kind: persistent
+        purpose: Cuidar dos servidores do serviço, sempre com o OK do dono para cada ação.
+        model: hard
+        capabilities: [text]
+        isolation: microvm
+        create_needs: owner
+        may_delegate: false
+
+stations:
+    - id: revisar
+      role: revisor
+
+# Synthetic example data; not a record of an operator decision.
+decisions:
+    - id: sample-text
+      date: "2000-01-01"
+      said: "Example: summarize the sample document."
+      means: Return a text summary.
+
+gaps:
+    - id: sample-scope
+      text: The example does not cover file processing.

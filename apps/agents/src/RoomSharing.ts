@@ -12,6 +12,7 @@ import type { MatrixClient } from "matrix-bot-sdk";
 import type { Agent, AgentStore } from "./store.ts";
 import { ConversationUsage } from "./conversationUsage.ts";
 import { finalPiAnswer, PiConversation } from "./pi.ts";
+import { isDecisionEdit, looksLikeDecision, type DelegationCommands } from "./DelegationCommands.ts";
 import type {
     RoomGrant,
     RoomControl,
@@ -37,6 +38,7 @@ export class RoomSharing {
     private readonly store: AgentStore;
     private readonly folder: string;
     private readonly open: OpenConversation;
+    private readonly delegation?: Pick<DelegationCommands, "handle">;
     private readonly conversations = new Map<string, { grant: RoomGrant; value: Promise<SharedConversation> }>();
     private readonly reconciled = new Set<string>();
     private readonly aborted = new Set<string>();
@@ -49,6 +51,7 @@ export class RoomSharing {
         store: AgentStore,
         config: { serverName: string; stateDir: string; model: string },
         open?: OpenConversation,
+        delegation?: Pick<DelegationCommands, "handle">,
     ) {
         this.agent = agent;
         this.bot = bot;
@@ -68,10 +71,11 @@ export class RoomSharing {
                     undefined,
                     new ConversationUsage(store.database, agent.id, grant),
                 ));
+        this.delegation = delegation;
     }
 
     /** Call only from room.decrypted_event, synchronously before the SDK commits its sync token. */
-    public receive(roomId: string, event: SharedMessage): void {
+    public receive(roomId: string, event: SharedMessage, privateAudience = true): void | boolean {
         if (
             this.closing ||
             event.content.msgtype !== "m.text" ||
@@ -81,6 +85,20 @@ export class RoomSharing {
             event.sender === this.botId
         )
             return;
+        if (this.delegation && isDecisionEdit(event.content)) {
+            if (roomId === this.agent.room_id && event.sender === this.agent.owner) {
+                this.store.ignoreFactoryDm(this.agent.id, [event.event_id]);
+                this.store.classifyFactoryDm(this.agent.id, event.event_id, true);
+            }
+            return;
+        }
+        if (this.delegation && looksLikeDecision(event.content.body)) {
+            if (roomId !== this.agent.room_id || this.store.roomEventIgnored(this.agent.id, event.event_id)) return;
+            if (event.sender === this.agent.owner)
+                this.delegation.handle(event.event_id, event.content.body, privateAudience);
+            else return this.store.unauthorizedAttempt(this.agent.id, event.event_id);
+            return;
+        }
         if (
             roomId === this.agent.room_id &&
             event.sender === this.agent.owner &&

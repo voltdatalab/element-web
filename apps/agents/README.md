@@ -1,7 +1,5 @@
 # Criação de agentes Pi no Element
 
-Primeira fatia da [direção do Element Agents](https://github.com/fmercurio/claw-tenant/issues/167), acompanhada na [issue 1 deste fork](https://github.com/voltdatalab/element-web/issues/1).
-
 O menu **Criar agente** abre um formulário de nome e descrição. O serviço autentica o dono pela sessão Matrix, provisiona um usuário de bot e uma DM privada criptografada, abre uma conversa Pi Durable e devolve a sala. O Element entra na sala e registra a DM. Novas mensagens do dono são admitidas em uma fila persistente, processadas pelo Pi e respondidas com transação Matrix estável.
 
 A revisão inicial usa Pi Durable 1.5.2, os providers `openai` (API key) e `openai-codex` (token de acesso), com o modelo da variável `PI_MODEL`. As ferramentas de shell e arquivos pertencem à fatia Firecracker posterior. O estado Pi, a identidade Matrix e as credenciais ficam no serviço.
@@ -31,28 +29,28 @@ O diretório de estado usa permissões privadas e lock com heartbeat para um ún
 
 Ativar `clawdia_agents` no `config.json` do Element e rotear `/clawdia/` na mesma origem para o serviço. Em desenvolvimento, `ELEMENT_AGENTS_URL` configura o proxy do servidor web. A API recebe o access token Matrix da sessão pelo cabeçalho Authorization e consulta `whoami` no homeserver configurado. O corpo do formulário fornece nome e descrição.
 
-## Laboratório no nucleotech-02
+## Laboratório local de exemplo
 
 O compose tem nome, rede, volumes e portas próprios. Publica Synapse em `127.0.0.1:18008` e a API em `127.0.0.1:18787`. Preparar a configuração do Synapse uma vez, a partir de `apps/agents`.
 
 ```sh
-docker compose run --rm -e SYNAPSE_SERVER_NAME=clawdia-lab.local -e SYNAPSE_REPORT_STATS=no synapse generate
+docker compose run --rm -e SYNAPSE_SERVER_NAME=matrix.example.test -e SYNAPSE_REPORT_STATS=no synapse generate
 docker compose up -d synapse
 ```
 
 Criar o usuário de laboratório pelo `register_new_matrix_user` do Synapse e obter sua credencial administrativa para `MATRIX_ADMIN_TOKEN`. Guardar as variáveis acima em `.env` local, protegido, e então executar `docker compose up -d --build agents`. O admin token pertence somente a este homeserver de laboratório. As portas de loopback podem ser acessadas por túnel SSH.
 
-No modo legado (antes do primeiro login próprio da API), colocar uma cópia autorizada apenas do token de acesso em `/data/codex-access.json`, no volume privado do serviço, com modo `0600` e dono do processo. Definir `PI_PROVIDER=openai-codex`, `PI_CODEX_ACCESS_FILE=/data/codex-access.json` e o `PI_MODEL` existente na instalação. O arquivo tem formato `{"access":"<token>","expires":<epoch em milissegundos>}`. O serviço relê o arquivo a cada resolução de autenticação e recusa tokens a menos de cinco minutos da expiração. A renovação fica com o dono da credencial. O laboratório não recebe refresh token e não altera o perfil Hermes. Uma nova cópia de acesso deve ser provisionada após a renovação da origem.
+No modo legado (antes do primeiro login próprio da API), colocar uma cópia autorizada apenas do token de acesso em `/data/codex-access.json`, no volume privado do serviço, com modo `0600` e dono do processo. Definir `PI_PROVIDER=openai-codex`, `PI_CODEX_ACCESS_FILE=/data/codex-access.json` e o `PI_MODEL` existente na instalação. O arquivo tem formato `{"access":"<token>","expires":<epoch em milissegundos>}`. O serviço relê o arquivo a cada resolução de autenticação e recusa tokens a menos de cinco minutos da expiração. A renovação fica com o dono da credencial. O laboratório não recebe refresh token nem altera credenciais de outras aplicações. Uma nova cópia de acesso deve ser provisionada após a renovação da origem.
 
 O arquivo `element.config.example.json` configura o cliente para esse laboratório. O serviço web em desenvolvimento pode usar `ELEMENT_AGENTS_URL=http://127.0.0.1:18787`. Para validar o produto, criar o agente pela interface, enviar uma mensagem na DM e reiniciar o serviço, verificando a continuidade da conversa e da mesma sala.
 
 ## Login Codex da API no CapRover
 
-Procedimento operacional para Felippe, **somente após autorização de deploy**. Os testes offline abaixo não fazem login nem demonstram que a conta consegue usar o modelo.
+Procedimento operacional para o operador, **somente após autorização de deploy**. Os testes offline abaixo não fazem login nem demonstram que a conta consegue usar o modelo.
 
-1. No CapRover, identifique **apenas a aplicação da API `element-agents`**. Antes de alterar a aplicação, registre a imagem atual `img-captain-element-agents:1` **e confira o ID imutável no host**. Preserve essa imagem, os mounts, a configuração anterior e o arquivo de acesso legado privado. Não copie o conteúdo das credenciais. Não publique o frontend, Synapse ou worker; mantenha uma única réplica escritora no mesmo volume `/data`, sem sobreposição durante a troca de imagem.
-2. Implante a imagem da API revisada, construída com `apps/agents/Dockerfile` a partir da raiz. Mantenha o `PI_MODEL` atual e `PI_PROVIDER=openai-codex`. Defina `PI_CODEX_OAUTH_FILE=/data/codex-service/oauth.json` no ambiente da API. Esse caminho é exclusivo do serviço, em diretório privado do usuário `node` e distinto de `PI_CODEX_ACCESS_FILE`. Não substitua o arquivo legado: ele mantém a compatibilidade antes do primeiro login e permite voltar à imagem anterior enquanto o acesso legado for válido. Não monte diretórios do Hermes.
-3. **Felippe, em seu próprio TTY privado, sem gravação**, selecione o container ativo da API revisada. Não use console compartilhado, executor de agente, CI, `tee`, redirecionamentos, debug HTTP, tracing ou telemetria. No host autorizado, substitua `CONTAINER_DA_API` pelo identificador verificado e execute:
+1. No CapRover, identifique **apenas a aplicação da API `element-agents`**. Antes de alterar a aplicação, registre a imagem atual **pelo ID imutável verificado no host**. Preserve essa imagem, os mounts, a configuração anterior e o arquivo de acesso legado privado. Não copie o conteúdo das credenciais. Não publique o frontend, Synapse ou worker; mantenha uma única réplica escritora no mesmo volume `/data`, sem sobreposição durante a troca de imagem.
+2. Implante a imagem da API revisada, construída com `apps/agents/Dockerfile` a partir da raiz. Mantenha o `PI_MODEL` atual e `PI_PROVIDER=openai-codex`. Defina `PI_CODEX_OAUTH_FILE=/data/codex-service/oauth.json` no ambiente da API. Esse caminho é exclusivo do serviço, em diretório privado do usuário `node` e distinto de `PI_CODEX_ACCESS_FILE`. Não substitua o arquivo legado: ele mantém a compatibilidade antes do primeiro login e permite voltar à imagem anterior enquanto o acesso legado for válido. Não monte perfis pessoais.
+3. **Em um terminal privado, sem gravação**, selecione o container ativo da API revisada. Não use console compartilhado, executor de agente, CI, `tee`, redirecionamentos, debug HTTP, tracing ou telemetria. No host autorizado, substitua `CONTAINER_DA_API` pelo identificador verificado e execute:
 
     ```sh
     docker exec -it --user node --workdir /app CONTAINER_DA_API \
@@ -60,10 +58,10 @@ Procedimento operacional para Felippe, **somente após autorização de deploy**
         PI_CODEX_OAUTH_FILE=/data/codex-service/oauth.json node apps/agents/src/codex-device-login.ts
     ```
 
-    A CLI apresenta somente `https://auth.openai.com/codex/device` e o código. Abra pessoalmente esse endereço e confirme a conta destinada ao serviço. Não envie código, URL de sessão, captura de tela ou tokens por chat. A CLI usa o device flow nativo do Pi, não abre servidor de callback e não consulta credenciais Hermes. Entrega os tokens diretamente ao store do serviço. A saída de sucesso é o status `0`, sem recibo com segredos. Em caso de falha ou expiração (limite de 15 minutos; 30 segundos por requisição), confira o status, o TTY e a configuração sem exibir arquivos; inicie um novo login privado se necessário.
+    A CLI apresenta somente `https://auth.openai.com/codex/device` e o código. Abra pessoalmente esse endereço e confirme a conta destinada ao serviço. Não envie código, URL de sessão, captura de tela ou tokens por chat. A CLI usa o device flow nativo do Pi, não abre servidor de callback e não consulta credenciais pessoais. Entrega os tokens diretamente ao store do serviço. A saída de sucesso é o status `0`, sem recibo com segredos. Em caso de falha ou expiração (limite de 15 minutos; 30 segundos por requisição), confira o status, o TTY e a configuração sem exibir arquivos; inicie um novo login privado se necessário.
 
-4. Após o login, abra **duas DMs privadas e criptografadas já existentes**, uma de cada agente alvo. Em cada DM, envie um desafio sintético distinto e confirme a resposta do bot correto com o resultado solicitado. A mensagem fixa de falha não conta. Não crie agentes ou salas; não envie os desafios em sala compartilhada. Registre somente imagem e resultado por DM, sem diálogo nem identificação privada.
-5. Se houver regressão, interrompa a nova réplica, restaure no CapRover a imagem anterior pelo ID conferido e as variáveis/mounts anteriores da **API apenas**. Preserve `/data` e o novo arquivo privado separado; o binário antigo usa `PI_CODEX_ACCESS_FILE`, não o refresh token. Se o acesso legado expirou, voltar à imagem não restabelece por si só o modelo. Não reverta bancos ou identidades. Confirme uma só réplica e repita o teste nas duas DMs.
+4. Após o login, abra uma **DM de teste privada e criptografada**. Envie um desafio sintético distinto e confirme a resposta do bot correto com o resultado solicitado. A mensagem fixa de falha não conta. Não crie agentes ou salas; não envie os desafios em sala compartilhada. Registre somente imagem e resultado por DM, sem diálogo nem identificação privada.
+5. Se houver regressão, interrompa a nova réplica, restaure no CapRover a imagem anterior pelo ID conferido e as variáveis/mounts anteriores da **API apenas**. Preserve `/data` e o novo arquivo privado separado; o binário antigo usa `PI_CODEX_ACCESS_FILE`, não o refresh token. Se o acesso legado expirou, voltar à imagem não restabelece por si só o modelo. Não reverta bancos ou identidades. Confirme uma só réplica e repita o teste na DM autorizada.
 
 O primeiro login prepara a credencial antes de criar o marcador permanente `/data/codex-service.initialized`. Uma falha de escrita antes dessa confirmação mantém o acesso legado; depois dela, a API retoma uma ativação interrompida e nunca usa o legado para contornar perda ou revogação. Preserve o marcador junto com o volume; não edite arquivos `.pending` manualmente. A renovação usa o Pi nativo em um worker dedicado, com POST restrito ao endpoint de tokens e sem seguir redirecionamentos. O Dockerfile verifica a trava `/usr/bin/flock` como usuário `node` durante a construção.
 
@@ -98,7 +96,7 @@ A fixture exige `NODE_ENV=test`. O comando normal do serviço usa o provider con
 
 ## Workspace Firecracker por agente
 
-A fatia seguinte está em `firecracker/`, vinculada às issues [#167](https://github.com/fmercurio/claw-tenant/issues/167) e [#145](https://github.com/fmercurio/claw-tenant/issues/145). O [README do worker](./firecracker/README.md) descreve instalação, recursos, isolamento, persistência e aceite pelo navegador.
+O [README do worker](./firecracker/README.md) descreve instalação, recursos, isolamento, persistência e aceite pelo navegador.
 
 O override `compose.firecracker.yaml` conecta o container sem privilégios ao socket do worker host. A variável `FIRECRACKER_LAB_SOCKET` ativa o provisionamento de uma máquina por cadastro e as ferramentas Pi de arquivo e reinício. A configuração base preserva a execução da primeira fatia. O worker deve ser instalado e validado antes de ativar esse override.
 
@@ -158,9 +156,9 @@ Exemplo de saída da CLI, exercitada com SQLite descartável, Pi e resposta sint
 ```json
 [
     {
-        "conversation": "03f7b0b6b19ad06db13db9fad778934d18b5fe465e59e0ae4f7a0d3026551737",
+        "conversation": "0000000000000000000000000000000000000000000000000000000000000000",
         "scope": "dm",
-        "day": "2026-11-29",
+        "day": "2000-01-01",
         "provider": "faux",
         "model": "faux-1",
         "model_calls": 1,
@@ -182,7 +180,45 @@ Falhas de escrita exclusivas das métricas não alteram a resposta do modelo nem
 
 **Atualização e reversão.** Pare o único escritor e faça backup consistente dos bancos e WAL antes de trocar o binário. Ao subir sobre `fcb91291a3`, a API acrescenta `usage_calls` sem reescrever o estado de recuperação. Para voltar **a essa base**, pare a versão nova e use o binário anterior: ele ignora a tabela, portanto o intervalo nessa versão não gera métricas. Para voltar **a antes de turnRecovery**, aplique o procedimento de drenagem e `turnRecovery.ts downgrade` acima. As métricas não bloqueiam nem liberam a drenagem. A tabela permanece e seus dados reaparecem na atualização seguinte. Não a apague para forçar uma reversão.
 
-Não há factory ou filhos provisionados por esta API. Quando houver, cada conversa de filho deve ter identidade própria de contabilização; não atribuir automaticamente seu consumo ao pai.
+## Delegação para conversas filhas (desligada por padrão)
+
+Um agente vinculado a uma factory (`src/factories`) pode delegar uma tarefa a uma conversa filha pela ferramenta `delegate`. O backend autoriza cada chamada contra o manifesto: papel e estação existentes, papel exigido pela estação, limites de filhos e o OK do dono quando a estação ou o papel o exigem. A recusa volta ao modelo com um código estável e nada é criado.
+
+O recurso vem desligado. `ELEMENT_AGENTS_DELEGATION=1` o liga; qualquer outro valor, ou a ausência, mantém o comportamento anterior. `ELEMENT_AGENTS_FACTORY_BINDINGS` vincula agentes a factories em JSON, por exemplo `{"<id-do-agente>": "principal"}`. O id do agente é o UUID do store e o id da factory segue o formato dos manifestos. Com o recurso ligado, JSON inválido, id inválido ou manifesto inválido interrompem a inicialização. O log mostra o código do erro e, para manifesto, o caminho do arquivo, que contém o id da factory; nunca mostra o JSON configurado nem o conteúdo do arquivo. Os manifestos são lidos uma vez na inicialização, e cada delegação grava o hash da versão com que foi autorizada.
+
+Ao entrar em `awaiting_owner`, **cada** pedido gera um `m.notice` cifrado na DM original, mesmo que o modelo ainda não tenha terminado o turno. Exemplo (ID ilustrativo):
+
+```text
+Delegação 7ca013bf. Papel: analista. Estação: entregar. Ação: Publicar, gastar ou agir fora do sistema só depois do OK do dono. Mostrar antes o que sai e para onde. Só o dono decide. Envie !clawdia aprovar 7ca013bf ou !clawdia recusar 7ca013bf.
+```
+
+A ação é uma linha curta derivada da estação no manifesto autorizado, não um resumo do encargo. Se a versão original não estiver disponível, o aviso identifica a estação sem usar o texto de outro manifesto. O aviso não mostra objetivo livre, entradas, evidência, histórico nem prévias antigas; ele é separado da resposta normal do modelo na DM. Pedidos do mesmo papel têm IDs distintos naquela DM; os IDs anteriores de oito caracteres continuam válidos.
+
+Só a mensagem de texto descriptografada do MXID do dono na DM original decide. Copie o comando com o ID inteiro. A primeira decisão vence: aprovar autoriza retomar **aqueles argumentos**; recusar encerra o pedido sem executar o filho. A confirmação do serviço não significa que o filho já executou. Revisão, resposta do modelo, edição de mensagem ou texto de outro membro não valem como aprovação. O comando é literal: verbo em minúsculas, um espaço entre os campos, ID de oito caracteres hexadecimais minúsculos e nada depois. Uma tentativa com sintaxe incorreta recebe ajuda, não vira entrada para o modelo. ID desconhecido e pedido já decidido recebem o mesmo erro, sem confirmar a existência de um alvo.
+
+Se outra pessoa tentar decidir na DM original, nada muda. O serviço avisa **somente o dono**, quando a DM tiver exatamente o dono e o bot: “Tentativa de decisão não autorizada. Nada foi alterado. Só o dono decide na DM privada com o bot.” O aviso não cita a mensagem nem guarda o remetente, o texto ou o ID de delegação fornecido. O ID do evento Matrix impede repetição; há no máximo um aviso pendente e um intervalo mínimo de uma hora após a entrega. Não há resposta em grupo, contato com o terceiro nem aviso por eco do bot.
+
+Na primeira timeline da DM, em timeline limitada ou quando o cursor não coincide com o último lote registrado, o serviço descarta os comandos históricos e guarda os IDs de evento **antes** de descriptografar. Só uma decisão identificada pelo tipo, remetente e conteúdo pode receber um tombstone. Um envelope do dono ainda indecifrável bloqueia o retorno; texto comum não ganha recibo de entrega pela classificação. Reenviar o mesmo comando não o torna válido; após restabelecer a continuidade, o dono precisa enviar uma nova mensagem. Uma falha local de admissão interrompe o sync sem avançar o cursor do SDK.
+
+Decisão e fila de confirmação são gravadas na mesma transação SQLite. Aprovar ou recusar exige também uma conferência da audiência do lote de sincronização; se falhar, o dono precisa enviar um novo comando na DM privada. O serviço verifica a audiência antes de cifrar e antes de enviar cada aviso; uma falha antes da reserva do PUT deixa o aviso pendente. A reserva é durável antes do PUT. Sem confirmação, o aviso fica `delivery_uncertain`: nem replay nem reinício repetem a tentativa. Eventos repetidos não aplicam uma segunda decisão. Um envio já aceito pelo servidor não pode ser recolhido se a audiência mudar depois.
+
+`!clawdia cancelar <id>` continua independente: também pode interromper um filho já em execução. Depois de cancelada, a delegação não produz resultado nem volta a ser aprovada. Uma chamada já enviada pode consumir tokens; o resultado é descartado. Não há retomada do scheduler de uma execução incerta. Com a delegação desligada, os comandos continuam no fluxo de ajuda anterior.
+
+Limites desta etapa: o filho não tem ferramentas e vê só o encargo serializado pelo backend, nunca o histórico da DM; papéis persistentes e papéis que exigem isolamento (`container`, `microvm`) são sempre recusados; o filho usa o mesmo modelo configurado do serviço, e a faixa de modelo do papel fica só registrada.
+
+### Integração sobre a API :5 (Fase 1 offline)
+
+Base `f2519417db`; somente os diffs de `43cd1cf829`, `2b113a964e`, `0f849aaf94`, `dbcb59252f`, `1699587b1b`, `2f1cd6453d` e `f1f2dd0629`. Não é um merge da branch histórica. Em `matrix`, `pi`, `RoomSharing` e `store` prevalecem a abertura tardia, a autorização de sala, a reserva por evento, a precedência de respostas prontas, o isolamento de credenciais e as métricas da :5. Os testes de ambas as linhas foram mantidos. Não há alteração no worker ou no cliente web.
+
+Ligada, a factory exige `PI_PROVIDER=openai-codex`; os quatro tiers apontam para o modelo do serviço (`PI_MODEL`), não para quatro provedores. Pai e filho usam o mesmo resolvedor `ServiceCodexCredentials`, exigindo o store OAuth próprio ativo tanto na abertura quanto ao resolver a credencial do transporte. Um arquivo de acesso legado não libera a factory; a flag OFF mantém a resolução de :5; não copie chave, OAuth, arquivos ou histórico do pai. O filho temporário requer exatamente `[text]`, sem ferramentas, recursão, máquina ou identidade Matrix. Cada filho usa `child-<id>.sqlite` no diretório privado do agente, com seu próprio contador `scope=child`; a ferramenta `delegate` conta no pai, nunca os tokens do filho. A cobrança OAuth permanece indisponível.
+
+A aprovação não pede ao modelo para reconstruir argumentos. A transação registra evento do dono, ID e decisão; o executor relê a autorização antes de abrir Pi e no despacho, confere o hash do manifesto e o SHA-256 dos argumentos canônicos. O encargo fica no SQLite **privado**, nunca nos avisos, métricas ou `status`. O resultado aprovado é publicado pela outbox da DM. Uma reserva anterior ao despacho só é retomada quando existem o vínculo, o encargo e o recibo correspondentes, e não há trabalho Pi anterior. Na retomada comprova-se também o pedido, a geração e a tarefa `delegate` no Pi do pai. O mesmo teste de origem vale para `approved`. Após despacho só se importa a resposta terminal do Pi filho ligada à chave de submissão, evento, tarefa do pai, autoridade e encargo exatos. A conclusão e o outbox da aprovação são atômicos. Concluir o filho não inventa resposta final do pai. Uma execução iniciada sem conclusão comprovada é perdida: não repita para recuperar tokens ou para adivinhar a resposta. O status é agregado por escopo e classificação, não por ID.
+
+**Drenagem e reversão.** A flag OFF preserva :5 em estado que nunca foi ativado; não desinstala uma factory usada. Interrompa novas entradas, mantenha a API candidata com o vínculo durante a drenagem de pedidos/decisões/avisos, e pare o único escritor. Não inicie :5 em paralelo. Sob cópia consistente e privada, verifique `node src/turnRecovery.ts status <estado>` e os bancos Pi de pais, filhos e salas. `node src/turnRecovery.ts factory-off <estado>` é uma operação offline com lock: exige drenagem e rejeita tarefas ou submissões não terminais. Preserva decisões, avisos, mensagens, recibos Pi e métricas. Acrescenta tombstones já entregues nas filas que :5 consulta antes de processar um replay. No Pi do pai, restaura a configuração persistida antes da ativação, incluindo instrução e seleção de ferramentas, sem reconstruí-la a partir do ambiente; arquiva a configuração substituída no próprio SQLite. Chamadas históricas `delegate` continuam no transcript; não são ferramentas disponíveis para novos turnos. A projeção é idempotente e o gate de escritores só abre no commit final. `status` vazio é necessário, não suficiente. Desligue a flag após o sucesso, valide a candidata OFF e só então volte a :5 no **mesmo volume**, sem restaurar snapshot antigo. A fase passada sob :5 também é preservada numa nova atualização. O gate de turnRecovery fica instalado. `downgrade` para antes de :4 é outro procedimento e exige as mesmas provas adicionais. Em caso de recusa ou interrupção, mantenha a candidata parada, preserve os bancos e investigue; nunca apague um marcador ou converta entrega incerta em pendência. Um trigger barra escritores antigos sobre agentes marcados, mas não substitui o gate operacional antes de expor a porta HTTP.
+
+**Fase 2 — plano, não executado.** Antes da parada e de novo com o escritor parado, medir o mesmo gate: contagens e estados SQLite (incluindo comandos, reservas, outboxes e turnRecovery) e tarefas/submissões Pi dos pais, salas **e filhos**. Usar cópia consistente em tmpfs privada incluindo WAL; comparar leituras sem expor conteúdo, remover cópia ao final. Divergência, estado incerto ou histórico de delegação incompatível bloqueiam a troca. Guardar imagem :5 e backup com acesso restrito. Primeiro deploy somente da API, **flag OFF e uma réplica**, preservar volume, porta e ambiente; verificar gate, DM normal e contadores. Reversão a :5 só mediante gate favorável. A ativação com binding é uma decisão posterior e separada do responsável pela instalação. O teste humano deve copiar o ID de um aviso na DM original, aprovar ou recusar, verificar exatamente um resultado ou nenhuma execução, e comparar métricas sem expor texto. Nada disso está autorizado pela Fase 1.
+
+Para reproduzir o contexto de build sem Docker: `python3 apps/agents/scripts/package-api.py <árvore-git> <novo-arquivo.tar>` na raiz; stdout contém o manifesto SHA-256 dos membros. A entrada é um objeto imutável, não o diretório de trabalho ou seu estado privado.
 
 ## Laboratório sintético de memória
 
@@ -198,6 +234,6 @@ A renomeação não altera `/clawdia/agents`, `!clawdia`, a opção `clawdia_age
 
 A imagem usa `/data` como padrão por `ELEMENT_AGENTS_DEFAULT_STATE_DIR`. Um diretório explícito em `ELEMENT_AGENTS_STATE_DIR` ou no nome anterior `CLAWDIA_STATE_DIR` tem precedência sobre esse padrão.
 
-Trocar o nome do projeto Compose não migra volumes. Antes de reutilizar uma instalação existente, informar os nomes reais em `ELEMENT_AGENTS_STATE_VOLUME` e `ELEMENT_AGENTS_SYNAPSE_VOLUME`, com `ELEMENT_AGENTS_EXTERNAL_VOLUMES=true`. O Compose anterior gera os nomes `clawdia-element-first-slice_agents-data` e `clawdia-element-first-slice_synapse-data`. Preservar também `MATRIX_SERVER_NAME=clawdia-lab.local`; esse domínio identifica as contas existentes. A configuração mantém esse valor como padrão de compatibilidade.
+Trocar o nome do projeto Compose não migra volumes. Antes de reutilizar uma instalação existente, informar os nomes reais em `ELEMENT_AGENTS_STATE_VOLUME` e `ELEMENT_AGENTS_SYNAPSE_VOLUME`, com `ELEMENT_AGENTS_EXTERNAL_VOLUMES=true`. Preservar também o `MATRIX_SERVER_NAME` da instalação: ele identifica as contas existentes.
 
 O override usa o socket canônico `/run/firecracker-lab/worker.sock` dentro do container. Se o host ainda usa o diretório anterior, `FIRECRACKER_LAB_SOCKET_DIR=/run/clawdia-firecracker-lab` seleciona o bind existente sem mover o socket. A migração dos nomes dos serviços e volumes no host exige uma etapa operacional própria; editar estes arquivos não a executa.

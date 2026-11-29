@@ -9,6 +9,14 @@ import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
 import type { MachineArtifact } from "./MachineArtifact.ts";
 import type { RoomGrant, RoomTurn, RoomControl } from "./roomSharingTypes.ts";
+import type {
+    Delegation,
+    DelegationClaim,
+    DelegationCommandKind,
+    DelegationCommandResult,
+    DelegationReply,
+    DelegationRequest,
+} from "./delegationTypes.ts";
 
 /** Persisted provisioning operation. Secrets are confined to the private service state directory. */
 export interface Agent {
@@ -29,6 +37,7 @@ export class AgentStore {
 
     public constructor(path: string) {
         this.database = new DatabaseSync(path);
+        this.database.function("factory_writer", () => 1);
         this.database.function("turn_recovery_writer", () => 1);
         this.database.exec(`
             PRAGMA journal_mode = WAL;
@@ -71,6 +80,48 @@ export class AgentStore {
                 revision INTEGER NOT NULL, sender TEXT NOT NULL, body TEXT NOT NULL, answer TEXT,
                 state TEXT NOT NULL DEFAULT 'pending', encrypted_json TEXT, PRIMARY KEY(agent_id, event_id)
             );
+            CREATE TABLE IF NOT EXISTS delegations (
+                agent_id TEXT NOT NULL, id TEXT NOT NULL, request_event_id TEXT NOT NULL,
+                first_task_id TEXT NOT NULL, task_id TEXT, factory_id TEXT NOT NULL, factory_hash TEXT NOT NULL,
+                role TEXT NOT NULL, station TEXT NOT NULL, model_tier TEXT NOT NULL, args_sha256 TEXT NOT NULL,
+                needs_owner INTEGER NOT NULL, state TEXT NOT NULL, child_conversation_id TEXT,
+                approval_event_id TEXT, preview TEXT NOT NULL, inputs_chars INTEGER NOT NULL,
+                evidence_chars INTEGER NOT NULL, refusal TEXT, PRIMARY KEY(agent_id, id)
+            );
+            CREATE TABLE IF NOT EXISTS delegation_commands (
+                agent_id TEXT NOT NULL, event_id TEXT NOT NULL, delegation_id TEXT NOT NULL, kind TEXT NOT NULL,
+                PRIMARY KEY(agent_id, event_id)
+            );
+            CREATE TABLE IF NOT EXISTS factory_ignored_dm (agent_id TEXT NOT NULL,event_id TEXT NOT NULL, PRIMARY KEY(agent_id,event_id));
+            CREATE TABLE IF NOT EXISTS factory_dm_class(agent_id TEXT NOT NULL,event_id TEXT NOT NULL,kind TEXT NOT NULL CHECK(kind IN ('command','other')),PRIMARY KEY(agent_id,event_id));
+            CREATE TABLE IF NOT EXISTS factory_released (agent TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS factory_parents (agent TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS child_work (
+                agent TEXT NOT NULL, id TEXT NOT NULL, args TEXT NOT NULL, phase TEXT NOT NULL, PRIMARY KEY(agent,id)
+            );
+            CREATE TABLE IF NOT EXISTS owner_sync (
+                agent_id TEXT PRIMARY KEY, cursor TEXT
+            );
+            CREATE TABLE IF NOT EXISTS owner_warning_rate (
+                agent_id TEXT PRIMARY KEY, last_delivery INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS owner_notices (
+                agent_id TEXT NOT NULL, event_id TEXT NOT NULL, delegation_id TEXT NOT NULL, kind TEXT NOT NULL,
+                delivered INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(agent_id,event_id,delegation_id,kind)
+            );
+            CREATE VIEW IF NOT EXISTS factory_recovery_counts AS
+                SELECT scope,classification,count(*) AS total FROM (
+                    SELECT 'child' AS scope, CASE WHEN d.state='failed' OR (d.state='running' AND coalesce(w.phase,'unknown')!='reserved') THEN 'execution_lost'
+                    WHEN d.state='awaiting_owner' THEN 'awaiting_owner' ELSE 'resumable' END AS classification
+                    FROM delegations d LEFT JOIN child_work w ON w.agent=d.agent_id AND w.id=d.id
+                    WHERE d.state IN ('awaiting_owner','approved','running') OR d.refusal='execution_lost'
+                    UNION ALL SELECT 'notice', CASE WHEN delivered=-3 THEN 'delivery_uncertain' ELSE 'resumable' END FROM owner_notices WHERE delivered!=1
+                ) GROUP BY scope,classification;
+            CREATE INDEX IF NOT EXISTS owner_notice_pending ON owner_notices(agent_id) WHERE delivered=0;
+            INSERT OR IGNORE INTO owner_notices (agent_id,event_id,delegation_id,kind)
+                SELECT d.agent_id,d.request_event_id,d.id,'request' FROM delegations d JOIN messages m
+                ON m.agent_id=d.agent_id AND m.event_id=d.request_event_id
+                WHERE d.state='awaiting_owner' AND m.delivered=0;
         `);
         // Legacy delivered=0 means eligible. Negative receipts are deliberately invisible to old queues:
         // -1 superseded control, -2 execution started without an API result, -3 external delivery reserved, -4 legacy execution without a fence.
@@ -90,6 +141,10 @@ export class AgentStore {
                 UPDATE room_turns SET state='legacy_lost' WHERE state='pending' AND answer IS NULL;
                 UPDATE room_turns SET state='delivery_uncertain' WHERE state IN ('sending','uncertain');
             `);
+            this.database
+                .exec(`UPDATE delegations SET state='failed', refusal='execution_lost' WHERE state='running' AND NOT EXISTS
+                (SELECT 1 FROM child_work w WHERE w.agent=delegations.agent_id AND w.id=delegations.id AND w.phase IN ('reserved','dispatch') AND EXISTS (SELECT 1 FROM messages m WHERE m.agent_id=delegations.agent_id AND m.event_id=coalesce(delegations.approval_event_id,delegations.request_event_id) AND m.delivered=CASE WHEN delegations.needs_owner=1 THEN 0 ELSE -2 END AND m.answer IS NULL));
+                UPDATE messages SET delivered=-2 WHERE delivered=0 AND answer IS NULL AND EXISTS (SELECT 1 FROM delegations d WHERE d.agent_id=messages.agent_id AND d.approval_event_id=messages.event_id AND d.refusal='execution_lost');`);
             this.database.exec(`UPDATE room_turns SET state='execution_lost' WHERE state='executing';
                 CREATE VIEW IF NOT EXISTS turn_recovery_counts AS
                 SELECT scope,classification,count(*) AS total FROM (
@@ -105,6 +160,27 @@ export class AgentStore {
             this.close();
             throw error;
         }
+    }
+
+    /** Fence older writers before opening any parent with the delegate tool. */
+    public assertFactoryBindings(bindings?: ReadonlyMap<string, unknown>): void {
+        for (const row of this.database
+            .prepare(
+                `SELECT agent FROM factory_parents WHERE agent NOT IN (SELECT agent FROM factory_released) UNION SELECT agent_id FROM delegations WHERE state IN ('awaiting_owner','approved','running') OR refusal='execution_lost' UNION SELECT agent_id FROM owner_notices WHERE delivered!=1`,
+            )
+            .all()) {
+            if (typeof row.agent !== "string" || !bindings?.has(row.agent)) throw new Error("factory_drain_required");
+        }
+    }
+
+    public bindFactory(agent: string): void {
+        this.transaction(() => {
+            this.database
+                .exec(`CREATE TRIGGER IF NOT EXISTS require_factory_writer BEFORE UPDATE OF status ON agents BEGIN SELECT factory_writer(); END;
+                CREATE TRIGGER IF NOT EXISTS require_factory_creator BEFORE INSERT ON agents BEGIN SELECT factory_writer(); END`);
+            this.database.prepare("DELETE FROM factory_released WHERE agent=?").run(agent);
+            this.database.prepare("INSERT OR IGNORE INTO factory_parents VALUES (?)").run(agent);
+        });
     }
 
     public create(owner: string, key: string, name: string, description: string): Agent {
@@ -172,13 +248,19 @@ export class AgentStore {
             .all(agentId) as { event_id: string; body: string }[];
     }
 
-    /** Drain outbox rows before model work; preserve admission order within each group. */
-    public pending(agentId: string): { event_id: string; body: string; answer: string | null }[] {
+    public pending(
+        agentId: string,
+        separateNotices = false,
+    ): { event_id: string; body: string; answer: string | null }[] {
         return this.database
-            .prepare(
-                "SELECT event_id, body, answer FROM messages WHERE agent_id = ? AND delivered = 0 ORDER BY answer IS NULL, rowid",
-            )
-            .all(agentId) as unknown as { event_id: string; body: string; answer: string | null }[];
+            .prepare(`SELECT event_id, body, answer FROM messages m WHERE agent_id=? AND delivered=0
+                AND (?=0 OR NOT EXISTS (SELECT 1 FROM owner_notices n WHERE n.agent_id=m.agent_id
+                    AND n.event_id=m.event_id AND n.kind='fixed')) ORDER BY answer IS NULL, rowid`)
+            .all(agentId, Number(separateNotices)) as unknown as {
+            event_id: string;
+            body: string;
+            answer: string | null;
+        }[];
     }
 
     /** Claim before any model or tool can run; only this caller can finish the turn. */
@@ -407,6 +489,23 @@ export class AgentStore {
         for (const eventId of eventIds) insert.run(agentId, eventId);
     }
 
+    public ignoreFactoryDm(agentId: string, events: string[]): void {
+        this.transaction(() => {
+            this.ignoreRoomEvents(agentId, events);
+            const add = this.database.prepare("INSERT OR IGNORE INTO factory_ignored_dm VALUES (?,?)");
+            for (const id of events) add.run(agentId, id);
+        });
+    }
+
+    /** Only decrypted, attributed events can resolve a retained envelope. Ordinary text is not a delivery receipt. */
+    public classifyFactoryDm(agentId: string, event: string, command: boolean): void {
+        this.database
+            .prepare(
+                `INSERT OR IGNORE INTO factory_dm_class SELECT agent_id,event_id,? FROM factory_ignored_dm WHERE agent_id=? AND event_id=?`,
+            )
+            .run(command ? "command" : "other", agentId, event);
+    }
+
     public roomEventIgnored(agentId: string, eventId: string): boolean {
         return !!this.database
             .prepare("SELECT 1 FROM room_ignored_events WHERE agent_id=? AND event_id=?")
@@ -468,6 +567,319 @@ export class AgentStore {
                 "UPDATE room_turns SET state='delivered' WHERE agent_id=? AND event_id=? AND state='delivery_uncertain'",
             )
             .run(turn.agent_id, turn.event_id);
+    }
+
+    /**
+     * Record a `delegate` call or find the one it repeats, inside one write transaction. A replayed call gets its own
+     * row back; a call needing the owner's OK claims an approved row with the same arguments, or waits; any new row
+     * must fit the per-request and parallel limits.
+     */
+    public claimDelegation(request: DelegationRequest): DelegationClaim {
+        return this.transaction(() => {
+            const select = "SELECT * FROM delegations WHERE agent_id=? AND ";
+            let own = this.database
+                .prepare(select + "(task_id=? OR (first_task_id=? AND task_id IS NULL)) ORDER BY rowid LIMIT 1")
+                .get(request.agentId, request.taskId, request.taskId) as unknown as Delegation | undefined;
+            // A turn started by an approval may only resume the delegation it approves; it opens no new quota.
+            const approved = own
+                ? undefined
+                : (this.database
+                      .prepare(select + "approval_event_id=?")
+                      .get(request.agentId, request.requestEventId) as unknown as Delegation | undefined);
+            if (approved) {
+                if (approved.state === "aborted") return { kind: "refused", code: "delegation_aborted" };
+                if (approved.state === "refused") return { kind: "refused", code: "factory_changed" };
+                if (
+                    approved.state !== "approved" ||
+                    approved.task_id !== null ||
+                    approved.args_sha256 !== request.argsSha256
+                )
+                    return { kind: "refused", code: "approval_turn_only" };
+                own = approved;
+            }
+            if (own) {
+                if (own.args_sha256 !== request.argsSha256) return { kind: "refused", code: "delegation_conflict" };
+                if (own.state === "aborted") return { kind: "refused", code: "delegation_aborted" };
+                if (own.state === "refused") return { kind: "refused", code: "factory_changed" };
+                // A child accepted under one factory version is never started or continued under another.
+                if ((own.state === "approved" || own.state === "running") && own.factory_hash !== request.factoryHash) {
+                    this.database
+                        .prepare(
+                            "UPDATE delegations SET state='refused',refusal='factory_changed',task_id=? WHERE agent_id=? AND id=?",
+                        )
+                        .run(request.taskId, request.agentId, own.id);
+                    return { kind: "refused", code: "factory_changed" };
+                }
+                if (own.state === "awaiting_owner") return { kind: "awaiting_owner", delegation: own };
+                if (own.state === "failed" || own.state === "done")
+                    return { kind: "refused", code: "delegation_conflict" };
+                if (own.state !== "approved") return { kind: "run", delegation: own };
+                // A replay of the original tool task cannot consume the approval turn's authority.
+                if (request.requestEventId !== own.approval_event_id)
+                    return { kind: "refused", code: "approval_turn_only" };
+                if (this.runningDelegations(request.agentId) >= request.maxParallelChildren)
+                    return { kind: "refused", code: "max_parallel_children" };
+                this.database
+                    .prepare("UPDATE delegations SET state='running',task_id=? WHERE agent_id=? AND id=?")
+                    .run(request.taskId, request.agentId, own.id);
+                return { kind: "run", delegation: this.delegation(request.agentId, own.id)! };
+            }
+            const count = this.database
+                .prepare("SELECT COUNT(*) AS count FROM delegations WHERE agent_id=? AND request_event_id=?")
+                .get(request.agentId, request.requestEventId)!.count as number;
+            if (count >= request.maxChildrenPerRequest) return { kind: "refused", code: "max_children_per_request" };
+            // A row that waits for the owner runs nothing yet; the parallel limit applies when it is claimed.
+            if (!request.needsOwner && this.runningDelegations(request.agentId) >= request.maxParallelChildren)
+                return { kind: "refused", code: "max_parallel_children" };
+            if (this.delegation(request.agentId, request.id)) return { kind: "refused", code: "delegation_conflict" };
+            this.database
+                .prepare(
+                    `INSERT INTO delegations (agent_id,id,request_event_id,first_task_id,task_id,factory_id,factory_hash,
+                        role,station,model_tier,args_sha256,needs_owner,state,preview,inputs_chars,evidence_chars)
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+                )
+                .run(
+                    request.agentId,
+                    request.id,
+                    request.requestEventId,
+                    request.taskId,
+                    request.needsOwner ? null : request.taskId,
+                    request.factoryId,
+                    request.factoryHash,
+                    request.role,
+                    request.station,
+                    request.modelTier,
+                    request.argsSha256,
+                    request.needsOwner ? 1 : 0,
+                    request.needsOwner ? "awaiting_owner" : "running",
+                    request.preview,
+                    request.inputsChars,
+                    request.evidenceChars,
+                );
+            if (request.argumentsJson !== undefined)
+                this.database
+                    .prepare("INSERT INTO child_work VALUES (?,?,?,'reserved')")
+                    .run(request.agentId, request.id, request.argumentsJson);
+            if (request.needsOwner)
+                this.queueOwnerNotice(request.agentId, request.requestEventId, request.id, "request");
+            const delegation = this.delegation(request.agentId, request.id)!;
+            return request.needsOwner ? { kind: "awaiting_owner", delegation } : { kind: "run", delegation };
+        });
+    }
+
+    /** Last contiguous sync processed for this DM. No cursor means its next timeline is history. */
+    public ownerCursor(agent: string): string | undefined {
+        return this.database.prepare("SELECT cursor FROM owner_sync WHERE agent_id=?").get(agent)?.cursor as
+            | string
+            | undefined;
+    }
+
+    public ownerSync(agent: string, cursor: string | null): void {
+        this.database.prepare("INSERT OR REPLACE INTO owner_sync VALUES (?,?)").run(agent, cursor);
+    }
+
+    /** Never retain the sender, supplied command or its target. Even suppressed events cannot alert on replay. */
+    public unauthorizedAttempt(agent: string, event: string): boolean {
+        return this.transaction(() => {
+            if (this.roomEventIgnored(agent, event)) return false;
+            this.ignoreRoomEvents(agent, [event]);
+            if (
+                this.database
+                    .prepare(`SELECT 1 FROM owner_notices WHERE agent_id=? AND kind='warning' AND delivered=0
+                UNION ALL SELECT 1 FROM owner_warning_rate WHERE agent_id=? AND last_delivery > unixepoch()-3600 LIMIT 1`)
+                    .get(agent, agent)
+            )
+                return false;
+            this.queueOwnerNotice(agent, event, "", "warning");
+            return true;
+        });
+    }
+
+    private queueOwnerNotice(
+        agent: string,
+        event: string,
+        id: string,
+        kind: "request" | "approved" | "fixed" | "warning",
+    ): void {
+        this.database
+            .prepare("INSERT INTO owner_notices (agent_id,event_id,delegation_id,kind) VALUES (?,?,?,?)")
+            .run(agent, event, id, kind);
+    }
+
+    /** Oldest undelivered notice, independent of the model turn and ordinary DM queue. */
+    public nextOwnerNotice(
+        agent: string,
+    ): { event_id: string; delegation_id: string; kind: string; answer: string | null } | undefined {
+        return this.database
+            .prepare(`SELECT n.event_id,n.delegation_id,n.kind,m.answer FROM owner_notices n
+            LEFT JOIN messages m ON n.kind='fixed' AND m.event_id=n.event_id AND m.agent_id=n.agent_id
+            WHERE n.agent_id=? AND n.delivered=0 AND (n.kind!='fixed' OR m.delivered=0) ORDER BY n.rowid LIMIT 1`)
+            .get(agent) as { event_id: string; delegation_id: string; kind: string; answer: string | null } | undefined;
+    }
+
+    /** Commit uncertainty before crossing the Matrix transport boundary. */
+    public reserveNotice(agent: string, event: string, id: string, kind: string): boolean {
+        return this.transaction(() => {
+            const changed = this.database
+                .prepare(
+                    `UPDATE owner_notices SET delivered=-3 WHERE agent_id=? AND event_id=? AND delegation_id=? AND kind=? AND delivered=0`,
+                )
+                .run(agent, event, id, kind).changes;
+            if (changed && kind === "warning")
+                this.database.prepare("INSERT OR REPLACE INTO owner_warning_rate VALUES (?,unixepoch())").run(agent);
+            if (changed && kind === "fixed" && !this.beginDelivery(event)) throw new Error("notice_conflict");
+            return changed === 1;
+        });
+    }
+
+    /** Mark both parts of a fixed command reply delivered together. */
+    public ownerNoticeDelivered(agent: string, event: string, id: string, kind: string): void {
+        this.transaction(() => {
+            this.database
+                .prepare(`UPDATE owner_notices SET delivered=1
+                WHERE agent_id=? AND event_id=? AND delegation_id=? AND kind=?`)
+                .run(agent, event, id, kind);
+            if (kind === "warning")
+                this.database.prepare("INSERT OR REPLACE INTO owner_warning_rate VALUES (?,unixepoch())").run(agent);
+            if (kind === "fixed") this.delivered(event);
+        });
+    }
+
+    private runningDelegations(agentId: string): number {
+        return this.database
+            .prepare("SELECT COUNT(*) AS count FROM delegations WHERE agent_id=? AND state='running'")
+            .get(agentId)!.count as number;
+    }
+
+    public delegation(agentId: string, id: string): Delegation | undefined {
+        return this.database
+            .prepare("SELECT * FROM delegations WHERE agent_id=? AND id=?")
+            .get(agentId, id) as unknown as Delegation | undefined;
+    }
+
+    public delegations(agentId: string): Delegation[] {
+        return this.database
+            .prepare("SELECT * FROM delegations WHERE agent_id=? ORDER BY rowid")
+            .all(agentId) as unknown as Delegation[];
+    }
+
+    /** Delegations a turn left waiting for the owner, for the fixed notice sent with that turn's answer. */
+    public awaitingDelegations(agentId: string, requestEventId: string): Delegation[] {
+        return this.database
+            .prepare(
+                "SELECT * FROM delegations WHERE agent_id=? AND request_event_id=? AND state='awaiting_owner' ORDER BY rowid",
+            )
+            .all(agentId, requestEventId) as unknown as Delegation[];
+    }
+
+    /** Bind the child conversation once; a different child for the same delegation is a conflict. */
+    public delegationChild(agentId: string, id: string, conversationId: string): void {
+        const changed = this.database
+            .prepare(
+                "UPDATE delegations SET child_conversation_id=? WHERE agent_id=? AND id=? AND (child_conversation_id IS NULL OR child_conversation_id=?)",
+            )
+            .run(conversationId, agentId, id, conversationId).changes;
+        if (changed !== 1) throw new Error("delegation_conflict");
+    }
+
+    /** End a running delegation; false when it was not running, for example after the owner cancelled it. */
+    public finishDelegation(agentId: string, id: string, state: "done" | "failed"): boolean {
+        return (
+            this.database
+                .prepare("UPDATE delegations SET state=? WHERE agent_id=? AND id=? AND state='running'")
+                .run(state, agentId, id).changes === 1
+        );
+    }
+
+    /**
+     * Apply an owner command once per Matrix event, together with the DM message that answers it. Approval moves only
+     * an awaiting delegation recorded under `factoryHash`, the factory loaded now; one recorded under another version
+     * is refused for good. Cancelling aborts any delegation that can still change, for good, and closes its approval
+     * turn when that turn has not run yet.
+     */
+    public delegationCommand(
+        agentId: string,
+        eventId: string,
+        kind: DelegationCommandKind,
+        id: string,
+        factoryHash: string,
+        message: (reply: DelegationReply) => { body: string; answer: string | null },
+    ): DelegationCommandResult {
+        return this.transaction(() => {
+            if (
+                this.database
+                    .prepare(`SELECT 1 FROM delegation_commands WHERE agent_id=? AND event_id=?
+                        UNION ALL SELECT 1 FROM messages WHERE event_id=? LIMIT 1`)
+                    .get(agentId, eventId, eventId)
+            )
+                return { outcome: "duplicate" };
+            const row = this.delegation(agentId, id);
+            const previous = row?.state;
+            let outcome: "applied" | "rejected" | "factory_changed";
+            if (kind === "approve" && row?.state === "awaiting_owner" && row.factory_hash !== factoryHash) {
+                this.database
+                    .prepare(
+                        "UPDATE delegations SET state='refused',refusal='factory_changed' WHERE agent_id=? AND id=?",
+                    )
+                    .run(agentId, id);
+                outcome = "factory_changed";
+            } else if (kind === "invalid") {
+                outcome = "rejected";
+            } else if (kind === "deny") {
+                const changed = this.database
+                    .prepare(`UPDATE delegations SET state='aborted',refusal='owner_denied'
+                    WHERE agent_id=? AND id=? AND state='awaiting_owner'`)
+                    .run(agentId, id).changes;
+                outcome = changed === 1 ? "applied" : "rejected";
+            } else {
+                const changed =
+                    kind === "approve"
+                        ? this.database
+                              .prepare(
+                                  "UPDATE delegations SET state='approved',approval_event_id=? WHERE agent_id=? AND id=? AND state='awaiting_owner'",
+                              )
+                              .run(eventId, agentId, id).changes
+                        : this.database
+                              .prepare(
+                                  "UPDATE delegations SET state='aborted' WHERE agent_id=? AND id=? AND state IN ('awaiting_owner','approved','running')",
+                              )
+                              .run(agentId, id).changes;
+                outcome = changed === 1 ? "applied" : "rejected";
+            }
+            // The approval turn of a delegation cancelled before it ran is answered without asking the model.
+            if (
+                kind === "cancel" &&
+                outcome === "applied" &&
+                (previous === "approved" || previous === "running") &&
+                row?.approval_event_id
+            ) {
+                this.database
+                    .prepare(
+                        "UPDATE messages SET answer=? WHERE event_id=? AND agent_id=? AND answer IS NULL AND delivered=0",
+                    )
+                    .run(message("approval_closed").answer, row.approval_event_id, agentId);
+            }
+            this.database.prepare("INSERT INTO delegation_commands VALUES (?,?,?,?)").run(agentId, eventId, id, kind);
+            if (kind === "approve" && outcome === "applied") this.queueOwnerNotice(agentId, eventId, id, "approved");
+            const reply = message(outcome);
+            if (reply.answer !== null) this.queueOwnerNotice(agentId, eventId, id, "fixed");
+            this.database
+                .prepare("INSERT OR IGNORE INTO messages (event_id, agent_id, body, answer) VALUES (?,?,?,?)")
+                .run(eventId, agentId, reply.body, reply.answer);
+            return previous === undefined ? { outcome } : { outcome, previous };
+        });
+    }
+
+    private transaction<T>(work: () => T): T {
+        this.database.exec("BEGIN IMMEDIATE");
+        try {
+            const result = work();
+            this.database.exec("COMMIT");
+            return result;
+        } catch (error) {
+            this.database.exec("ROLLBACK");
+            throw error;
+        }
     }
 
     public close(): void {

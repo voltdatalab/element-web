@@ -12,11 +12,21 @@ import { createHash } from "node:crypto";
 import { type MatrixClient, SimpleFsStorageProvider, RustSdkCryptoStorageProvider } from "matrix-bot-sdk";
 import type { AgentStore, Agent } from "./store.ts";
 import { FirecrackerMachine } from "./FirecrackerMachine.ts";
+import { FactoryChildren } from "./FactoryChildren.ts";
 import { ConversationUsage } from "./conversationUsage.ts";
 import { finalPiAnswer, PiConversation } from "./pi.ts";
 import { AgentMatrixClient } from "./AgentMatrixClient.ts";
 import { RoomSharing } from "./RoomSharing.ts";
 import type { SharedMessage } from "./roomSharingTypes.ts";
+import {
+    isDecisionEdit,
+    looksLikeDecision,
+    DelegationCommands,
+    noticeBody,
+    noticeTransaction,
+    sendApprovalNotices,
+} from "./DelegationCommands.ts";
+import type { ResolvedFactory } from "./factoryTypes.ts";
 
 /** Settings kept exclusively in the trusted service. */
 export interface AgentConfig {
@@ -25,6 +35,8 @@ export interface AgentConfig {
     adminToken: string;
     stateDir: string;
     model: string;
+    /** Present only while delegation is on: each orchestrator agent id and the factory loaded for it at startup. */
+    delegation?: ReadonlyMap<string, ResolvedFactory>;
 }
 
 /** Provision and run the private Matrix device and Pi conversation of each agent. */
@@ -35,7 +47,9 @@ export class AgentManager {
     private readonly executing = new Map<string, string>();
     private readonly openConversation = new Map<string, () => Promise<PiConversation>>();
     private readonly sharing = new Map<string, RoomSharing>();
+    private readonly children = new Map<string, FactoryChildren>();
     private readonly draining = new Map<string, Promise<void>>();
+    private readonly notifying = new Map<string, Promise<void>>();
     private closing = false;
 
     private readonly config: AgentConfig;
@@ -43,6 +57,7 @@ export class AgentManager {
     private readonly retry: ReturnType<typeof setInterval>;
 
     public constructor(config: AgentConfig, store: AgentStore) {
+        store.assertFactoryBindings(config.delegation);
         this.config = config;
         this.store = store;
         this.retry = setInterval(() => {
@@ -192,11 +207,27 @@ export class AgentManager {
                 this.store.room(agent.id, roomId);
                 agent = this.store.get(agent.id)!;
             }
+            const factory = this.config.delegation?.get(agent.id);
+            const children = factory
+                ? new FactoryChildren(
+                      this.store,
+                      agent.id,
+                      folder,
+                      factory,
+                      this.config.model,
+                      async () => !this.closing && (await this.privateAudience(agent, bot)),
+                  )
+                : undefined;
+            if (children) {
+                this.store.bindFactory(agent.id);
+                this.children.set(agent.id, children);
+            }
             const file = path.join(folder, "pi.sqlite");
             for (const message of this.store.interruptedMessages(agent.id)) {
                 const answer = finalPiAnswer(file, message.event_id, message.body);
                 if (answer !== undefined) this.store.answer(message.event_id, answer);
             }
+            if (children) await children.recover();
             const machine = this.machine(agent);
             if (machine && !recoveryOnly && !this.store.machineProvisioned(agent.id))
                 await this.prepareMachine(agent.id, machine);
@@ -223,19 +254,97 @@ export class AgentManager {
                     undefined,
                     undefined,
                     new ConversationUsage(this.store.database, agent.id),
+                    factory && children
+                        ? {
+                              runChild: async (id) => ({ output: [{ type: "text", text: await children.run(id) }] }),
+                              agentId: agent.id,
+                              factory,
+                              store: this.store,
+                              notifyOwner: () => this.notify(agent, bot),
+                          }
+                        : undefined,
                 );
             });
-            const sharing = new RoomSharing(agent, bot, this.store, this.config);
+            const commands = factory
+                ? new DelegationCommands(agent.id, this.store, factory.hash, async (id) => children?.abort(id))
+                : undefined;
+            const sharing = new RoomSharing(agent, bot, this.store, this.config, undefined, commands);
             this.sharing.set(agent.id, sharing);
-            bot.beforeSync = (batch) => sharing.beforeSync(batch);
+            let privateAudience = false;
+            let anchored = false;
+            bot.decisionsEnabled = !!commands;
+            bot.beforeSync = !commands
+                ? (batch) => sharing.beforeSync(batch)
+                : async (batch) => {
+                      sharing.beforeSync(batch);
+                      privateAudience = false;
+                      const timeline = batch.rooms?.join?.[agent.room_id!]?.timeline?.events ?? [];
+                      if (commands) {
+                          const previous = await bot.storageProvider.getSyncToken();
+                          const dm = batch.rooms?.join?.[agent.room_id!];
+                          const continuous = !!previous && previous === this.store.ownerCursor(agent.id);
+                          if (!continuous || dm?.timeline?.limited) {
+                              // Ignore historical decisions from every sender; only owner ciphertext needs
+                              // a downgrade classification. Ignoring an ID is not a receipt for a model turn.
+                              this.store.ignoreRoomEvents(
+                                  agent.id,
+                                  timeline.map((event) => event.event_id),
+                              );
+                              this.store.ignoreFactoryDm(
+                                  agent.id,
+                                  timeline
+                                      .filter((e) => e.sender === agent.owner && e.type === "m.room.encrypted")
+                                      .map((e) => e.event_id),
+                              );
+                          }
+                          anchored = !batch.rooms?.leave?.[agent.room_id!] && (continuous || !!dm?.timeline);
+                      }
+                      if (commands && timeline.some((e) => e.type === "m.room.encrypted" && e.sender === agent.owner)) {
+                          // No await between decrypted command admission and its SQLite commit. A failed membership
+                          // lookup rejects the decision, including replays of the same event after the room is private.
+                          privateAudience = await this.privateAudience(agent, bot).catch(() => false);
+                      }
+                  };
             bot.afterSync = (batch) => {
                 sharing.afterSync(batch);
+                if (commands) this.store.ownerSync(agent.id, anchored ? batch.next_batch : null);
                 void sharing.tick();
             };
             bot.on("room.decrypted_event", (roomId: string, event: SharedMessage) => {
                 if (this.closing) return;
-                sharing.receive(roomId, event);
+                if (
+                    commands &&
+                    roomId === agent.room_id &&
+                    event.sender === agent.owner &&
+                    typeof event.event_id === "string" &&
+                    typeof event.type === "string" &&
+                    event.type !== "m.room.encrypted" &&
+                    event.content &&
+                    (event.type !== "m.room.message" ||
+                        (typeof event.content.msgtype === "string" &&
+                            (event.content.msgtype !== "m.text" || typeof event.content.body === "string")))
+                ) {
+                    const command =
+                        event.type === "m.room.message" &&
+                        event.content.msgtype === "m.text" &&
+                        typeof event.content.body === "string" &&
+                        (looksLikeDecision(event.content.body) || isDecisionEdit(event.content));
+                    this.store.classifyFactoryDm(agent.id, event.event_id, command);
+                }
+                if (event.type !== "m.room.message" || !event.content) return;
+                const warning = sharing.receive(roomId, event, privateAudience);
+                if (warning) this.notify(agent, bot);
                 void sharing.tick();
+                // An owner delegation command may have queued a DM turn or a fixed reply.
+                if (
+                    commands &&
+                    roomId === agent.room_id &&
+                    event.sender === agent.owner &&
+                    event.content.msgtype === "m.text" &&
+                    typeof event.content.body === "string" &&
+                    looksLikeDecision(event.content.body)
+                )
+                    void this.drain(agent, bot);
             });
             // Admission is synchronous, so a persisted sync cursor cannot overtake the inbox insert.
             bot.on(
@@ -249,7 +358,9 @@ export class AgentManager {
                         roomId !== agent.room_id ||
                         event.sender !== agent.owner ||
                         event.content.msgtype !== "m.text" ||
-                        event.content.body?.startsWith("!clawdia")
+                        (typeof event.content.body === "string" &&
+                            (event.content.body.startsWith("!clawdia") ||
+                                (commands && (isDecisionEdit(event.content) || looksLikeDecision(event.content.body)))))
                     )
                         return;
                     if (typeof event.content.body !== "string" || event.content.body.length > 20_000) return;
@@ -271,9 +382,89 @@ export class AgentManager {
         }
     }
 
+    /** Drain control notices even while the originating model turn is blocked. */
+    private notify(agent: Agent, bot: MatrixClient): void {
+        const factory = this.config.delegation?.get(agent.id);
+        if (!factory || this.closing || this.notifying.has(agent.id)) return;
+        if (!this.store.nextOwnerNotice(agent.id)) return;
+        const work = this.publishNotices(agent, bot, factory).then(
+            () => {
+                this.notifying.delete(agent.id);
+                // A new event can land between the empty read and this completion callback.
+                this.notify(agent, bot);
+            },
+            () => {
+                this.notifying.delete(agent.id);
+                console.error("Owner notice remains pending", agent.id);
+            },
+        );
+        this.notifying.set(agent.id, work);
+    }
+
+    private async privateAudience(agent: Agent, bot: MatrixClient): Promise<boolean> {
+        const members = await bot.getJoinedRoomMembers(agent.room_id!);
+        const botId = `@clawdia_${agent.id.replaceAll("-", "")}:${this.config.serverName}`;
+        return members.length === 2 && members.includes(agent.owner) && members.includes(botId);
+    }
+
+    private async publishNotices(agent: Agent, bot: MatrixClient, factory: ResolvedFactory): Promise<void> {
+        const room = agent.room_id!;
+        const checkAudience = async (): Promise<void> => {
+            if (!(await this.privateAudience(agent, bot)) || this.closing) {
+                throw new Error("owner_dm_unavailable");
+            }
+        };
+        while (!this.closing) {
+            const item = this.store.nextOwnerNotice(agent.id);
+            if (!item) break;
+            let body: string;
+            let transaction: string;
+            if (item.kind === "warning") {
+                body =
+                    "Tentativa de decisão não autorizada. Nada foi alterado. Só o dono decide na DM privada com o bot.";
+                transaction = createHash("sha256")
+                    .update(`owner-warning\u0000${agent.id}\u0000${item.event_id}`)
+                    .digest("hex");
+            } else if (item.kind === "fixed") {
+                body = item.answer!;
+                transaction = createHash("sha256").update(item.event_id).digest("hex");
+            } else if (item.kind === "approved") {
+                body = `Delegação ${item.delegation_id} aprovada.`;
+                transaction = createHash("sha256")
+                    .update(`delegation-approved\u0000${item.event_id}\u0000${item.delegation_id}`)
+                    .digest("hex");
+            } else {
+                const row = this.store.delegation(agent.id, item.delegation_id)!;
+                const action =
+                    factory.hash === row.factory_hash
+                        ? factory.stations.find((s) => s.id === row.station)?.do
+                        : undefined;
+                body = noticeBody(row, action);
+                transaction = noticeTransaction(item.event_id, row.id);
+            }
+            await checkAudience();
+            await sendApprovalNotices(
+                {
+                    encryptRoomEvent: (id, type, content) => bot.crypto.encryptRoomEvent(id, type, content),
+                    doRequest: async (method, endpoint, query, body) => {
+                        await checkAudience();
+                        if (!this.store.reserveNotice(agent.id, item.event_id, item.delegation_id, item.kind))
+                            throw new Error("delivery_uncertain");
+                        return bot.doRequest(method, endpoint, query, body);
+                    },
+                },
+                room,
+                item.kind === "warning" ? null : item.event_id,
+                [{ delegationId: item.delegation_id, transaction, body }],
+            );
+            this.store.ownerNoticeDelivered(agent.id, item.event_id, item.delegation_id, item.kind);
+        }
+    }
+
     /** Drain a single device once; startup, sync and timer share the same single-flight claim. */
     public drain(agent: Agent, bot: MatrixClient): Promise<void> {
         if (this.closing) return Promise.resolve();
+        this.notify(agent, bot);
         const active = this.draining.get(agent.id);
         if (active) return active;
         const work = this.processMessages(agent, bot).finally(() => this.draining.delete(agent.id));
@@ -283,7 +474,7 @@ export class AgentManager {
 
     private async processMessages(agent: Agent, bot: MatrixClient): Promise<void> {
         try {
-            for (const message of this.store.pending(agent.id)) {
+            for (const message of this.store.pending(agent.id, this.config.delegation?.has(agent.id))) {
                 if (this.closing) break;
                 const members = await bot.getJoinedRoomMembers(agent.room_id!);
                 if (
@@ -296,6 +487,11 @@ export class AgentManager {
                 )
                     break;
                 let answer = message.answer;
+                const children = this.children.get(agent.id);
+                const approval = children?.approval(message.event_id);
+                if (answer === null && children && approval) {
+                    answer = await children.run(approval, message.event_id);
+                }
                 if (answer === null) {
                     let conversation = this.conversations.get(agent.id);
                     if (!conversation) {
@@ -361,6 +557,7 @@ export class AgentManager {
                     "body": answer,
                     "m.relates_to": { "m.in_reply_to": { event_id: message.event_id } },
                 });
+                if (approval && !(await this.privateAudience(agent, bot))) return;
                 if (!this.store.beginDelivery(message.event_id)) return;
                 await bot.doRequest(
                     "PUT",
@@ -385,6 +582,6 @@ export class AgentManager {
         }
         await Promise.all([...this.sharing.values()].map((sharing) => sharing.close()));
         await Promise.all([...this.conversations.values()].map((conversation) => conversation.close()));
-        await Promise.all(this.draining.values());
+        await Promise.all([...this.draining.values(), ...this.notifying.values()]);
     }
 }

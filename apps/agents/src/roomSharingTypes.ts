@@ -50,6 +50,8 @@ export interface SharedMessage {
         "body"?: string;
         "msgtype"?: string;
         "membership"?: string;
+        "m.new_content"?: { body?: unknown };
+        "m.relates_to"?: { rel_type?: string };
         "m.mentions"?: { user_ids?: string[] };
     };
 }
