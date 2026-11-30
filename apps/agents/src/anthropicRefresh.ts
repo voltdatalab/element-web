@@ -24,6 +24,20 @@ export class AnthropicOAuthRejected extends Error {
     }
 }
 
+/**
+ * The token endpoint may have accepted the refresh, but its new tokens were not received: the request failed after it
+ * could have been sent, the body was lost, or a 200 response could not be decoded. The old refresh token may already
+ * be consumed, so it must not be reused or discarded blindly.
+ */
+export class AnthropicRefreshUnconfirmed extends Error {
+    public constructor() {
+        super("anthropic_oauth_refresh_unconfirmed");
+    }
+}
+
+/** Failures before a connection exists prove the request was never sent. */
+const notSent = new Set(["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED"]);
+
 /** Map a token endpoint failure to a fixed reason. Only `invalid_grant` proves the refresh token is dead. */
 export async function classifyTokenFailure(response: Response): Promise<AnthropicOAuthRejected | undefined> {
     if (response.redirected) return undefined;
@@ -39,14 +53,27 @@ export async function classifyTokenFailure(response: Response): Promise<Anthropi
 }
 
 async function postRefresh(body: string, signal: AbortSignal): Promise<string> {
-    const response = await fetch(ANTHROPIC_TOKEN_URL, {
-        method: "POST",
-        body,
-        redirect: "error",
-        signal,
-        headers: { "Content-Type": "application/json", "Accept": "application/json" },
-    });
-    if (response.ok && !response.redirected) return response.text();
+    let response: Response;
+    try {
+        response = await fetch(ANTHROPIC_TOKEN_URL, {
+            method: "POST",
+            body,
+            redirect: "error",
+            signal,
+            headers: { "Content-Type": "application/json", "Accept": "application/json" },
+        });
+    } catch (error) {
+        const code = (error as { cause?: { code?: unknown } } | undefined)?.cause?.code;
+        if (typeof code === "string" && notSent.has(code)) throw new Error("anthropic_oauth_refresh_failed");
+        throw new AnthropicRefreshUnconfirmed();
+    }
+    if (response.ok && !response.redirected) {
+        try {
+            return await response.text();
+        } catch {
+            throw new AnthropicRefreshUnconfirmed();
+        }
+    }
     throw (await classifyTokenFailure(response)) ?? new Error("anthropic_oauth_refresh_failed");
 }
 
@@ -70,7 +97,9 @@ export async function refreshServiceAnthropic(
     let cancel: () => void = () => {};
     try {
         const next = await new Promise<OAuthCredential>((done, reject) => {
-            cancel = () => reject(failed());
+            // After a 200 body reached the worker, a failure means the tokens were issued but lost.
+            let answered = false;
+            cancel = () => reject(answered ? new AnthropicRefreshUnconfirmed() : failed());
             signal.addEventListener("abort", cancel, { once: true });
             worker.once("error", cancel);
             worker.once("exit", cancel);
@@ -83,8 +112,17 @@ export async function refreshServiceAnthropic(
                 // already-rotated tokens if the timer expires during worker decoding.
                 signal.removeEventListener("abort", cancel);
                 void postRefresh(message.body, signal)
-                    .then((body) => worker.postMessage(body))
-                    .catch((error: unknown) => reject(error instanceof AnthropicOAuthRejected ? error : failed()));
+                    .then((body) => {
+                        answered = true;
+                        worker.postMessage(body);
+                    })
+                    .catch((error: unknown) =>
+                        reject(
+                            error instanceof AnthropicOAuthRejected || error instanceof AnthropicRefreshUnconfirmed
+                                ? error
+                                : failed(),
+                        ),
+                    );
             });
         });
         return {

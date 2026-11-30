@@ -146,6 +146,8 @@ export function loginFailureMessage(error: unknown): string {
             return "A Anthropic limitou as tentativas de login (429). Aguarde antes de tentar novamente.";
         return "A Anthropic recusou o código (expirado, já usado ou inválido). Inicie o login novamente.";
     }
+    if (error instanceof Error && error.message === "model_credential_renewal_unconfirmed")
+        return "Renovação Anthropic não confirmada. Consulte apps/agents/README.md#substituir-o-login-anthropic-instalado.";
     if (error instanceof Error && error.message === "private_tty_required")
         return "Execute o login em um terminal interativo privado.";
     return "Falha no login Anthropic.";

@@ -117,6 +117,7 @@ const credentialFailures = new Set([
     "model_credential_invalid",
     "model_credential_refresh_failed",
     "model_credential_persist_failed",
+    "model_credential_renewal_unconfirmed",
     "anthropic_oauth_revoked",
     "anthropic_oauth_unauthorized",
     "anthropic_oauth_forbidden",

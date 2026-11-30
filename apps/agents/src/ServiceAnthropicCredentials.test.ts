@@ -12,7 +12,6 @@ import assert from "node:assert/strict";
 import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import type { OAuthCredential } from "@earendil-works/pi-ai";
 import { ServiceAnthropicCredentials } from "./ServiceAnthropicCredentials.ts";
 import { AnthropicOAuthRejected, ANTHROPIC_TOKEN_URL, refreshServiceAnthropic } from "./anthropicRefresh.ts";
 import { PiConversation, createInstallationModels, credentialFailureCode } from "./pi.ts";
@@ -120,93 +119,233 @@ void test("a refresh response without a new refresh token keeps the current one"
     assert.equal((await store.read(id))?.refresh, stale.refresh);
 });
 
-void test("a failed write after rotation is an error, never hands out the new token and is written before reuse", async (t) => {
+/** Writes and directory syncs of the store, for injecting volume failures in this process only. */
+const storeIo = ServiceAnthropicCredentials.prototype as unknown as {
+    writeDurably: (destination: string, text: string) => Promise<void>;
+    syncDirectory: () => Promise<void>;
+};
+
+/** One Pi auth resolution in a separate Node process that shares only the disk with this one. */
+async function otherProcess(
+    env: NodeJS.ProcessEnv,
+    issuer: "rotate" | "invalid_grant",
+): Promise<{ apiKey?: string; error?: string; posts: number }> {
+    const script = `import { createInstallationModels } from ${JSON.stringify(new URL("./pi.ts", import.meta.url).href)};
+        let posts = 0;
+        globalThis.fetch = async () => {
+            posts++;
+            return process.argv[1] === "rotate"
+                ? Response.json({ access_token: "sk-ant-oat01-fixture-other", refresh_token: "sk-ant-ort01-fixture-other", expires_in: 3600 })
+                : Response.json({ error: "invalid_grant" }, { status: 400 });
+        };
+        let result;
+        try {
+            const auth = await createInstallationModels(process.env).models.getAuth("anthropic");
+            result = { apiKey: auth?.auth.apiKey, posts };
+        } catch (error) {
+            result = { error: error.message, posts };
+        }
+        process.stdout.write(JSON.stringify(result));`;
+    const { stdout } = await promisify(execFile)(process.execPath, ["--input-type=module", "-e", script, issuer], {
+        env: { ...env, PATH: process.env.PATH, NODE_NO_WARNINGS: "1" },
+    });
+    return JSON.parse(stdout);
+}
+
+async function onDisk(
+    file: string,
+): Promise<{ refresh: string; renewing?: { from: string; value?: { refresh: string } } }> {
+    const renewing = await readFile(`${file}.renewing`, "utf8").then(JSON.parse, () => undefined);
+    if (renewing) assert.equal((await stat(`${file}.renewing`)).mode & 0o777, 0o600);
+    return { refresh: JSON.parse(await readFile(file, "utf8")).refresh, ...(renewing ? { renewing } : {}) };
+}
+
+void test("a write failure after the POST leaves the new token recoverable by another process", async (t) => {
     const { env, store, file } = await fixture(t);
     await store.installLogin(stale);
     const fetch = t.mock.method(globalThis, "fetch", () => Promise.resolve(tokenBody()));
-    const prototype = ServiceAnthropicCredentials.prototype as unknown as {
-        save: (value: OAuthCredential) => Promise<void>;
-    };
-    const save = prototype.save;
-    let failing = 2;
-    t.mock.method(prototype, "save", async function (this: unknown, value: OAuthCredential) {
-        if (failing-- > 0) throw new Error("fixture-sensitive ENOSPC");
-        return save.call(this, value);
+    const write = storeIo.writeDurably;
+    const io = t.mock.method(storeIo, "writeDurably", async function (this: unknown, to: string, text: string) {
+        if (to === file) throw new Error("fixture-sensitive ENOSPC");
+        return write.call(this, to, text);
     });
     await assert.rejects(createInstallationModels(env).models.getAuth(id), (error) =>
         redacted(error, "model_credential_persist_failed"),
     );
-    assert.equal(JSON.parse(await readFile(file, "utf8")).refresh, stale.refresh);
-    // While the write still fails, the stale login is not offered to Pi for another refresh.
-    await assert.rejects(
-        store.read(id),
-        (error) =>
-            error instanceof Error &&
-            error.message === "model_credential_persist_failed" &&
-            !inspect(error).includes("fixture"),
-    );
-    assert.equal((await createInstallationModels(env).models.getAuth(id))?.auth.apiKey, rotated.access);
+    io.mock.restore();
+    // The old token stays in place; the marker carries the new credential for any process.
+    const disk = await onDisk(file);
+    assert.equal(disk.refresh, stale.refresh);
+    assert.equal(disk.renewing?.value?.refresh, rotated.refresh);
+    assert.deepEqual(await otherProcess(env, "invalid_grant"), { apiKey: rotated.access, posts: 0 });
+    assert.deepEqual(await onDisk(file), { refresh: rotated.refresh });
     assert.equal(fetch.mock.callCount(), 1);
-    assert.equal(JSON.parse(await readFile(file, "utf8")).refresh, rotated.refresh);
 });
 
-void test("a newer login supersedes a rotation that could not be written", async (t) => {
+for (const recoverer of ["another process", "this process"] as const) {
+    void test(`a failed directory sync after the rename is repeated by ${recoverer} before the token is used`, async (t) => {
+        const { env, store, file } = await fixture(t);
+        await store.installLogin(stale);
+        const fetch = t.mock.method(globalThis, "fetch", () => Promise.resolve(tokenBody()));
+        const sync = storeIo.syncDirectory;
+        // Syncs: marker before the POST, marker with the new credential, then the store file.
+        let syncs = 0;
+        const io = t.mock.method(storeIo, "syncDirectory", async function (this: unknown) {
+            if (++syncs === 3) throw new Error("fixture_dir_sync_failed");
+            return sync.call(this);
+        });
+        await assert.rejects(createInstallationModels(env).models.getAuth(id), /model_credential_persist_failed/);
+        io.mock.restore();
+        const disk = await onDisk(file);
+        assert.equal(disk.refresh, rotated.refresh);
+        assert.equal(disk.renewing?.value?.refresh, rotated.refresh);
+        if (recoverer === "another process") {
+            assert.deepEqual(await otherProcess(env, "invalid_grant"), { apiKey: rotated.access, posts: 0 });
+        } else {
+            const events: string[] = [];
+            t.mock.method(storeIo, "syncDirectory", async function (this: unknown) {
+                events.push("sync");
+                return sync.call(this);
+            });
+            const read = await store.read(id);
+            events.push("returned");
+            assert.equal(read?.refresh, rotated.refresh);
+            // The file is rewritten and its directory synced, then the marker removed and synced, before use.
+            assert.deepEqual(events, ["sync", "sync", "returned"]);
+        }
+        assert.deepEqual(await onDisk(file), { refresh: rotated.refresh });
+        assert.equal(fetch.mock.callCount(), 1);
+    });
+}
+
+void test("while a renewal is unconfirmed, a concurrent invalid_grant cannot spend or remove the old token", async (t) => {
     const { env, store, file } = await fixture(t);
     await store.installLogin(stale);
-    t.mock.method(globalThis, "fetch", () => Promise.resolve(tokenBody()));
-    const prototype = ServiceAnthropicCredentials.prototype as unknown as {
-        save: (value: OAuthCredential) => Promise<void>;
-    };
-    const save = prototype.save;
-    let failing = 1;
-    t.mock.method(prototype, "save", async function (this: unknown, value: OAuthCredential) {
-        if (failing-- > 0) throw new Error("fixture_write_failed");
-        return save.call(this, value);
+    const fetch = t.mock.method(globalThis, "fetch", () => Promise.resolve(tokenBody()));
+    const write = storeIo.writeDurably;
+    // The volume fails right after the pre-POST marker: the new token exists only in this process.
+    let writes = 0;
+    const io = t.mock.method(storeIo, "writeDurably", async function (this: unknown, to: string, text: string) {
+        if (++writes > 1) throw new Error("fixture-sensitive EIO");
+        return write.call(this, to, text);
     });
-    await assert.rejects(createInstallationModels(env).models.getAuth(id), /model_credential_persist_failed/);
-    // Another process replaced the login this rotation was derived from (same private file, new family).
+    await assert.rejects(createInstallationModels(env).models.getAuth(id), (error) =>
+        redacted(error, "model_credential_persist_failed"),
+    );
+    const marked = await onDisk(file);
+    assert.equal(marked.refresh, stale.refresh);
+    assert.equal(marked.renewing?.value, undefined);
+    // Another process refuses without a POST, so its issuer's invalid_grant never removes the login.
+    for (let i = 0; i < 2; i++)
+        assert.deepEqual(await otherProcess(env, "invalid_grant"), {
+            error: "Credential store read failed for anthropic: model_credential_renewal_unconfirmed",
+            posts: 0,
+        });
+    assert.deepEqual(await onDisk(file), marked);
+    // The volume is back: this process writes the new token before anyone uses it, without another POST.
+    io.mock.restore();
+    assert.equal((await createInstallationModels(env).models.getAuth(id))?.auth.apiKey, rotated.access);
+    assert.equal(fetch.mock.callCount(), 1);
+    assert.deepEqual(await onDisk(file), { refresh: rotated.refresh });
+    assert.deepEqual(await otherProcess(env, "invalid_grant"), { apiKey: rotated.access, posts: 0 });
+});
+
+void test("a lost refresh response keeps the old token unused until the operator replaces the login", async (t) => {
+    const { env, store, file } = await fixture(t);
+    await store.installLogin(stale);
+    // The issuer answered 200, but the body is lost while being read (for example by the deadline).
+    t.mock.method(globalThis, "fetch", () =>
+        Promise.resolve(
+            new Response(
+                new ReadableStream({
+                    pull(controller) {
+                        controller.error(new Error("fixture-sensitive reset"));
+                    },
+                }),
+            ),
+        ),
+    );
+    await assert.rejects(createInstallationModels(env).models.getAuth(id), (error) =>
+        redacted(error, "model_credential_renewal_unconfirmed"),
+    );
+    const marked = await onDisk(file);
+    assert.equal(marked.refresh, stale.refresh);
+    assert.deepEqual(await otherProcess(env, "rotate"), {
+        error: "Credential store read failed for anthropic: model_credential_renewal_unconfirmed",
+        posts: 0,
+    });
+    assert.deepEqual(await onDisk(file), marked);
+    await assert.rejects(store.installLogin({ ...stale, expires: Date.now() + 3_600_000 }), {
+        message: "model_credential_already_installed",
+    });
+    // Replacement: remove the login and its marker, then log in again.
+    await store.delete(id);
+    await assert.rejects(stat(`${file}.renewing`), { code: "ENOENT" });
     const replacement = {
         access: "sk-ant-oat01-fixture-new",
         refresh: "sk-ant-ort01-new",
         expires: Date.now() + 3_600_000,
     };
-    await writeFile(file, JSON.stringify(replacement));
+    await store.installLogin(replacement);
     assert.equal((await store.read(id))?.refresh, replacement.refresh);
-    assert.equal(JSON.parse(await readFile(file, "utf8")).refresh, replacement.refresh);
 });
 
-const rejections: Array<[string, () => Response, string, boolean]> = [
+void test("a replacement login supersedes a renewal only this process could still finish", async (t) => {
+    const { env, store, file } = await fixture(t);
+    await store.installLogin(stale);
+    t.mock.method(globalThis, "fetch", () => Promise.resolve(tokenBody()));
+    const write = storeIo.writeDurably;
+    let writes = 0;
+    const io = t.mock.method(storeIo, "writeDurably", async function (this: unknown, to: string, text: string) {
+        if (++writes > 1) throw new Error("fixture_write_failed");
+        return write.call(this, to, text);
+    });
+    await assert.rejects(createInstallationModels(env).models.getAuth(id), /model_credential_persist_failed/);
+    io.mock.restore();
+    await store.delete(id);
+    const replacement = {
+        access: "sk-ant-oat01-fixture-new",
+        refresh: "sk-ant-ort01-new",
+        expires: Date.now() + 3_600_000,
+    };
+    await store.installLogin(replacement);
+    assert.equal((await store.read(id))?.refresh, replacement.refresh);
+    assert.deepEqual(await onDisk(file), { refresh: replacement.refresh });
+});
+
+const rejections: Array<[string, () => Response, string, "kept" | "removed" | "unconfirmed"]> = [
     [
         "revoked",
         () => Response.json({ error: "invalid_grant", error_description: "fixture-sensitive" }, { status: 400 }),
         "anthropic_oauth_revoked",
-        false,
+        "removed",
     ],
     [
         "unauthorized",
         () => Response.json({ error: { type: "authentication_error", message: "fixture-sensitive" } }, { status: 401 }),
         "anthropic_oauth_unauthorized",
-        true,
+        "kept",
     ],
     [
         "account blocked",
         () => Response.json({ error: { type: "permission_error", message: "fixture-sensitive" } }, { status: 403 }),
         "anthropic_oauth_forbidden",
-        true,
+        "kept",
     ],
-    ["rate limited", () => new Response("fixture-sensitive", { status: 429 }), "anthropic_oauth_rate_limited", true],
-    ["transient", () => new Response("fixture-sensitive", { status: 503 }), "model_credential_refresh_failed", true],
+    ["rate limited", () => new Response("fixture-sensitive", { status: 429 }), "anthropic_oauth_rate_limited", "kept"],
+    ["transient", () => new Response("fixture-sensitive", { status: 503 }), "model_credential_refresh_failed", "kept"],
     [
         "redirect",
         () => Response.redirect("https://fixture.invalid/fixture-sensitive", 307),
         "model_credential_refresh_failed",
-        true,
+        "kept",
     ],
-    ["malformed", () => new Response("fixture-sensitive"), "model_credential_refresh_failed", true],
+    // A 200 without usable tokens has spent the old one.
+    ["malformed", () => new Response("fixture-sensitive"), "model_credential_renewal_unconfirmed", "unconfirmed"],
 ];
 for (const [name, response, message, kept] of rejections) {
     void test(`refresh rejection (${name}) is classified without exposing the response`, async (t) => {
-        const { env, store } = await fixture(t);
+        const { env, store, file } = await fixture(t);
         await store.installLogin(stale);
         const calls: Array<[string, RequestRedirect | undefined, boolean]> = [];
         const serviceFetch = t.mock.method(globalThis, "fetch", (url: string, init: RequestInit) => {
@@ -217,8 +356,10 @@ for (const [name, response, message, kept] of rejections) {
         // Pi's refresh runs in a worker; the service's own fetch is never replaced.
         assert.deepEqual(calls, [[ANTHROPIC_TOKEN_URL, "error", true]]);
         assert.equal(globalThis.fetch, serviceFetch);
-        if (kept) assert.equal((await store.read(id))?.refresh, stale.refresh);
-        else assert.equal(await createInstallationModels(env).models.getAuth(id), undefined);
+        if (kept === "kept") assert.equal((await store.read(id))?.refresh, stale.refresh);
+        else if (kept === "removed") assert.equal(await createInstallationModels(env).models.getAuth(id), undefined);
+        else await assert.rejects(store.read(id), { message: "model_credential_renewal_unconfirmed" });
+        if (kept !== "unconfirmed") await assert.rejects(stat(`${file}.renewing`), { code: "ENOENT" });
     });
 }
 
@@ -439,7 +580,7 @@ void test("the store redacts native refresh errors and keeps only the classified
 void test("the refresh boundary returns only fixed errors to the service realm", async (t) => {
     for (const [response, message] of [
         [() => new Response(`fixture-sensitive ${rotated.refresh}`, { status: 503 }), "anthropic_oauth_refresh_failed"],
-        [() => new Response(`fixture-sensitive ${rotated.refresh}`), "anthropic_oauth_refresh_failed"],
+        [() => new Response(`fixture-sensitive ${rotated.refresh}`), "anthropic_oauth_refresh_unconfirmed"],
         [() => new Response(`fixture-sensitive ${rotated.refresh}`, { status: 403 }), "anthropic_oauth_forbidden"],
     ] as const) {
         const fetch = t.mock.method(globalThis, "fetch", () => Promise.resolve(response()));
