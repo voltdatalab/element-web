@@ -11,6 +11,7 @@ import path from "node:path";
 import type { MatrixClient } from "matrix-bot-sdk";
 import type { Agent, AgentStore } from "./store.ts";
 import { ConversationUsage } from "./conversationUsage.ts";
+import { roomRevisionFolder, roomTurnPrompt } from "./roomTurnFiles.ts";
 import {
     conversationFile,
     conversationFileName,
@@ -334,13 +335,11 @@ export class RoomSharing {
     }
 
     private piFile(grant: RoomGrant): string {
-        return conversationFile(
-            path.join(this.folder, createHash("sha256").update(grant.room_id).digest("hex"), String(grant.revision)),
-        );
+        return conversationFile(roomRevisionFolder(this.folder, grant.room_id, grant.revision));
     }
 
     private prompt(message: RoomTurn): string {
-        return `Solicitante Matrix: ${message.sender}\nMensagem na sala autorizada:\n${message.body}`;
+        return roomTurnPrompt(message);
     }
 
     private async conversation(grant: RoomGrant): Promise<SharedConversation> {

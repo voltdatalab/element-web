@@ -10,6 +10,7 @@ import { lstatSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { pulseInterval, turnSample } from "./TurnActivity.ts";
 import { conversationFileNames, finalPiAnswer, recordedConversationFile } from "./pi.ts";
+import { roomRevisionFolder, roomTurnPrompt } from "./roomTurnFiles.ts";
 import { lstat, readdir } from "node:fs/promises";
 import path from "node:path";
 import { lock } from "proper-lockfile";
@@ -269,6 +270,29 @@ function readCounts(
             if (!lstatSync(directory, { throwIfNoEntry: false })?.isDirectory()) return 0;
             return Number(finalPiAnswer(recordedConversationFile(directory, file), event, body) !== undefined);
         });
+        // A room turn's receipt lives in its revision's recorded file, with the same prompt the room submitted.
+        db.function("has_room_result", (agent, event, room, revision, sender, body, file) => {
+            if (
+                typeof agent !== "string" ||
+                !/^[a-z0-9-]+$/iu.test(agent) ||
+                typeof event !== "string" ||
+                typeof room !== "string" ||
+                typeof revision !== "number" ||
+                !Number.isSafeInteger(revision) ||
+                typeof sender !== "string" ||
+                typeof body !== "string" ||
+                typeof file !== "string" ||
+                !(conversationFileNames as readonly string[]).includes(file)
+            )
+                return 0;
+            const directory = roomRevisionFolder(path.join(folder, agent, "rooms"), room, revision);
+            if (!lstatSync(directory, { throwIfNoEntry: false })?.isDirectory()) return 0;
+            const prompt = roomTurnPrompt({ sender, body });
+            return Number(finalPiAnswer(recordedConversationFile(directory, file), event, prompt) !== undefined);
+        });
+        const roomFile = recorded
+            ? "coalesce((SELECT file FROM turn_pi_files p WHERE p.agent_id=t.agent_id AND p.event_id=t.event_id),'pi.sqlite')"
+            : "'pi.sqlite'";
         const piFile = recorded
             ? "coalesce((SELECT file FROM turn_pi_files p WHERE p.agent_id=m.agent_id AND p.event_id=m.event_id),'pi.sqlite')"
             : "'pi.sqlite'";
@@ -290,8 +314,11 @@ function readCounts(
                 SELECT scope,classification,total FROM turn_recovery_counts WHERE classification!='execution_lost'
                 UNION ALL SELECT 'dm','execution_lost',count(*) FROM messages WHERE delivered=-4
                 UNION ALL SELECT 'dm',classification,count(*) FROM dm GROUP BY classification
-                UNION ALL SELECT 'room',CASE state WHEN 'executing' THEN 'execution_unconfirmed' ELSE 'execution_lost' END,count(*)
-                    FROM room_turns WHERE state IN ('executing','legacy_lost','execution_lost') GROUP BY state
+                UNION ALL SELECT 'room',classification,count(*) FROM (SELECT CASE
+                    WHEN t.state IN ('executing','execution_lost') AND t.answer IS NULL
+                        AND has_room_result(t.agent_id,t.event_id,t.room_id,t.revision,t.sender,t.body,${roomFile}) THEN 'result_recorded'
+                    WHEN t.state='executing' THEN 'execution_unconfirmed' ELSE 'execution_lost' END AS classification
+                    FROM room_turns t WHERE t.state IN ('executing','legacy_lost','execution_lost')) GROUP BY classification
                 UNION ALL SELECT 'artifact',CASE dm.classification WHEN 'executing' THEN 'execution_unconfirmed' ELSE coalesce(dm.classification,'execution_lost') END,count(*) FROM artifacts f
                     LEFT JOIN messages m ON m.agent_id=f.agent_id AND m.event_id=f.event_id
                     LEFT JOIN dm ON dm.agent_id=f.agent_id AND dm.event_id=f.event_id

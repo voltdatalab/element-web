@@ -20,6 +20,7 @@ import { beginTurnActivity, pulseInterval, turnSample } from "./TurnActivity.ts"
 import { AgentManager } from "./matrix.ts";
 import type { AgentMatrixClient } from "./AgentMatrixClient.ts";
 import { PiConversation } from "./pi.ts";
+import { roomRevisionFolder, roomTurnPrompt } from "./roomTurnFiles.ts";
 import type { FirecrackerMachine } from "./FirecrackerMachine.ts";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxProvider, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
@@ -730,4 +731,38 @@ void test("drain and downgrade inspect both provider files of DMs and room revis
         await assert.rejects(downgradeTurns(folder), /pi_execution_quarantined/);
         await assert.rejects(downgradeTurns(folder, true), /pi_execution_quarantined/);
     }
+});
+
+void test("status reads a room turn's receipt from its revision's recorded file, before and after a restart", async (t) => {
+    const folder = mkdtempSync(path.join(tmpdir(), "turn-room-provider-"));
+    t.after(() => rmSync(folder, { recursive: true, force: true }));
+    let store = new AgentStore(path.join(folder, "agents.sqlite"));
+    const agent = store.create("owner", "key", "Agent", "");
+    store.database
+        .prepare("INSERT INTO room_grants (agent_id,room_id,revision,state,audience_json) VALUES (?,?,?,?,?)")
+        .run(agent.id, "!room:test", 1, "active", "[]");
+    const grant = store.grant(agent.id, "!room:test")!;
+    for (const event of ["$recorded", "$lost"]) store.admitRoom(grant, event, "@sender:test", `body ${event}`);
+    for (const turn of store.roomTurns(grant)) assert.ok(store.beginRoomExecution(turn, "pi-anthropic.sqlite"));
+    store.close();
+    const dir = roomRevisionFolder(path.join(folder, agent.id, "rooms"), "!room:test", 1);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const prompt = roomTurnPrompt({ sender: "@sender:test", body: "body $recorded" });
+    await piReceipt(path.join(dir, "pi-anthropic.sqlite"), "$recorded", prompt, "room answer");
+    // A Codex file in the same revision has no receipt for it.
+    await piReceipt(path.join(dir, "pi.sqlite"), "$other", "unrelated", "other answer");
+    t.mock.property(process, "env", { ...process.env, PI_PROVIDER: "openai-codex" });
+    const counts = () => recoveryCounts(folder).map((r) => ({ ...r }));
+    assert.deepEqual(counts(), [
+        { scope: "room", classification: "execution_unconfirmed", total: 1 },
+        { scope: "room", classification: "result_recorded", total: 1 },
+    ]);
+    assert.deepEqual(await cliStatus(folder), counts());
+    // Reopening marks interrupted room turns execution_lost; the recorded receipt still counts as a result.
+    store = new AgentStore(path.join(folder, "agents.sqlite"));
+    store.close();
+    assert.deepEqual(counts(), [
+        { scope: "room", classification: "execution_lost", total: 1 },
+        { scope: "room", classification: "result_recorded", total: 1 },
+    ]);
 });
