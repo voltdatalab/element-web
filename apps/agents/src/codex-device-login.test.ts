@@ -172,7 +172,7 @@ void test("CLI distinguishes an installed credential only at the store boundary"
         assert.equal(
             cli.stderr,
             stage === "installed"
-                ? "Credencial já instalada. Consulte o procedimento de login Codex no README da API.\n"
+                ? "Credencial já instalada. Consulte apps/agents/README.md#substituir-o-login-codex-instalado.\n"
                 : "Falha no login do dispositivo.\n",
         );
         assert.equal(cli.stdout, stage === "issuer" ? "" : `${verify}\nTEST-1234\n`);

@@ -50,3 +50,32 @@ void test("three absent direct maps do not retry or prevent SDK sync", async (t)
     MatrixBotSdk.LogService.error("private-module", "private", { errcode: "private" });
     assert.deepEqual(logs.mock.calls.at(-1)?.arguments, ["Matrix client operation failed", "sdk", "unknown"]);
 });
+
+void test("overlapping Matrix requests keep their labels across interleaved callbacks", async (t) => {
+    process.env.MATRIX_SERVER_NAME = "";
+    await assert.rejects(main(), /service_not_configured/);
+    const logs = t.mock.method(console, "error", () => {});
+    const original = MatrixBotSdk.getRequestFn();
+    t.after(() => MatrixBotSdk.setRequestFn(original));
+    const pending: (() => void)[] = [];
+    MatrixBotSdk.setRequestFn((_request: unknown, callback: (err: null, res: object, body: object) => void) => {
+        const body = { errcode: "M_FORBIDDEN" };
+        const gate = Promise.withResolvers<void>();
+        pending.push(gate.resolve);
+        void gate.promise.then(() => callback(null, { statusCode: 403, body }, body));
+    });
+    const client = new AgentMatrixClient("https://private.invalid", "fixture");
+    const routes = ["whoami", "joined_rooms", "sync"];
+    const requests = routes.map((route) =>
+        assert.rejects(client.doRequest("GET", `/_matrix/client/v3/${route === "whoami" ? "account/" : ""}${route}`)),
+    );
+    assert.equal(pending.length, routes.length);
+    for (const index of [1, 0, 2]) {
+        pending[index]();
+        await requests[index];
+    }
+    assert.deepEqual(
+        logs.mock.calls.map((call) => call.arguments),
+        ["joined_rooms", "whoami", "sync"].map((label) => ["Matrix client operation failed", label, "M_FORBIDDEN"]),
+    );
+});

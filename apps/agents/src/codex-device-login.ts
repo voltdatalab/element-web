@@ -99,7 +99,7 @@ async function main(): Promise<void> {
     } catch (error) {
         console.error(
             error instanceof CredentialAlreadyInstalled
-                ? "Credencial já instalada. Consulte o procedimento de login Codex no README da API."
+                ? "Credencial já instalada. Consulte apps/agents/README.md#substituir-o-login-codex-instalado."
                 : "Falha no login do dispositivo.",
         );
         process.exitCode = 1;

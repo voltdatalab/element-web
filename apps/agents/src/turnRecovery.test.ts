@@ -10,12 +10,13 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { EventEmitter, once } from "node:events";
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { downgradeTurns, recoveryCounts } from "./turnRecovery.ts";
 import { AgentStore } from "./store.ts";
+import { beginTurnActivity, pulseInterval, turnSample } from "./TurnActivity.ts";
 import { AgentManager } from "./matrix.ts";
 import type { AgentMatrixClient } from "./AgentMatrixClient.ts";
 import { PiConversation } from "./pi.ts";
@@ -76,6 +77,45 @@ void test(
         }
     },
 );
+
+void test("a higher counter from a replacement generation does not prove execution", async (t) => {
+    const folder = mkdtempSync(path.join(tmpdir(), "turn-replacement-"));
+    t.after(() => rmSync(folder, { recursive: true, force: true }));
+    const store = new AgentStore(path.join(folder, "agents.sqlite"));
+    const agent = store.create("owner", "key", "Agent", "");
+    store.admit(agent, "event", "test");
+    assert.ok(store.beginExecution("event"));
+    store.close();
+    mkdirSync(path.join(folder, agent.id));
+    const slot = path.join(folder, agent.id, ".turn-activity");
+    t.mock.timers.enable({ apis: ["setInterval"] });
+    const next = beginTurnActivity(folder, agent.id, "event");
+    assert.ok(next);
+    t.after(next);
+    t.mock.timers.tick(pulseInterval);
+    const replacement = turnSample(folder, agent.id, "event")!;
+    renameSync(slot, `${slot}.next`);
+    const first = beginTurnActivity(folder, agent.id, "event");
+    assert.ok(first);
+    t.after(first);
+    const original = turnSample(folder, agent.id, "event")!;
+    assert.notEqual(original.generation, replacement.generation);
+    assert.ok(replacement.count > original.count);
+
+    // Swap valid slots at the CLI's sampling boundary rather than racing a wall-clock timeout.
+    const preload = `import timers from 'node:timers/promises'; import {syncBuiltinESMExports} from 'node:module';
+        import {renameSync} from 'node:fs'; timers.setTimeout = async () => renameSync(${JSON.stringify(`${slot}.next`)}, ${JSON.stringify(slot)});
+        syncBuiltinESMExports();`;
+    const { stdout } = await promisify(execFile)(process.execPath, [
+        "--import",
+        `data:text/javascript,${encodeURIComponent(preload)}`,
+        path.join(import.meta.dirname, "turnRecovery.ts"),
+        "status",
+        folder,
+    ]);
+    assert.deepEqual(turnSample(folder, agent.id, "event"), replacement);
+    assert.deepEqual(JSON.parse(stdout), [{ scope: "dm", classification: "execution_unconfirmed", total: 1 }]);
+});
 
 for (const cut of [
     "admission",
