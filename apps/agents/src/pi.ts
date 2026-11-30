@@ -23,9 +23,29 @@ import type { FirecrackerMachine } from "./FirecrackerMachine.ts";
 import type { MachineArtifact } from "./MachineArtifact.ts";
 import { ServiceCodexCredentials } from "./ServiceCodexCredentials.ts";
 import { refreshServiceCodex } from "./codexRefresh.ts";
+import { ServiceAnthropicCredentials } from "./ServiceAnthropicCredentials.ts";
+import { refreshServiceAnthropic } from "./anthropicRefresh.ts";
 
-/** Anthropic with the installation API key only; no bearer, subscription token or federation from the environment. */
+/**
+ * Anthropic with exactly one installation credential. `PI_ANTHROPIC_AUTH=oauth` uses only the service subscription
+ * login; otherwise only the API key. Neither reads a bearer, subscription token or federation from the environment.
+ */
 function anthropicModels(env: NodeJS.ProcessEnv): ReturnType<typeof createModels> {
+    const auth = env.PI_ANTHROPIC_AUTH ?? "api_key";
+    if (auth === "oauth") {
+        const models = createModels({
+            credentials: ServiceAnthropicCredentials.fromEnv(env),
+            authContext: { env: () => Promise.resolve(undefined), fileExists: () => Promise.resolve(false) },
+        });
+        const anthropic = anthropicProvider();
+        // Without the API key handler, a missing login is "not configured", never an ambient key.
+        models.setProvider({
+            ...anthropic,
+            auth: { oauth: { ...anthropic.auth.oauth!, refresh: refreshServiceAnthropic } },
+        });
+        return models;
+    }
+    if (auth !== "api_key") throw new Error("model_provider_not_supported");
     const key = env.ANTHROPIC_API_KEY;
     // Pi 1.5.2 treats the OAuth marker anywhere in a key as a subscription credential.
     if (typeof key !== "string" || !/^sk-ant-api[0-9]+-[A-Za-z0-9_-]+$/.test(key) || key.includes("sk-ant-oat")) {

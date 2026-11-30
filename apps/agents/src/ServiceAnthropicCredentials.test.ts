@@ -1,0 +1,333 @@
+/*
+Copyright 2026 Volt Data Lab
+
+SPDX-License-Identifier: AGPL-3.0-only
+Please see LICENSE in the repository root for full details.
+*/
+
+import { execFile, spawnSync } from "node:child_process";
+import { inspect, promisify } from "node:util";
+import { test, type TestContext } from "node:test";
+import assert from "node:assert/strict";
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import type { OAuthCredential } from "@earendil-works/pi-ai";
+import { ServiceAnthropicCredentials } from "./ServiceAnthropicCredentials.ts";
+import { ANTHROPIC_TOKEN_URL } from "./anthropicRefresh.ts";
+import { PiConversation, createInstallationModels } from "./pi.ts";
+
+const id = "anthropic";
+const stale = { access: "sk-ant-oat01-fixture-access", refresh: "sk-ant-ort01-fixture-first", expires: 1 };
+const rotated = { access: "sk-ant-oat01-fixture-rotated", refresh: "sk-ant-ort01-fixture-next" };
+const tokenBody = (tokens = rotated) =>
+    Response.json({ access_token: tokens.access, refresh_token: tokens.refresh, expires_in: 3600 });
+
+async function fixture(t: TestContext) {
+    const volume = await mkdtemp(path.join(tmpdir(), "anthropic-volume-"));
+    t.after(() => rm(volume, { recursive: true, force: true }));
+    const file = path.join(volume, "anthropic-service", "oauth.json");
+    const env = {
+        PI_PROVIDER: "anthropic",
+        PI_ANTHROPIC_AUTH: "oauth",
+        PI_ANTHROPIC_OAUTH_FILE: file,
+        PI_CODEX_OAUTH_FILE: path.join(volume, "codex-service", "oauth.json"),
+        PI_CODEX_ACCESS_FILE: path.join(volume, "codex-access.json"),
+        // Ambient Anthropic and OpenAI credentials must never be consulted in OAuth mode.
+        ANTHROPIC_API_KEY: "sk-ant-api03-fixture-ambient",
+        ANTHROPIC_OAUTH_TOKEN: "sk-ant-oat01-fixture-ambient",
+        ANTHROPIC_AUTH_TOKEN: "fixture-ambient-bearer",
+        OPENAI_API_KEY: "fixture-ambient-openai",
+    };
+    return { volume, file, env, store: ServiceAnthropicCredentials.fromEnv(env) };
+}
+
+/** Nothing that came from the token endpoint or the stored login may appear in an error. */
+function redacted(error: unknown, message: string): boolean {
+    const text = inspect(error, { depth: 12 });
+    return (
+        error instanceof Error &&
+        error.message === `Credential store modify failed for anthropic: ${message}` &&
+        !["fixture-sensitive", stale.refresh, stale.access, rotated.access, rotated.refresh].some((secret) =>
+            text.includes(secret),
+        )
+    );
+}
+
+void test("OAuth is selected explicitly, stored privately and never falls back to an ambient credential", async (t) => {
+    const { file, env, store } = await fixture(t);
+    const { models, provider } = createInstallationModels(env);
+    assert.equal(provider, "anthropic");
+    assert.equal(models.getModel(provider, "claude-sonnet-4-6")?.api, "anthropic-messages");
+    assert.equal(await models.getAuth(provider), undefined);
+    const fresh = { ...stale, expires: Date.now() + 3_600_000 };
+    await store.installLogin(fresh);
+    assert.deepEqual((await models.getAuth(provider))?.auth, { apiKey: fresh.access });
+    assert.equal(await models.getAuth("openai"), undefined);
+    assert.equal(await models.getAuth("openai-codex"), undefined);
+    assert.equal((await stat(file)).mode & 0o777, 0o600);
+    assert.equal((await stat(path.dirname(file))).mode & 0o777, 0o700);
+    // The API key path is unchanged and never reads the installed login.
+    for (const auth of [undefined, "api_key"]) {
+        const keyed = createInstallationModels({ ...env, PI_ANTHROPIC_AUTH: auth });
+        assert.deepEqual((await keyed.models.getAuth(id))?.auth, { apiKey: env.ANTHROPIC_API_KEY });
+    }
+    assert.throws(() => createInstallationModels({ ...env, PI_ANTHROPIC_AUTH: "bearer" }), {
+        message: "model_provider_not_supported",
+    });
+});
+
+void test("refresh rotates once under an interprocess lock and later refreshes use the saved token", async (t) => {
+    const { volume, env, store } = await fixture(t);
+    await store.installLogin(stale);
+    const requests: unknown[] = [];
+    t.mock.method(globalThis, "fetch", (url: string, init: RequestInit) => {
+        // An independent OS process cannot acquire the same lock during the simulated POST.
+        assert.equal(spawnSync("/usr/bin/flock", ["-xn", volume, "true"]).status, 1);
+        assert.deepEqual([url, init.method, init.redirect], [ANTHROPIC_TOKEN_URL, "POST", "error"]);
+        const body = JSON.parse(String(init.body));
+        requests.push([body.grant_type, body.refresh_token]);
+        return Promise.resolve(tokenBody(requests.length === 1 ? rotated : { ...rotated, refresh: "sk-ant-ort01-third" }));
+    });
+    const results = await Promise.all(
+        [createInstallationModels(env), createInstallationModels(env)].map(({ models }) => models.getAuth(id)),
+    );
+    assert.deepEqual(
+        results.map((result) => result?.auth.apiKey),
+        [rotated.access, rotated.access],
+    );
+    assert.deepEqual(requests, [["refresh_token", stale.refresh]]);
+    const reopened = ServiceAnthropicCredentials.fromEnv(env);
+    assert.equal((await reopened.read(id))?.refresh, rotated.refresh);
+    await reopened.modify(id, async (current) => (current?.type === "oauth" ? { ...current, expires: 1 } : undefined));
+    await createInstallationModels(env).models.getAuth(id);
+    assert.deepEqual(requests, [
+        ["refresh_token", stale.refresh],
+        ["refresh_token", rotated.refresh],
+    ]);
+    assert.equal((await reopened.read(id))?.refresh, "sk-ant-ort01-third");
+});
+
+void test("a refresh response without a new refresh token keeps the current one", async (t) => {
+    const { env, store } = await fixture(t);
+    await store.installLogin(stale);
+    t.mock.method(globalThis, "fetch", () =>
+        Promise.resolve(Response.json({ access_token: rotated.access, expires_in: 3600 })),
+    );
+    assert.equal((await createInstallationModels(env).models.getAuth(id))?.auth.apiKey, rotated.access);
+    assert.equal((await store.read(id))?.refresh, stale.refresh);
+});
+
+void test("a failed write after rotation is an error, never hands out the new token and is written before reuse", async (t) => {
+    const { env, store, file } = await fixture(t);
+    await store.installLogin(stale);
+    const fetch = t.mock.method(globalThis, "fetch", () => Promise.resolve(tokenBody()));
+    const prototype = ServiceAnthropicCredentials.prototype as unknown as {
+        save: (value: OAuthCredential) => Promise<void>;
+    };
+    const save = prototype.save;
+    let failing = 2;
+    t.mock.method(prototype, "save", async function (this: unknown, value: OAuthCredential) {
+        if (failing-- > 0) throw new Error("fixture-sensitive ENOSPC");
+        return save.call(this, value);
+    });
+    await assert.rejects(createInstallationModels(env).models.getAuth(id), (error) =>
+        redacted(error, "model_credential_persist_failed"),
+    );
+    assert.equal(JSON.parse(await readFile(file, "utf8")).refresh, stale.refresh);
+    // While the write still fails, the stale login is not offered to Pi for another refresh.
+    await assert.rejects(store.read(id), (error) =>
+        error instanceof Error && error.message === "model_credential_persist_failed" && !inspect(error).includes("fixture"),
+    );
+    assert.equal((await createInstallationModels(env).models.getAuth(id))?.auth.apiKey, rotated.access);
+    assert.equal(fetch.mock.callCount(), 1);
+    assert.equal(JSON.parse(await readFile(file, "utf8")).refresh, rotated.refresh);
+});
+
+void test("a newer login supersedes a rotation that could not be written", async (t) => {
+    const { env, store, file } = await fixture(t);
+    await store.installLogin(stale);
+    t.mock.method(globalThis, "fetch", () => Promise.resolve(tokenBody()));
+    const prototype = ServiceAnthropicCredentials.prototype as unknown as {
+        save: (value: OAuthCredential) => Promise<void>;
+    };
+    const save = prototype.save;
+    let failing = 1;
+    t.mock.method(prototype, "save", async function (this: unknown, value: OAuthCredential) {
+        if (failing-- > 0) throw new Error("fixture_write_failed");
+        return save.call(this, value);
+    });
+    await assert.rejects(createInstallationModels(env).models.getAuth(id), /model_credential_persist_failed/);
+    // Another process replaced the login this rotation was derived from (same private file, new family).
+    const replacement = { access: "sk-ant-oat01-fixture-new", refresh: "sk-ant-ort01-new", expires: Date.now() + 3_600_000 };
+    await writeFile(file, JSON.stringify(replacement));
+    assert.equal((await store.read(id))?.refresh, replacement.refresh);
+    assert.equal(JSON.parse(await readFile(file, "utf8")).refresh, replacement.refresh);
+});
+
+const rejections: Array<[string, () => Response, string, boolean]> = [
+    [
+        "revoked",
+        () => Response.json({ error: "invalid_grant", error_description: "fixture-sensitive" }, { status: 400 }),
+        "anthropic_oauth_revoked",
+        false,
+    ],
+    [
+        "unauthorized",
+        () =>
+            Response.json(
+                { error: { type: "authentication_error", message: "fixture-sensitive" } },
+                { status: 401 },
+            ),
+        "anthropic_oauth_unauthorized",
+        true,
+    ],
+    [
+        "account blocked",
+        () => Response.json({ error: { type: "permission_error", message: "fixture-sensitive" } }, { status: 403 }),
+        "anthropic_oauth_forbidden",
+        true,
+    ],
+    ["rate limited", () => new Response("fixture-sensitive", { status: 429 }), "anthropic_oauth_rate_limited", true],
+    ["transient", () => new Response("fixture-sensitive", { status: 503 }), "model_credential_refresh_failed", true],
+    [
+        "redirect",
+        () => Response.redirect("https://fixture.invalid/fixture-sensitive", 307),
+        "model_credential_refresh_failed",
+        true,
+    ],
+    ["malformed", () => new Response("fixture-sensitive"), "model_credential_refresh_failed", true],
+];
+for (const [name, response, message, kept] of rejections) {
+    void test(`refresh rejection (${name}) is classified without exposing the response`, async (t) => {
+        const { env, store } = await fixture(t);
+        await store.installLogin(stale);
+        const calls: Array<[string, RequestRedirect | undefined, boolean]> = [];
+        const serviceFetch = t.mock.method(globalThis, "fetch", (url: string, init: RequestInit) => {
+            calls.push([url, init.redirect, globalThis.fetch === serviceFetch]);
+            return Promise.resolve(response());
+        });
+        await assert.rejects(createInstallationModels(env).models.getAuth(id), (error) => redacted(error, message));
+        // Pi's refresh runs in a worker; the service's own fetch is never replaced.
+        assert.deepEqual(calls, [[ANTHROPIC_TOKEN_URL, "error", true]]);
+        assert.equal(globalThis.fetch, serviceFetch);
+        if (kept) assert.equal((await store.read(id))?.refresh, stale.refresh);
+        else assert.equal(await createInstallationModels(env).models.getAuth(id), undefined);
+    });
+}
+
+void test("corrupt files, loose permissions, links and non-subscription tokens are refused", async (t) => {
+    const { store, env, file } = await fixture(t);
+    await store.installLogin({ ...stale, expires: Date.now() + 3_600_000 });
+    const initial = await readFile(file);
+    for (const bytes of [
+        "fixture-sensitive",
+        "null",
+        JSON.stringify({ ...stale, refresh: "" }),
+        JSON.stringify({ ...stale, access: "sk-ant-api03-fixture" }),
+        JSON.stringify({ ...stale, type: "api_key" }),
+    ]) {
+        await writeFile(file, bytes);
+        await assert.rejects(ServiceAnthropicCredentials.fromEnv(env).read(id), { message: "model_credential_invalid" });
+    }
+    await writeFile(file, initial);
+    await chmod(file, 0o644);
+    await assert.rejects(store.read(id), { message: "model_credential_invalid" });
+    await chmod(file, 0o600);
+    await chmod(path.dirname(file), 0o755);
+    await assert.rejects(store.read(id), { message: "model_credential_invalid" });
+    await chmod(path.dirname(file), 0o700);
+    await rm(file);
+    await symlink(path.join(path.dirname(file), "elsewhere.json"), file);
+    await assert.rejects(store.read(id), { message: "model_credential_invalid" });
+    await rm(file);
+    await assert.rejects(store.installLogin({ ...stale, access: "sk-ant-api03-fixture" }), {
+        message: "model_credential_invalid",
+    });
+    assert.equal(await store.read(id), undefined);
+});
+
+void test("a login file inside a Codex credential directory or a relative path is refused", async (t) => {
+    const { env, volume } = await fixture(t);
+    assert.throws(() => new ServiceAnthropicCredentials("relative/oauth.json"), {
+        message: "model_credential_path_invalid",
+    });
+    for (const file of [path.join(volume, "codex-service", "anthropic.json"), path.join(volume, "oauth.json")])
+        assert.throws(() => createInstallationModels({ ...env, PI_ANTHROPIC_OAUTH_FILE: file }), {
+            message: "model_credential_path_invalid",
+        });
+    const defaults = ServiceAnthropicCredentials.fromEnv({});
+    assert.equal((defaults as unknown as { file: string }).file, "/data/anthropic-service/oauth.json");
+});
+
+void test("a second login is refused and competing logins cannot overwrite the winner", async (t) => {
+    const { env, store, file } = await fixture(t);
+    const script = `import { installServiceAnthropicLogin } from ${JSON.stringify(new URL("./ServiceAnthropicCredentials.ts", import.meta.url).href)};
+        try { await installServiceAnthropicLogin({access: process.argv[1], refresh: 'sk-ant-ort01-r', expires: 1}); }
+        catch (error) { if (error.message !== 'model_credential_already_installed') throw error; process.exitCode = 2; }`;
+    const candidates = ["sk-ant-oat01-fixture-a", "sk-ant-oat01-fixture-b"];
+    const codes = await Promise.all(
+        candidates.map((value) =>
+            promisify(execFile)(process.execPath, ["--input-type=module", "-e", script, value], { env }).then(
+                () => 0,
+                (error: { code: number }) => error.code,
+            ),
+        ),
+    );
+    assert.deepEqual([...codes].sort(), [0, 2]);
+    const winner = await readFile(file);
+    assert.equal((await store.read(id))?.access, candidates[codes.indexOf(0)]);
+    await assert.rejects(store.installLogin({ ...stale, expires: Date.now() + 3_600_000 }), {
+        message: "model_credential_already_installed",
+    });
+    assert.deepEqual(await readFile(file), winner);
+    await store.delete(id);
+    assert.equal(await createInstallationModels(env).models.getAuth(id), undefined);
+    await mkdir(path.dirname(file), { recursive: true });
+    await store.installLogin({ ...stale, expires: Date.now() + 3_600_000 });
+    assert.equal((await store.read(id))?.access, stale.access);
+});
+
+void test("a refused inference fails the turn with the fixed model error and never reaches another provider", async (t) => {
+    const { env, store, volume } = await fixture(t);
+    const fresh = { ...stale, expires: Date.now() + 3_600_000 };
+    await store.installLogin(fresh);
+    for (const status of [401, 403, 429]) {
+        const requests: Array<[string, string | null, string | null]> = [];
+        const fetch = t.mock.method(globalThis, "fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+            const request = new Request(input, init);
+            requests.push([request.url, request.headers.get("authorization"), request.headers.get("x-api-key")]);
+            return Promise.resolve(
+                Response.json(
+                    { type: "error", error: { type: "permission_error", message: "fixture-sensitive" } },
+                    { status },
+                ),
+            );
+        });
+        const previous = process.env;
+        process.env = { ...previous, ...env };
+        const file = path.join(volume, `dm-${status}`, "pi-anthropic.sqlite");
+        await mkdir(path.dirname(file));
+        try {
+            const conversation = await PiConversation.open(file, "Test", "", "claude-sonnet-4-6");
+            try {
+                await assert.rejects(conversation.reply(`$event-${status}`, "hello"), (error) =>
+                    error instanceof Error &&
+                    ["model_turn_failed", "model_answer_empty"].includes(error.message) &&
+                    !inspect(error, { depth: 12 }).includes(fresh.access),
+                );
+            } finally {
+                await conversation.close();
+            }
+        } finally {
+            process.env = previous;
+            fetch.mock.restore();
+        }
+        assert.ok(requests.length > 0);
+        for (const [url, authorization, apiKey] of requests) {
+            assert.ok(url.startsWith("https://api.anthropic.com/"), "only the Anthropic API is called");
+            assert.equal(authorization, `Bearer ${fresh.access}`);
+            assert.equal(apiKey, null);
+        }
+    }
+});
