@@ -31,7 +31,8 @@ import { refreshServiceAnthropic } from "./anthropicRefresh.ts";
  * login; otherwise only the API key. Neither reads a bearer, subscription token or federation from the environment.
  */
 function anthropicModels(env: NodeJS.ProcessEnv): ReturnType<typeof createModels> {
-    const auth = env.PI_ANTHROPIC_AUTH ?? "api_key";
+    // Compose passes unset variables as empty strings.
+    const auth = env.PI_ANTHROPIC_AUTH || "api_key";
     if (auth === "oauth") {
         const models = createModels({
             credentials: ServiceAnthropicCredentials.fromEnv(env),

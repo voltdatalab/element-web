@@ -7,7 +7,7 @@ Please see LICENSE in the repository root for full details.
 
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { constants } from "node:fs";
+import { constants, realpathSync } from "node:fs";
 import { lstat, mkdir, open, rename, unlink, type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import type {
@@ -61,6 +61,36 @@ function credential(value: unknown): OAuthCredential {
     return { type: "oauth", access: value.access, refresh: value.refresh, expires: value.expires };
 }
 
+/** Absolute path through the real path of its nearest existing ancestor, so links and `..` cannot hide nesting. */
+function canonical(target: string): string {
+    const missing: string[] = [];
+    let existing = path.resolve(target);
+    for (;;) {
+        try {
+            return path.join(realpathSync(existing), ...missing);
+        } catch (error) {
+            if (!["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+            const parent = path.dirname(existing);
+            if (parent === existing) return path.resolve(target);
+            missing.unshift(path.basename(existing));
+            existing = parent;
+        }
+    }
+}
+
+function within(child: string, parent: string): boolean {
+    const relative = path.relative(parent, child);
+    return (
+        relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
+    );
+}
+
+/** Codex credential locations this store must never share: private directories and single files. */
+export interface CodexCredentialPaths {
+    directories: string[];
+    files: string[];
+}
+
 async function openDirectory(directory: string): Promise<FileHandle> {
     return open(directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
 }
@@ -70,11 +100,16 @@ export class ServiceAnthropicCredentials implements CredentialStore {
     private readonly file: string;
     private readonly directory: string;
 
-    /** `reserved` lists other credential files whose directory must never hold this one. */
-    public constructor(file: string, reserved: string[] = []) {
+    /**
+     * The private directory must not be inside a Codex credential directory or contain one, nor contain a Codex
+     * credential file. Paths are compared canonically, so a link or `..` cannot hide either nesting.
+     */
+    public constructor(file: string, codex: CodexCredentialPaths = { directories: [], files: [] }) {
+        if (!path.isAbsolute(file)) throw new Error("model_credential_path_invalid");
+        const directory = canonical(path.dirname(file));
         if (
-            !path.isAbsolute(file) ||
-            reserved.some((other) => path.dirname(path.resolve(other)) === path.dirname(path.resolve(file)))
+            codex.directories.map(canonical).some((other) => within(directory, other) || within(other, directory)) ||
+            codex.files.map(canonical).some((other) => within(other, directory))
         )
             throw new Error("model_credential_path_invalid");
         this.file = path.resolve(file);
@@ -83,10 +118,12 @@ export class ServiceAnthropicCredentials implements CredentialStore {
 
     /** Use the same path resolution in the service and in the operator login. */
     public static fromEnv(env: NodeJS.ProcessEnv): ServiceAnthropicCredentials {
-        return new ServiceAnthropicCredentials(env.PI_ANTHROPIC_OAUTH_FILE ?? "/data/anthropic-service/oauth.json", [
-            env.PI_CODEX_OAUTH_FILE ?? "/data/codex-service/oauth.json",
-            env.PI_CODEX_ACCESS_FILE ?? "/data/codex-access.json",
-        ]);
+        // Same resolution as ServiceCodexCredentials.fromEnv, including its activation marker directory.
+        const codex = path.dirname(path.resolve(env.PI_CODEX_OAUTH_FILE ?? "/data/codex-service/oauth.json"));
+        return new ServiceAnthropicCredentials(env.PI_ANTHROPIC_OAUTH_FILE || "/data/anthropic-service/oauth.json", {
+            directories: [codex, `${codex}.initialized`],
+            files: [env.PI_CODEX_ACCESS_FILE ?? "/data/codex-access.json"],
+        });
     }
 
     private async locked<T>(action: () => Promise<T>, options?: AuthOperationOptions): Promise<T> {

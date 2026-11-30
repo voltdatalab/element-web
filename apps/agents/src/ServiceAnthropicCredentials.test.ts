@@ -255,17 +255,40 @@ void test("corrupt files, loose permissions, links and non-subscription tokens a
     assert.equal(await store.read(id), undefined);
 });
 
-void test("a login file inside a Codex credential directory or a relative path is refused", async (t) => {
+void test("a login file nested in or around a Codex credential location, or relative, is refused", async (t) => {
     const { env, volume } = await fixture(t);
     assert.throws(() => new ServiceAnthropicCredentials("relative/oauth.json"), {
         message: "model_credential_path_invalid",
     });
-    for (const file of [path.join(volume, "codex-service", "anthropic.json"), path.join(volume, "oauth.json")])
-        assert.throws(() => createInstallationModels({ ...env, PI_ANTHROPIC_OAUTH_FILE: file }), {
+    const codex = path.join(volume, "codex-service");
+    await mkdir(codex, { mode: 0o700 });
+    await symlink(codex, path.join(volume, "codex-link"));
+    for (const [file, overrides] of [
+        [path.join(codex, "anthropic.json"), {}],
+        [path.join(codex, "nested", "deeper", "oauth.json"), {}],
+        [path.join(volume, "anthropic-service", "..", "codex-service", "x", "oauth.json"), {}],
+        [path.join(volume, "codex-link", "nested", "oauth.json"), {}],
+        [path.join(volume, "codex-service.initialized", "oauth.json"), {}],
+        // The volume root holds the legacy Codex access file.
+        [path.join(volume, "oauth.json"), {}],
+        // A Codex directory inside the Anthropic one is refused too.
+        [
+            env.PI_ANTHROPIC_OAUTH_FILE,
+            { PI_CODEX_OAUTH_FILE: path.join(volume, "anthropic-service", "codex", "oauth.json") },
+        ],
+    ] as const)
+        assert.throws(() => createInstallationModels({ ...env, ...overrides, PI_ANTHROPIC_OAUTH_FILE: file }), {
             message: "model_credential_path_invalid",
         });
-    const defaults = ServiceAnthropicCredentials.fromEnv({});
-    assert.equal((defaults as unknown as { file: string }).file, "/data/anthropic-service/oauth.json");
+    // A sibling whose name only starts like the Codex directory is distinct.
+    createInstallationModels({
+        ...env,
+        PI_ANTHROPIC_OAUTH_FILE: path.join(volume, "codex-service-anthropic", "oauth.json"),
+    });
+    for (const value of [undefined, ""]) {
+        const defaults = ServiceAnthropicCredentials.fromEnv({ PI_ANTHROPIC_OAUTH_FILE: value });
+        assert.equal((defaults as unknown as { file: string }).file, "/data/anthropic-service/oauth.json");
+    }
 });
 
 void test("a second login is refused and competing logins cannot overwrite the winner", async (t) => {
