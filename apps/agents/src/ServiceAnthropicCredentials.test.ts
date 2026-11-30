@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import type { OAuthCredential } from "@earendil-works/pi-ai";
 import { ServiceAnthropicCredentials } from "./ServiceAnthropicCredentials.ts";
-import { ANTHROPIC_TOKEN_URL } from "./anthropicRefresh.ts";
+import { AnthropicOAuthRejected, ANTHROPIC_TOKEN_URL, refreshServiceAnthropic } from "./anthropicRefresh.ts";
 import { PiConversation, createInstallationModels, credentialFailureCode } from "./pi.ts";
 
 const id = "anthropic";
@@ -385,4 +385,45 @@ void test("a refresh refused while a DM is open fails the turn and logs only a f
     ] as const)
         assert.equal(credentialFailureCode(new Error(message)), code);
     assert.equal(credentialFailureCode("model_not_configured"), undefined);
+});
+
+void test("the store redacts native refresh errors and keeps only the classified reason", async (t) => {
+    const { store } = await fixture(t);
+    await store.installLogin(stale);
+    // Pi's native errors embed the token response; the store must not forward them even as a cause.
+    const native = new Error("OAuth refresh failed", {
+        cause: new Error(`body=fixture-sensitive ${rotated.refresh}`),
+    });
+    const classified = Object.assign(new Error(`fixture-sensitive ${rotated.access}`), {
+        cause: new AnthropicOAuthRejected("forbidden"),
+    });
+    for (const [thrown, message] of [
+        [native, "model_credential_refresh_failed"],
+        [classified, "anthropic_oauth_forbidden"],
+    ] as const) {
+        const error = await store
+            .modify(id, async () => {
+                throw thrown;
+            })
+            .catch((e: unknown) => e);
+        assert.ok(error instanceof Error && error.message === message);
+        const text = inspect(error, { depth: 12 });
+        assert.ok(!["fixture-sensitive", rotated.access, rotated.refresh].some((secret) => text.includes(secret)));
+    }
+    assert.equal((await store.read(id))?.refresh, stale.refresh);
+});
+
+void test("the refresh boundary returns only fixed errors to the service realm", async (t) => {
+    for (const [response, message] of [
+        [() => new Response(`fixture-sensitive ${rotated.refresh}`, { status: 503 }), "anthropic_oauth_refresh_failed"],
+        [() => new Response(`fixture-sensitive ${rotated.refresh}`), "anthropic_oauth_refresh_failed"],
+        [() => new Response(`fixture-sensitive ${rotated.refresh}`, { status: 403 }), "anthropic_oauth_forbidden"],
+    ] as const) {
+        const fetch = t.mock.method(globalThis, "fetch", () => Promise.resolve(response()));
+        const error = await refreshServiceAnthropic({ ...stale, type: "oauth" }, AbortSignal.timeout(15_000)).catch((e: unknown) => e);
+        fetch.mock.restore();
+        assert.ok(error instanceof Error && error.message === message);
+        const text = inspect(error, { depth: 12 });
+        assert.ok(!["fixture-sensitive", stale.refresh, rotated.refresh].some((secret) => text.includes(secret)));
+    }
 });
