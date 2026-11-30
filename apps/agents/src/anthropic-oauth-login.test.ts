@@ -262,3 +262,12 @@ void test("the README login recipe forwards only the API's configured credential
         ].sort(),
     );
 });
+
+void test("an unconfirmed renewal points the operator to the recovery that keeps the queue", async () => {
+    const readme = await readFile(new URL("../README.md", import.meta.url), "utf8");
+    assert.ok(readme.includes("\n### Recuperar `model_credential_renewal_unconfirmed`\n"));
+    assert.equal(
+        loginFailureMessage(new Error("model_credential_renewal_unconfirmed")),
+        "Renovação Anthropic não confirmada. Consulte apps/agents/README.md#recuperar-model_credential_renewal_unconfirmed.",
+    );
+});

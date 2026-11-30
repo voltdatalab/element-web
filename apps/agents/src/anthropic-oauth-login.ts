@@ -161,7 +161,7 @@ export function loginFailureMessage(error: unknown): string {
         return "A Anthropic recusou o código (expirado, já usado ou inválido). Inicie o login novamente.";
     }
     if (error instanceof Error && error.message === "model_credential_renewal_unconfirmed")
-        return "Renovação Anthropic não confirmada. Consulte apps/agents/README.md#substituir-o-login-anthropic-instalado.";
+        return "Renovação Anthropic não confirmada. Consulte apps/agents/README.md#recuperar-model_credential_renewal_unconfirmed.";
     if (error instanceof Error && error.message === "private_tty_required")
         return "Execute o login em um terminal interativo privado.";
     return "Falha no login Anthropic.";
