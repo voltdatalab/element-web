@@ -69,6 +69,8 @@ Testes offline do login e da renovação (sem TTY, rede ou credenciais reais): `
 
 ## Verificação
 
+No startup, `direct_map M_NOT_FOUND` pode ser um GET de `m.direct` que retornou 404: esse mapa é opcional. O SDK usa um mapa vazio e continua; não refaz a consulta imediatamente. Três GETs desse tipo, seguidos de `joined_rooms` e `/sync` com sucesso e de uma aprovação respondida, indicam ausência do mapa, não falha da ativação ou da delegação. Uma linha antiga `Matrix client operation failed` sozinha não identifica a operação: confira as contagens e os códigos do homeserver sem expor URLs, usuários ou salas.
+
 A CI `Element Agents and Firecracker Lab` roda em todo push para `codex/firecracker-agent-workspace`. O check `element-agents` instala as dependências fixadas no lockfile com Node 26.7.0 e verifica tipos e testes do serviço, incluindo salas compartilhadas e ferramentas de máquina. O check `firecracker-lab` executa os testes Python de worker/guest, confere a sintaxe dos scripts e valida o Compose com `python3 apps/agents/test_compose.py -v`.
 
 Esses checks usam runners descartáveis do GitHub, sem credenciais de modelo ou do laboratório. O teste de integração Matrix que requer credenciais fica ignorado nesse ambiente. A configuração do Compose é validada sem iniciar containers. A publicação continua sendo uma etapa operacional separada, fora desse workflow.
