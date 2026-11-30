@@ -604,6 +604,23 @@ void test("a login file nested in or around a Codex credential location, or rela
         assert.throws(() => createInstallationModels({ ...env, ...overrides, PI_ANTHROPIC_OAUTH_FILE: file }), {
             message: "model_credential_path_invalid",
         });
+    // Dangling links are resolved too: the legacy Codex reader would otherwise follow one to the Anthropic login.
+    const anthropicFile = env.PI_ANTHROPIC_OAUTH_FILE;
+    await symlink(anthropicFile, path.join(volume, "legacy-link.json"));
+    await symlink(path.join(volume, "anthropic-service", "inner"), path.join(volume, "codex-dir-link"));
+    await symlink(path.join(codex, "not-yet"), path.join(volume, "anthropic-link"));
+    await symlink(path.join(volume, "loop-b"), path.join(volume, "loop-a"));
+    await symlink(path.join(volume, "loop-a"), path.join(volume, "loop-b"));
+    for (const overrides of [
+        { PI_CODEX_ACCESS_FILE: path.join(volume, "legacy-link.json") },
+        { PI_CODEX_OAUTH_FILE: path.join(volume, "codex-dir-link", "oauth.json") },
+        { PI_ANTHROPIC_OAUTH_FILE: path.join(volume, "anthropic-link", "oauth.json") },
+        { PI_ANTHROPIC_OAUTH_FILE: path.join(volume, "loop-a", "oauth.json") },
+    ])
+        assert.throws(() => createInstallationModels({ ...env, ...overrides }), {
+            message: "model_credential_path_invalid",
+        });
+    await assert.rejects(stat(path.dirname(anthropicFile)), { code: "ENOENT" });
     // A sibling whose name only starts like the Codex directory is distinct.
     createInstallationModels({
         ...env,

@@ -7,7 +7,7 @@ Please see LICENSE in the repository root for full details.
 
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { constants, realpathSync } from "node:fs";
+import { constants, lstatSync, readlinkSync } from "node:fs";
 import { lstat, mkdir, open, rename, unlink, type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import type {
@@ -77,21 +77,30 @@ function credential(value: unknown): OAuthCredential {
     return { type: "oauth", access: value.access, refresh: value.refresh, expires: value.expires };
 }
 
-/** Absolute path through the real path of its nearest existing ancestor, so links and `..` cannot hide nesting. */
-function canonical(target: string): string {
-    const missing: string[] = [];
-    let existing = path.resolve(target);
-    for (;;) {
+/**
+ * Absolute path with every symbolic link resolved, including a dangling one whose target does not exist yet, so a
+ * link or `..` cannot hide nesting. Missing components are kept as written.
+ */
+function canonical(target: string, hops = 0): string {
+    const absolute = path.resolve(target);
+    const parts = absolute.split(path.sep).filter(Boolean);
+    let current = path.parse(absolute).root;
+    for (const [index, part] of parts.entries()) {
+        const next = path.join(current, part);
+        let info;
         try {
-            return path.join(realpathSync(existing), ...missing);
+            info = lstatSync(next);
         } catch (error) {
             if (!["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
-            const parent = path.dirname(existing);
-            if (parent === existing) return path.resolve(target);
-            missing.unshift(path.basename(existing));
-            existing = parent;
+            return path.join(next, ...parts.slice(index + 1));
         }
+        if (info.isSymbolicLink()) {
+            if (hops >= 40) throw new Error("model_credential_path_invalid");
+            return canonical(path.join(path.resolve(current, readlinkSync(next)), ...parts.slice(index + 1)), hops + 1);
+        }
+        current = next;
     }
+    return current;
 }
 
 function within(child: string, parent: string): boolean {
