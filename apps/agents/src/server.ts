@@ -10,6 +10,7 @@ import { mkdir, chmod } from "node:fs/promises";
 import path from "node:path";
 import { lock } from "proper-lockfile";
 import MatrixBotSdk from "matrix-bot-sdk";
+import { logMatrixError } from "./AgentMatrixClient.ts";
 import { AgentStore } from "./store.ts";
 import { AgentManager } from "./matrix.ts";
 import { createInstallationModels } from "./pi.ts";
@@ -123,7 +124,7 @@ export async function main(): Promise<void> {
         debug: quiet,
         info: quiet,
         warn: quiet,
-        error: () => console.error("Matrix client operation failed"),
+        error: logMatrixError,
     });
     const homeserver = process.env.MATRIX_HOMESERVER?.replace(/\/$/, "");
     const serverName = process.env.MATRIX_SERVER_NAME;
