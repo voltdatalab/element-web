@@ -15,7 +15,7 @@ import { FirecrackerMachine } from "./FirecrackerMachine.ts";
 import { FactoryChildren } from "./FactoryChildren.ts";
 import { beginTurnActivity } from "./TurnActivity.ts";
 import { ConversationUsage } from "./conversationUsage.ts";
-import { finalPiAnswer, PiConversation } from "./pi.ts";
+import { conversationFile, finalPiAnswer, PiConversation } from "./pi.ts";
 import { AgentMatrixClient } from "./AgentMatrixClient.ts";
 import { RoomSharing } from "./RoomSharing.ts";
 import type { SharedMessage } from "./roomSharingTypes.ts";
@@ -223,7 +223,7 @@ export class AgentManager {
                 this.store.bindFactory(agent.id);
                 this.children.set(agent.id, children);
             }
-            const file = path.join(folder, "pi.sqlite");
+            const file = conversationFile(folder);
             for (const message of this.store.interruptedMessages(agent.id)) {
                 const answer = finalPiAnswer(file, message.event_id, message.body);
                 if (answer !== undefined) this.store.answer(message.event_id, answer);

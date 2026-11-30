@@ -19,7 +19,7 @@ import { createMachineTools } from "./machineTools.ts";
 import type { FirecrackerMachine } from "./FirecrackerMachine.ts";
 import type { MachineArtifact } from "./MachineArtifact.ts";
 import { CodexAccessCredentials } from "./CodexAccessCredentials.ts";
-import { PiConversation, createInstallationModels, guardRoomModels } from "./pi.ts";
+import { PiConversation, conversationFile, createInstallationModels, guardRoomModels } from "./pi.ts";
 
 void test("real Pi storage deduplicates the Matrix event across reopening", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "clawdia-pi-"));
@@ -144,6 +144,26 @@ void test("Anthropic refuses an existing DM bound to another model without repla
     } finally {
         process.env = previous;
     }
+});
+
+void test("Anthropic opens its own empty Pi file and leaves the Codex history file untouched", async (t) => {
+    const dir = mkdtempSync(path.join(tmpdir(), "clawdia-provider-file-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    for (const env of [{}, { PI_PROVIDER: "openai" }, { PI_PROVIDER: "openai-codex" }])
+        assert.equal(conversationFile(dir, env), path.join(dir, "pi.sqlite"));
+    const anthropic = { PI_PROVIDER: "anthropic" };
+    assert.equal(conversationFile(dir, anthropic), path.join(dir, "pi-anthropic.sqlite"));
+    const codex = path.join(dir, "pi.sqlite");
+    writeFileSync(codex, "fixture-codex-history");
+    const previous = process.env;
+    process.env = { ...previous, ...anthropic, ANTHROPIC_API_KEY: "sk-ant-api03-test-only" };
+    try {
+        const conversation = await PiConversation.open(conversationFile(dir), "Test", "", "claude-sonnet-4-6");
+        await conversation.close();
+    } finally {
+        process.env = previous;
+    }
+    assert.equal(readFileSync(codex, "utf8"), "fixture-codex-history");
 });
 
 void test("selects Codex explicitly and resolves only the lab access credential", async () => {

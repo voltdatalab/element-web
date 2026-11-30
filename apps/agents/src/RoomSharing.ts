@@ -11,7 +11,7 @@ import path from "node:path";
 import type { MatrixClient } from "matrix-bot-sdk";
 import type { Agent, AgentStore } from "./store.ts";
 import { ConversationUsage } from "./conversationUsage.ts";
-import { finalPiAnswer, PiConversation } from "./pi.ts";
+import { conversationFile, finalPiAnswer, PiConversation } from "./pi.ts";
 import { isDecisionEdit, looksLikeDecision, type DelegationCommands } from "./DelegationCommands.ts";
 import type {
     RoomGrant,
@@ -328,11 +328,8 @@ export class RoomSharing {
     }
 
     private piFile(grant: RoomGrant): string {
-        return path.join(
-            this.folder,
-            createHash("sha256").update(grant.room_id).digest("hex"),
-            String(grant.revision),
-            "pi.sqlite",
+        return conversationFile(
+            path.join(this.folder, createHash("sha256").update(grant.room_id).digest("hex"), String(grant.revision)),
         );
     }
 

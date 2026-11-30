@@ -7,6 +7,7 @@ Please see LICENSE in the repository root for full details.
 
 import type { ConversationUsage } from "./conversationUsage.ts";
 import { lstatSync } from "node:fs";
+import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels, type Models, type ModelsDeferredFetchOptions } from "@earendil-works/pi-ai/models";
@@ -38,6 +39,14 @@ function anthropicModels(env: NodeJS.ProcessEnv): ReturnType<typeof createModels
     });
     models.setProvider(anthropicProvider());
     return models;
+}
+
+/**
+ * Pi file of a DM or room revision for the configured provider. Anthropic starts and keeps its own history; the
+ * OpenAI and Codex file is unchanged, so switching back resumes it as it was before the switch.
+ */
+export function conversationFile(folder: string, env: NodeJS.ProcessEnv = process.env): string {
+    return path.join(folder, env.PI_PROVIDER === "anthropic" ? "pi-anthropic.sqlite" : "pi.sqlite");
 }
 
 /** Resolve only the installation's explicitly selected provider and private credentials. */
