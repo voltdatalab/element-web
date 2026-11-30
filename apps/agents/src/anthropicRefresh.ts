@@ -5,6 +5,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 Please see LICENSE in the repository root for full details.
 */
 
+import { createHash } from "node:crypto";
 import { Worker } from "node:worker_threads";
 import type { OAuthCredential } from "@earendil-works/pi-ai";
 
@@ -56,12 +57,16 @@ function provenNotSent(error: unknown): boolean {
     );
 }
 
-/** Credentials whose refresh POST has started (or may have), keyed by the object Pi passed to the refresh. */
-const posted = new WeakSet<object>();
+/**
+ * SHA-256 of refresh tokens this process may have spent: a POST started without a definitive refusal or a proven
+ * unsent request. Such a token is never sent again by this process, whatever path asks for it.
+ */
+const spent = new Set<string>();
+const fingerprint = (refresh: string): string => createHash("sha256").update(refresh).digest("hex");
 
-/** Whether the refresh of this exact credential object reached the point where a POST may have been sent. */
-export function refreshPostStarted(credential: object): boolean {
-    return posted.has(credential);
+/** Whether this process may already have spent this refresh token in a POST without a conclusive outcome. */
+export function refreshPostStarted(refresh: string): boolean {
+    return spent.has(fingerprint(refresh));
 }
 
 /**
@@ -173,8 +178,20 @@ export async function refreshServiceAnthropic(
     signal: AbortSignal,
 ): Promise<OAuthCredential> {
     if (signal.aborted) throw new AnthropicRefreshNotSent();
+    const key = fingerprint(credential.refresh);
+    if (spent.has(key)) throw new AnthropicRefreshUnconfirmed();
     const body = await refreshRequest(credential, signal);
-    posted.add(credential);
+    spent.add(key);
+    try {
+        return await postRefresh(body, credential, signal);
+    } catch (error) {
+        // Only these outcomes prove the token was not spent; it may be sent again later.
+        if (error instanceof AnthropicRefreshNotSent || error instanceof AnthropicOAuthRejected) spent.delete(key);
+        throw error;
+    }
+}
+
+async function postRefresh(body: string, credential: OAuthCredential, signal: AbortSignal): Promise<OAuthCredential> {
     let response: Response;
     try {
         response = await fetch(ANTHROPIC_TOKEN_URL, {

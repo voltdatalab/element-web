@@ -351,7 +351,7 @@ export class ServiceAnthropicCredentials implements CredentialStore {
                 // Once the POST may have started, only a definitive refusal or a proven unsent request ends the
                 // renewal. Anything else, including a worker or process failure, keeps the marker and the old token.
                 if (
-                    refreshPostStarted(current) &&
+                    refreshPostStarted(current.refresh) &&
                     !(cause instanceof AnthropicOAuthRejected) &&
                     !(cause instanceof AnthropicRefreshNotSent)
                 )
@@ -367,7 +367,7 @@ export class ServiceAnthropicCredentials implements CredentialStore {
                 throw new Error("model_credential_refresh_failed");
             }
             if (next === undefined) {
-                if (refreshPostStarted(current)) throw unconfirmed();
+                if (refreshPostStarted(current.refresh)) throw unconfirmed();
                 try {
                     await this.clearRenewal();
                 } catch {

@@ -6,7 +6,7 @@ Please see LICENSE in the repository root for full details.
 */
 
 import { execFile, spawn, spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { Worker } from "node:worker_threads";
 import { inspect, promisify } from "node:util";
@@ -26,6 +26,10 @@ const tokenBody = (tokens = rotated) =>
     Response.json({ access_token: tokens.access, refresh_token: tokens.refresh, expires_in: 3600 });
 
 async function fixture(t: TestContext) {
+    // The service never sends a refresh token twice once it may be spent, so every test starts its own family.
+    const family = randomUUID();
+    stale.refresh = `sk-ant-ort01-fixture-first-${family}`;
+    rotated.refresh = `sk-ant-ort01-fixture-next-${family}`;
     const volume = await mkdtemp(path.join(tmpdir(), "anthropic-volume-"));
     t.after(() => rm(volume, { recursive: true, force: true }));
     const file = path.join(volume, "anthropic-service", "oauth.json");
@@ -801,12 +805,30 @@ void test("the refresh boundary returns only fixed errors to the service realm",
         ],
     ] as const) {
         const fetch = t.mock.method(globalThis, "fetch", () => Promise.resolve(response()));
-        const error = await refreshServiceAnthropic({ ...stale, type: "oauth" }, AbortSignal.timeout(15_000)).catch(
-            (e: unknown) => e,
-        );
+        const refresh = `sk-ant-ort01-fixture-boundary-${randomUUID()}`;
+        const error = await refreshServiceAnthropic(
+            { ...stale, refresh, type: "oauth" },
+            AbortSignal.timeout(15_000),
+        ).catch((e: unknown) => e);
         fetch.mock.restore();
         assert.ok(error instanceof Error && error.message === message);
         const text = inspect(error, { depth: 12 });
         assert.ok(!["fixture-sensitive", stale.refresh, rotated.refresh].some((secret) => text.includes(secret)));
     }
+});
+
+void test("a refresh token this process may have spent is never sent again, even if its marker is deleted", async (t) => {
+    const { env, store, file } = await fixture(t);
+    await store.installLogin(stale);
+    const fetch = t.mock.method(globalThis, "fetch", () =>
+        Promise.resolve(new Response("fixture-sensitive", { status: 503 })),
+    );
+    await assert.rejects(createInstallationModels(env).models.getAuth(id), /model_credential_renewal_unconfirmed/);
+    // A forbidden manual action: deleting the marker does not make this process reuse the token.
+    await rm(`${file}.renewing`);
+    await assert.rejects(createInstallationModels(env).models.getAuth(id), (error) =>
+        redacted(error, "model_credential_renewal_unconfirmed"),
+    );
+    assert.equal(fetch.mock.callCount(), 1);
+    assert.equal((await onDisk(file)).renewing?.from, createHash("sha256").update(stale.refresh).digest("hex"));
 });
