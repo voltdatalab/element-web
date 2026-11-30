@@ -7,6 +7,8 @@ Please see LICENSE in the repository root for full details.
 
 import { DatabaseSync } from "node:sqlite";
 import { lstatSync } from "node:fs";
+import { setTimeout as delay } from "node:timers/promises";
+import { pulseInterval, turnSample } from "./TurnActivity.ts";
 import { finalPiAnswer } from "./pi.ts";
 import { lstat, readdir } from "node:fs/promises";
 import path from "node:path";
@@ -198,8 +200,38 @@ export async function downgradeTurns(folder: string, factoryOnly = false): Promi
     }
 }
 
+/** Observe all open DM reservations over one sampling interval, then classify the current database rows. */
+async function observedCounts(folder: string): Promise<ReturnType<typeof recoveryCounts>> {
+    const samples = new Map<string, NonNullable<ReturnType<typeof turnSample>>>();
+    const db = new DatabaseSync(path.join(folder, "agents.sqlite"), { readOnly: true });
+    try {
+        for (const { agent_id: agent, event_id: event } of db
+            .prepare("SELECT agent_id,event_id FROM messages WHERE delivered=-2")
+            .iterate()) {
+            if (typeof agent !== "string" || typeof event !== "string") continue;
+            const first = turnSample(folder, agent, event);
+            if (first) samples.set(event, first);
+        }
+    } finally {
+        db.close();
+    }
+    if (samples.size) await delay(pulseInterval + 100);
+    return readCounts(folder, (agent, event) => {
+        const first = samples.get(event);
+        const last = first && turnSample(folder, agent, event);
+        return !!last && last.generation === first.generation && last.count > first.count;
+    });
+}
+
 /** Read counts only, without initializing, migrating or replaying either store. */
 export function recoveryCounts(folder: string): { scope: string; classification: string; total: number }[] {
+    return readCounts(folder);
+}
+
+function readCounts(
+    folder: string,
+    observed?: (agent: string, event: string) => boolean,
+): ReturnType<typeof recoveryCounts> {
     const db = new DatabaseSync(path.join(folder, "agents.sqlite"), { readOnly: true });
     try {
         const factory = db
@@ -231,6 +263,9 @@ export function recoveryCounts(folder: string): { scope: string; classification:
             if (!lstatSync(directory, { throwIfNoEntry: false })?.isDirectory()) return 0;
             return Number(finalPiAnswer(path.join(directory, "pi.sqlite"), event, body) !== undefined);
         });
+        db.function("is_executing", (agent, event) =>
+            Number(typeof agent === "string" && typeof event === "string" && !!observed?.(agent, event)),
+        );
         const failedApproval = factory
             ? `EXISTS (SELECT 1 FROM delegations d WHERE d.agent_id=m.agent_id
             AND d.approval_event_id=m.event_id AND d.state='failed' AND d.refusal='execution_lost')`
@@ -240,6 +275,7 @@ export function recoveryCounts(folder: string): { scope: string; classification:
                 SELECT agent_id,event_id,CASE
                     WHEN ${failedApproval} THEN 'execution_lost'
                     WHEN has_dm_result(agent_id,event_id,body) THEN 'result_recorded'
+                    WHEN is_executing(agent_id,event_id) THEN 'executing'
                     ELSE 'execution_unconfirmed' END AS classification FROM messages m WHERE delivered=-2
             ), counts AS (
                 SELECT scope,classification,total FROM turn_recovery_counts WHERE classification!='execution_lost'
@@ -247,7 +283,7 @@ export function recoveryCounts(folder: string): { scope: string; classification:
                 UNION ALL SELECT 'dm',classification,count(*) FROM dm GROUP BY classification
                 UNION ALL SELECT 'room',CASE state WHEN 'executing' THEN 'execution_unconfirmed' ELSE 'execution_lost' END,count(*)
                     FROM room_turns WHERE state IN ('executing','legacy_lost','execution_lost') GROUP BY state
-                UNION ALL SELECT 'artifact',coalesce(dm.classification,'execution_lost'),count(*) FROM artifacts f
+                UNION ALL SELECT 'artifact',CASE dm.classification WHEN 'executing' THEN 'execution_unconfirmed' ELSE coalesce(dm.classification,'execution_lost') END,count(*) FROM artifacts f
                     LEFT JOIN messages m ON m.agent_id=f.agent_id AND m.event_id=f.event_id
                     LEFT JOIN dm ON dm.agent_id=f.agent_id AND dm.event_id=f.event_id
                     WHERE f.delivered=0 AND (m.delivered IS NULL OR m.delivered NOT IN (0,-3)) GROUP BY dm.classification
@@ -271,7 +307,7 @@ async function main(): Promise<void> {
     try {
         const [command, folder, ...extra] = process.argv.slice(2);
         if (!folder || extra.length) throw new Error("invalid_arguments");
-        if (command === "status") console.log(JSON.stringify(recoveryCounts(folder)));
+        if (command === "status") console.log(JSON.stringify(await observedCounts(folder)));
         else if (command === "factory-off") await downgradeTurns(folder, true);
         else if (command === "downgrade") await downgradeTurns(folder);
         else throw new Error("invalid_command");

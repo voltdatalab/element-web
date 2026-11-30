@@ -13,6 +13,7 @@ import { type MatrixClient, SimpleFsStorageProvider, RustSdkCryptoStorageProvide
 import type { AgentStore, Agent } from "./store.ts";
 import { FirecrackerMachine } from "./FirecrackerMachine.ts";
 import { FactoryChildren } from "./FactoryChildren.ts";
+import { beginTurnActivity } from "./TurnActivity.ts";
 import { ConversationUsage } from "./conversationUsage.ts";
 import { finalPiAnswer, PiConversation } from "./pi.ts";
 import { AgentMatrixClient } from "./AgentMatrixClient.ts";
@@ -505,6 +506,7 @@ export class AgentManager {
                     }
                     if (!this.store.beginExecution(message.event_id)) continue;
                     this.executing.set(agent.id, message.event_id);
+                    const endActivity = beginTurnActivity(this.config.stateDir, agent.id, message.event_id);
                     try {
                         answer = await conversation.reply(message.event_id, message.body);
                     } catch (error) {
@@ -515,6 +517,7 @@ export class AgentManager {
                             throw error;
                         answer = "Agent response failed. Please send your message again to try another turn.";
                     } finally {
+                        endActivity?.();
                         this.executing.delete(agent.id);
                     }
                     this.store.answer(message.event_id, answer);

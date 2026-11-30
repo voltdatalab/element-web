@@ -498,10 +498,19 @@ void test("owner approval and terminal child outbox recovery are bound to both P
                     await manager.close();
                     store.close();
                 }
-                if (cut === "dispatch")
-                    assert.ok(
-                        recoveryCounts(stateDir).some((r) => r.scope === "dm" && r.classification === "execution_lost"),
+                if (cut === "dispatch") {
+                    const report: ReturnType<typeof recoveryCounts> = JSON.parse(
+                        execFileSync(
+                            process.execPath,
+                            [path.join(import.meta.dirname, "turnRecovery.ts"), "status", stateDir],
+                            { encoding: "utf8" },
+                        ),
                     );
+                    assert.deepEqual(
+                        report.filter((r) => r.scope === "dm"),
+                        [{ scope: "dm", classification: "execution_lost", total: 1 }],
+                    );
+                }
                 const dispatch = cut === "approved" || cut === "reserved";
                 const complete = dispatch || cut === "terminal";
                 assert.equal(model.state.callCount - calls, Number(dispatch));

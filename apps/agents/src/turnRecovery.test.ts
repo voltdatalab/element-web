@@ -7,7 +7,9 @@ Please see LICENSE in the repository root for full details.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { EventEmitter } from "node:events";
+import { execFile, spawn } from "node:child_process";
+import { promisify } from "node:util";
+import { EventEmitter, once } from "node:events";
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -20,6 +22,60 @@ import { PiConversation } from "./pi.ts";
 import type { FirecrackerMachine } from "./FirecrackerMachine.ts";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxProvider, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+
+async function cliStatus(state: string): Promise<{ scope: string; classification: string; total: number }[]> {
+    const { stdout } = await promisify(execFile)(process.execPath, [
+        path.join(import.meta.dirname, "turnRecovery.ts"),
+        "status",
+        state,
+    ]);
+    return JSON.parse(stdout);
+}
+
+void test(
+    "SIGKILL stops the live event counter even when the reservation and slot survive",
+    { timeout: 30000 },
+    async (t) => {
+        const folder = mkdtempSync(path.join(tmpdir(), "turn-kill-"));
+        t.after(() => rmSync(folder, { recursive: true, force: true }));
+        const file = path.join(folder, "agents.sqlite");
+        const writer = spawn(
+            process.execPath,
+            [
+                "--input-type=module",
+                "-e",
+                `
+        import { mkdirSync } from 'node:fs'; import path from 'node:path';
+        import { AgentStore } from './store.ts'; import { beginTurnActivity } from './TurnActivity.ts';
+        const folder = process.argv[1]; const s = new AgentStore(path.join(folder, 'agents.sqlite'));
+        const agent = s.create('owner', 'key', 'Agent', ''); mkdirSync(path.join(folder, agent.id), {mode:0o700});
+        for (const e of ['one','two']) { s.admit(agent, e, 'test'); s.beginExecution(e); }
+        if (!beginTurnActivity(folder, agent.id, 'two')) throw new Error('test_setup');
+        process.stdout.write('ready'); setInterval(()=>{}, 1000);
+    `,
+                folder,
+            ],
+            { cwd: import.meta.dirname, stdio: ["ignore", "pipe", "inherit"] },
+        );
+        const exited = once(writer, "exit");
+        try {
+            assert.equal(String((await Promise.race([once(writer.stdout, "data"), exited]))[0]), "ready");
+            assert.deepEqual(await cliStatus(folder), [
+                { scope: "dm", classification: "executing", total: 1 },
+                { scope: "dm", classification: "execution_unconfirmed", total: 1 },
+            ]);
+        } finally {
+            writer.kill("SIGKILL");
+            await exited;
+        }
+        for (let i = 0; i < 3; i++) {
+            assert.deepEqual(await cliStatus(folder), [
+                { scope: "dm", classification: "execution_unconfirmed", total: 2 },
+            ]);
+            new AgentStore(file).close();
+        }
+    },
+);
 
 for (const cut of [
     "admission",
@@ -58,6 +114,8 @@ for (const cut of [
             model: "faux-1",
         };
         let copied = false;
+        let observed: unknown;
+
         const snapshot = (at: string) => {
             if (at !== cut || copied) return;
             copied = true;
@@ -81,6 +139,7 @@ for (const cut of [
         };
         const saveAnswer = store.answer.bind(store);
         t.mock.method(store, "answer", (event: string, answer: string) => {
+            if (cut === "pi-done") observed = recoveryCounts(folder).map((r) => ({ ...r }));
             snapshot("pi-done");
             snapshot("ambiguous");
             saveAnswer(event, answer);
@@ -94,7 +153,8 @@ for (const cut of [
             return { models, provider: "faux" };
         };
         model.setResponses([
-            () => {
+            async () => {
+                if (cut === "model") observed = await cliStatus(folder);
                 snapshot("model");
                 return fauxAssistantMessage(fauxToolCall("write_file", { path: "a.txt", content: "fixture" }), {
                     stopReason: "toolUse",
@@ -109,6 +169,7 @@ for (const cut of [
             },
             file: async () => {
                 tools++;
+                if (cut === "tool") observed = await cliStatus(folder);
                 snapshot("tool");
                 return { path: "a.txt", content: "fixture", sha256: "digest" };
             },
@@ -161,6 +222,18 @@ for (const cut of [
         snapshot("admission");
         await manager.drain(ready, bot);
         snapshot("acknowledged");
+        if (["model", "tool", "pi-done"].includes(cut)) {
+            assert.deepEqual(
+                observed,
+                cut === "pi-done"
+                    ? [
+                          { scope: "artifact", classification: "result_recorded", total: 1 },
+                          { scope: "dm", classification: "result_recorded", total: 1 },
+                      ]
+                    : [{ scope: "dm", classification: "executing", total: 1 }],
+            );
+            assert.deepEqual(await cliStatus(folder), []);
+        }
         assert.ok(copied);
         const totals = store.database
             .prepare("SELECT kind,count(*) AS n FROM usage_calls GROUP BY kind ORDER BY kind")
