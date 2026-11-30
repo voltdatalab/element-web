@@ -237,3 +237,28 @@ void test("CLI refuses a second login with the replacement section and leaves th
     assert.equal(cli.stdout, "");
     assert.deepEqual(await readFile(file), initial);
 });
+
+void test("the README login recipe forwards only the API's configured credential paths", async () => {
+    const readme = await readFile(new URL("../README.md", import.meta.url), "utf8");
+    const block = readme.slice(readme.indexOf("**Logar.**")).match(/```sh\n([\s\S]*?)```/u)?.[1] ?? "";
+    const script = block.match(/sh -c '([^']*)'/u)?.[1] ?? "";
+    assert.ok(script?.endsWith("node apps/agents/src/anthropic-oauth-login.ts"));
+    // Run the container-side script with a probe in place of the CLI.
+    const probe = script.replace("node apps/agents/src/anthropic-oauth-login.ts", "/usr/bin/env");
+    const configured = {
+        PI_ANTHROPIC_OAUTH_FILE: "/data/custom anthropic/oauth.json",
+        PI_CODEX_OAUTH_FILE: "/data/custom-codex/oauth.json",
+    };
+    const result = spawnSync("/bin/sh", ["-c", probe], {
+        encoding: "utf8",
+        env: { ...configured, PI_CODEX_ACCESS_FILE: "", ANTHROPIC_API_KEY: "fixture-ambient", HOME: "/tmp" },
+    });
+    assert.equal(result.status, 0);
+    assert.deepEqual(
+        result.stdout.trim().split("\n").sort(),
+        [
+            `PATH=/usr/local/bin:/usr/bin:/bin`,
+            ...Object.entries(configured).map(([key, value]) => `${key}=${value}`),
+        ].sort(),
+    );
+});
