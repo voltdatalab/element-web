@@ -10,7 +10,13 @@ import { isatty } from "node:tty";
 import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 import type { OAuthCredential } from "@earendil-works/pi-ai";
 
-import { AnthropicOAuthRejected, ANTHROPIC_TOKEN_URL, classifyTokenFailure } from "./anthropicRefresh.ts";
+import {
+    AnthropicOAuthRejected,
+    ANTHROPIC_TOKEN_URL,
+    classifyTokenFailure,
+    isRefreshToken,
+    isSubscriptionAccessToken,
+} from "./anthropicRefresh.ts";
 import { CredentialAlreadyInstalled } from "./ServiceCodexCredentials.ts";
 import { installServiceAnthropicLogin, ServiceAnthropicCredentials } from "./ServiceAnthropicCredentials.ts";
 
@@ -123,10 +129,8 @@ export async function runAnthropicLogin(options: LoginOptions): Promise<void> {
         });
         signal.throwIfAborted();
         if (
-            typeof credential.access !== "string" ||
-            !credential.access.startsWith("sk-ant-oat") ||
-            typeof credential.refresh !== "string" ||
-            !credential.refresh ||
+            !isSubscriptionAccessToken(credential.access) ||
+            !isRefreshToken(credential.refresh) ||
             !Number.isSafeInteger(credential.expires) ||
             credential.expires <= Date.now()
         )

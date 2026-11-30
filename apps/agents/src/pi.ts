@@ -24,7 +24,6 @@ import type { MachineArtifact } from "./MachineArtifact.ts";
 import { ServiceCodexCredentials } from "./ServiceCodexCredentials.ts";
 import { refreshServiceCodex } from "./codexRefresh.ts";
 import { ServiceAnthropicCredentials } from "./ServiceAnthropicCredentials.ts";
-import { refreshServiceAnthropic } from "./anthropicRefresh.ts";
 
 /**
  * Anthropic with exactly one installation credential. `PI_ANTHROPIC_AUTH=oauth` uses only the service subscription
@@ -39,10 +38,16 @@ function anthropicModels(env: NodeJS.ProcessEnv): ReturnType<typeof createModels
             authContext: { env: () => Promise.resolve(undefined), fileExists: () => Promise.resolve(false) },
         });
         const anthropic = anthropicProvider();
-        // Without the API key handler, a missing login is "not configured", never an ambient key.
+        // Without the API key handler, a missing login is "not configured", never an ambient key. The store performs
+        // every refresh itself; Pi's own refresh path must never send a token.
         models.setProvider({
             ...anthropic,
-            auth: { oauth: { ...anthropic.auth.oauth!, refresh: refreshServiceAnthropic } },
+            auth: {
+                oauth: {
+                    ...anthropic.auth.oauth!,
+                    refresh: () => Promise.reject(new Error("model_credential_refresh_failed")),
+                },
+            },
         });
         return models;
     }
@@ -118,6 +123,7 @@ const credentialFailures = new Set([
     "model_credential_refresh_failed",
     "model_credential_persist_failed",
     "model_credential_renewal_unconfirmed",
+    "model_credential_login_required",
     "anthropic_oauth_revoked",
     "anthropic_oauth_unauthorized",
     "anthropic_oauth_forbidden",

@@ -10,6 +10,7 @@ import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import { inspect } from "node:util";
+import { realpathSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -24,7 +25,11 @@ import {
 import { ServiceAnthropicCredentials } from "./ServiceAnthropicCredentials.ts";
 import { CredentialAlreadyInstalled } from "./ServiceCodexCredentials.ts";
 
-const tokens = { access_token: "sk-ant-oat01-fixture-access", refresh_token: "sk-ant-ort01-fixture", expires_in: 3600 };
+const tokens = {
+    access_token: "sk-ant-oat01-fixture-login-access",
+    refresh_token: "sk-ant-ort01-fixture-login-refresh",
+    expires_in: 3600,
+};
 const secrets = ["fixture-sensitive", "fixture-code", tokens.access_token, tokens.refresh_token];
 
 function fixture(responses: Response[], paste = (state: string) => `fixture-code#${state}`) {
@@ -203,12 +208,12 @@ void test("an in-flight token request observes the deadline", async (t) => {
 });
 
 void test("CLI refuses a second login with the replacement section and leaves the credential intact", async (t) => {
-    const volume = await mkdtemp(path.join(tmpdir(), "anthropic-cli-"));
+    const volume = await mkdtemp(path.join(realpathSync(tmpdir()), "anthropic-cli-"));
     t.after(() => rm(volume, { recursive: true, force: true }));
     const file = path.join(volume, "anthropic-service", "oauth.json");
     await new ServiceAnthropicCredentials(file).installLogin({
-        access: "sk-ant-oat01-fixture-existing",
-        refresh: "sk-ant-ort01-fixture-existing",
+        access: "sk-ant-oat01-fixture-existing-access",
+        refresh: "sk-ant-ort01-fixture-existing-refresh",
         expires: Date.now() + 3600000,
     });
     const initial = await readFile(file);
