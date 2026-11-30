@@ -106,7 +106,10 @@ void test("an install race reports the installed credential; other store errors 
 for (const [name, paste] of [
     ["bare code", () => "fixture-code"],
     ["other state", () => "fixture-code#c3RhdGUtb2YtYW5vdGhlci1sb2dpbi1hdHRlbXB0LTAwMDA"],
-    ["redirect URL", (state: string) => `https://platform.claude.com/oauth/code/callback?code=fixture-code&state=${state}`],
+    [
+        "redirect URL",
+        (state: string) => `https://platform.claude.com/oauth/code/callback?code=fixture-code&state=${state}`,
+    ],
     ["unsafe code", (state: string) => `fixture code#${state}`],
 ] as const) {
     void test(`rejects a pasted ${name} without this login's state before any token request`, async () => {

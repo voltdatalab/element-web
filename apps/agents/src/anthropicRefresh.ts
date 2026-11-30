@@ -87,7 +87,10 @@ export async function refreshServiceAnthropic(
                     .catch((error: unknown) => reject(error instanceof AnthropicOAuthRejected ? error : failed()));
             });
         });
-        return { ...next, refresh: typeof next.refresh === "string" && next.refresh ? next.refresh : credential.refresh };
+        return {
+            ...next,
+            refresh: typeof next.refresh === "string" && next.refresh ? next.refresh : credential.refresh,
+        };
     } finally {
         signal.removeEventListener("abort", cancel);
         await worker.terminate();

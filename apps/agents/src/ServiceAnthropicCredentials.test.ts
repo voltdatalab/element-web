@@ -87,7 +87,9 @@ void test("refresh rotates once under an interprocess lock and later refreshes u
         assert.deepEqual([url, init.method, init.redirect], [ANTHROPIC_TOKEN_URL, "POST", "error"]);
         const body = JSON.parse(String(init.body));
         requests.push([body.grant_type, body.refresh_token]);
-        return Promise.resolve(tokenBody(requests.length === 1 ? rotated : { ...rotated, refresh: "sk-ant-ort01-third" }));
+        return Promise.resolve(
+            tokenBody(requests.length === 1 ? rotated : { ...rotated, refresh: "sk-ant-ort01-third" }),
+        );
     });
     const results = await Promise.all(
         [createInstallationModels(env), createInstallationModels(env)].map(({ models }) => models.getAuth(id)),
@@ -136,8 +138,12 @@ void test("a failed write after rotation is an error, never hands out the new to
     );
     assert.equal(JSON.parse(await readFile(file, "utf8")).refresh, stale.refresh);
     // While the write still fails, the stale login is not offered to Pi for another refresh.
-    await assert.rejects(store.read(id), (error) =>
-        error instanceof Error && error.message === "model_credential_persist_failed" && !inspect(error).includes("fixture"),
+    await assert.rejects(
+        store.read(id),
+        (error) =>
+            error instanceof Error &&
+            error.message === "model_credential_persist_failed" &&
+            !inspect(error).includes("fixture"),
     );
     assert.equal((await createInstallationModels(env).models.getAuth(id))?.auth.apiKey, rotated.access);
     assert.equal(fetch.mock.callCount(), 1);
@@ -159,7 +165,11 @@ void test("a newer login supersedes a rotation that could not be written", async
     });
     await assert.rejects(createInstallationModels(env).models.getAuth(id), /model_credential_persist_failed/);
     // Another process replaced the login this rotation was derived from (same private file, new family).
-    const replacement = { access: "sk-ant-oat01-fixture-new", refresh: "sk-ant-ort01-new", expires: Date.now() + 3_600_000 };
+    const replacement = {
+        access: "sk-ant-oat01-fixture-new",
+        refresh: "sk-ant-ort01-new",
+        expires: Date.now() + 3_600_000,
+    };
     await writeFile(file, JSON.stringify(replacement));
     assert.equal((await store.read(id))?.refresh, replacement.refresh);
     assert.equal(JSON.parse(await readFile(file, "utf8")).refresh, replacement.refresh);
@@ -174,11 +184,7 @@ const rejections: Array<[string, () => Response, string, boolean]> = [
     ],
     [
         "unauthorized",
-        () =>
-            Response.json(
-                { error: { type: "authentication_error", message: "fixture-sensitive" } },
-                { status: 401 },
-            ),
+        () => Response.json({ error: { type: "authentication_error", message: "fixture-sensitive" } }, { status: 401 }),
         "anthropic_oauth_unauthorized",
         true,
     ],
@@ -228,7 +234,9 @@ void test("corrupt files, loose permissions, links and non-subscription tokens a
         JSON.stringify({ ...stale, type: "api_key" }),
     ]) {
         await writeFile(file, bytes);
-        await assert.rejects(ServiceAnthropicCredentials.fromEnv(env).read(id), { message: "model_credential_invalid" });
+        await assert.rejects(ServiceAnthropicCredentials.fromEnv(env).read(id), {
+            message: "model_credential_invalid",
+        });
     }
     await writeFile(file, initial);
     await chmod(file, 0o644);
@@ -311,10 +319,12 @@ void test("a refused inference fails the turn with the fixed model error and nev
         try {
             const conversation = await PiConversation.open(file, "Test", "", "claude-sonnet-4-6");
             try {
-                await assert.rejects(conversation.reply(`$event-${status}`, "hello"), (error) =>
-                    error instanceof Error &&
-                    ["model_turn_failed", "model_answer_empty"].includes(error.message) &&
-                    !inspect(error, { depth: 12 }).includes(fresh.access),
+                await assert.rejects(
+                    conversation.reply(`$event-${status}`, "hello"),
+                    (error) =>
+                        error instanceof Error &&
+                        ["model_turn_failed", "model_answer_empty"].includes(error.message) &&
+                        !inspect(error, { depth: 12 }).includes(fresh.access),
                 );
             } finally {
                 await conversation.close();
@@ -342,14 +352,18 @@ void test("a refresh refused while a DM is open fails the turn and logs only a f
     try {
         const conversation = await PiConversation.open(file, "Test", "", "claude-sonnet-4-6");
         try {
-            await store.modify(id, async (current) => (current?.type === "oauth" ? { ...current, expires: 1 } : undefined));
+            await store.modify(id, async (current) =>
+                current?.type === "oauth" ? { ...current, expires: 1 } : undefined,
+            );
             const urls: string[] = [];
             t.mock.method(globalThis, "fetch", (url: string) => {
                 urls.push(String(url));
                 return Promise.resolve(new Response("fixture-sensitive", { status: 403 }));
             });
-            await assert.rejects(conversation.reply("$expired", "hello"), (error) =>
-                error instanceof Error && ["model_turn_failed", "model_answer_empty"].includes(error.message),
+            await assert.rejects(
+                conversation.reply("$expired", "hello"),
+                (error) =>
+                    error instanceof Error && ["model_turn_failed", "model_answer_empty"].includes(error.message),
             );
             assert.ok(urls.length > 0 && urls.every((url) => url === ANTHROPIC_TOKEN_URL));
         } finally {
