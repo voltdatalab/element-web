@@ -10,6 +10,7 @@ import { lstatSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels, type Models, type ModelsDeferredFetchOptions } from "@earendil-works/pi-ai/models";
+import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-codex";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import { AssistantEntry, createRegistry, Harness, type Registry } from "@earendil-works/pi-durable";
@@ -22,6 +23,23 @@ import type { MachineArtifact } from "./MachineArtifact.ts";
 import { ServiceCodexCredentials } from "./ServiceCodexCredentials.ts";
 import { refreshServiceCodex } from "./codexRefresh.ts";
 
+/** Anthropic with the installation API key only; no bearer, subscription token or federation from the environment. */
+function anthropicModels(env: NodeJS.ProcessEnv): ReturnType<typeof createModels> {
+    const key = env.ANTHROPIC_API_KEY;
+    // Pi 1.5.2 treats the OAuth marker anywhere in a key as a subscription credential.
+    if (typeof key !== "string" || !/^sk-ant-api[0-9]+-[A-Za-z0-9_-]+$/.test(key) || key.includes("sk-ant-oat")) {
+        throw new Error("ANTHROPIC_API_KEY must be an Anthropic API key");
+    }
+    const models = createModels({
+        authContext: {
+            env: (name) => Promise.resolve(name === "ANTHROPIC_API_KEY" ? key : undefined),
+            fileExists: () => Promise.resolve(false),
+        },
+    });
+    models.setProvider(anthropicProvider());
+    return models;
+}
+
 /** Resolve only the installation's explicitly selected provider and private credentials. */
 export function createInstallationModels(
     env: NodeJS.ProcessEnv = process.env,
@@ -31,6 +49,7 @@ export function createInstallationModels(
     provider: string;
 } {
     const provider = env.PI_PROVIDER ?? "openai";
+    if (provider === "anthropic") return { models: anthropicModels(env), provider };
     if (provider !== "openai" && provider !== "openai-codex") throw new Error("model_provider_not_supported");
     if (provider === "openai" && !env.OPENAI_API_KEY) throw new Error("model_not_configured");
     const models = createModels({
@@ -251,6 +270,9 @@ export class PiConversation {
                     maxTurns: childTurns ?? (workspace ? 8 : 4),
                 },
             });
+            // root() applies its options only to a new conversation. Never run Anthropic over another provider's history.
+            if (provider === "anthropic" && (await root.agent(BACKGROUND_CONTEXT)).model?.provider !== provider)
+                throw new Error("model_mismatch_existing_conversation");
             if (delegation) {
                 // root(options) leaves existing :5 configuration untouched. Capture that exact persisted value
                 // once per activation, before configure() can replace anything (including the model).

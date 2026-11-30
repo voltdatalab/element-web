@@ -51,6 +51,101 @@ void test("real Pi storage deduplicates the Matrix event across reopening", asyn
     }
 });
 
+void test("Anthropic resolves only the installation API key for its catalog", async () => {
+    const key = "sk-ant-api03-test-only";
+    const { models, provider } = createInstallationModels({
+        PI_PROVIDER: "anthropic",
+        ANTHROPIC_API_KEY: key,
+        ANTHROPIC_AUTH_TOKEN: "unused-bearer",
+        ANTHROPIC_OAUTH_TOKEN: "unused-subscription",
+        OPENAI_API_KEY: "unused-openai",
+    });
+    assert.equal(provider, "anthropic");
+    assert.equal(models.getModel(provider, "claude-sonnet-4-6")?.api, "anthropic-messages");
+    assert.equal(models.getModel(provider, "gpt-6.1-sol"), undefined);
+    assert.deepEqual((await models.getAuth(provider))?.auth, { apiKey: key });
+    assert.equal(await models.getAuth("openai"), undefined);
+    assert.equal(await models.getAuth("openai-codex"), undefined);
+});
+
+void test("Anthropic rejects invalid keys without disclosing them or falling back", () => {
+    for (const key of [
+        undefined,
+        "",
+        " ",
+        42,
+        "sk-other-provider",
+        "sk-ant-oat01-test-only",
+        "Bearer synthetic",
+        "sk-ant-api03-test-only\n",
+        "sk-ant-api03-test only",
+        "sk-ant-api03-prefix-sk-ant-oat01-suffix",
+    ]) {
+        assert.throws(
+            () =>
+                createInstallationModels({
+                    PI_PROVIDER: "anthropic",
+                    ANTHROPIC_API_KEY: key as string | undefined,
+                    ANTHROPIC_AUTH_TOKEN: "unused-bearer",
+                    ANTHROPIC_OAUTH_TOKEN: "unused-subscription",
+                    ANTHROPIC_FEDERATION_RULE_ID: "unused-rule",
+                    ANTHROPIC_ORGANIZATION_ID: "unused-org",
+                    ANTHROPIC_IDENTITY_TOKEN_FILE: "unused-path",
+                    OPENAI_API_KEY: "unused-openai",
+                    PI_CODEX_ACCESS_FILE: "unused-codex-path",
+                }),
+            { message: "ANTHROPIC_API_KEY must be an Anthropic API key" },
+        );
+    }
+});
+
+void test("Anthropic refuses an existing DM bound to another model without replacing its history", async (t) => {
+    const dir = mkdtempSync(path.join(tmpdir(), "clawdia-provider-switch-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const file = path.join(dir, "pi.sqlite");
+    const models = createModels();
+    const faux = fauxProvider();
+    models.setProvider(faux.provider);
+    const open = async () =>
+        Harness.open(await openNodeSqliteStorage(file), { models, registry: createRegistry() }, BACKGROUND_CONTEXT);
+    const original = await open();
+    try {
+        await original.root(BACKGROUND_CONTEXT, { agent: { model: { provider: "faux", modelId: "faux-1" } } });
+        faux.setResponses([fauxAssistantMessage("saved answer")]);
+        assert.equal(await new PiConversation(original).reply("$saved", "saved input"), "saved answer");
+    } finally {
+        await original.close(BACKGROUND_CONTEXT);
+    }
+    const previous = process.env;
+    process.env = { ...previous, PI_PROVIDER: "anthropic", ANTHROPIC_API_KEY: "sk-ant-api03-test-only" };
+    try {
+        await assert.rejects(
+            async () => {
+                const conversation = await PiConversation.open(file, "Test", "", "claude-sonnet-4-6");
+                await conversation.close();
+            },
+            { message: "model_mismatch_existing_conversation" },
+        );
+        const fresh = path.join(dir, "fresh.sqlite");
+        await assert.rejects(PiConversation.open(fresh, "Test", "", "gpt-6.1-sol"), /model_not_supported/);
+        for (let i = 0; i < 2; i++) {
+            const compatible = await PiConversation.open(fresh, "Test", "", "claude-sonnet-4-6");
+            await compatible.close();
+        }
+        const restored = await open();
+        try {
+            const root = await restored.root(BACKGROUND_CONTEXT);
+            assert.deepEqual((await root.agent(BACKGROUND_CONTEXT)).model, { provider: "faux", modelId: "faux-1" });
+            assert.equal(await new PiConversation(restored).reply("$saved", "saved input"), "saved answer");
+            assert.equal(faux.state.callCount, 1);
+        } finally {
+            await restored.close(BACKGROUND_CONTEXT);
+        }
+    } finally {
+        process.env = previous;
+    }
+});
+
 void test("selects Codex explicitly and resolves only the lab access credential", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "clawdia-auth-"));
     const file = path.join(dir, "access.json");
