@@ -386,6 +386,8 @@ const outcomes: Array<[string, () => Promise<Response>, Outcome]> = [
         async () => Response.json({ message: "fixture-sensitive" }, { status: 403 }),
         "unconfirmed",
     ],
+    ["403 with a numeric error", async () => Response.json({ error: 42 }, { status: 403 }), "unconfirmed"],
+    ["401 with an untyped error object", async () => Response.json({ error: {} }, { status: 401 }), "unconfirmed"],
     ["404", async () => Response.json({ error: "not_found" }, { status: 404 }), "unconfirmed"],
     ["redirect", async () => Response.redirect("https://fixture.invalid/fixture-sensitive", 307), "unconfirmed"],
     [
