@@ -35,7 +35,7 @@ function fixture(responses: Response[], paste = (state: string) => `fixture-code
             installed.push(credential);
         },
         transport: async (url: RequestInfo | URL, init?: RequestInit) => {
-            calls.push({ url: String(url), init });
+            calls.push({ url: typeof url === "string" ? url : url instanceof URL ? url.href : url.url, init });
             return responses.shift() ?? Promise.reject(new Error("unexpected request"));
         },
     };
@@ -59,7 +59,7 @@ void test("copy-code login prints only the authorization URL, proves PKCE and st
         f.calls.map((c) => [c.url, c.init?.method, c.init?.redirect, !!c.init?.signal]),
         [[ANTHROPIC_TOKEN_URL, "POST", "error", true]],
     );
-    const body = JSON.parse(String(f.calls[0].init?.body));
+    const body = JSON.parse(f.calls[0].init?.body as string);
     assert.equal(body.grant_type, "authorization_code");
     assert.equal(body.code, "fixture-code");
     assert.equal(body.state, params.get("state"));

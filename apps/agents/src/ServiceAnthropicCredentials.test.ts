@@ -85,7 +85,7 @@ void test("refresh rotates once under an interprocess lock and later refreshes u
         // An independent OS process cannot acquire the same lock during the simulated POST.
         assert.equal(spawnSync("/usr/bin/flock", ["-xn", volume, "true"]).status, 1);
         assert.deepEqual([url, init.method, init.redirect], [ANTHROPIC_TOKEN_URL, "POST", "error"]);
-        const body = JSON.parse(String(init.body));
+        const body = JSON.parse(init.body as string);
         requests.push([body.grant_type, body.refresh_token]);
         return Promise.resolve(
             tokenBody(requests.length === 1 ? rotated : { ...rotated, refresh: "sk-ant-ort01-third" }),
