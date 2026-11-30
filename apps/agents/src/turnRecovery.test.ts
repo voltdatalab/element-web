@@ -23,6 +23,9 @@ import { PiConversation } from "./pi.ts";
 import type { FirecrackerMachine } from "./FirecrackerMachine.ts";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxProvider, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { Harness, createRegistry } from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 
 async function cliStatus(state: string): Promise<{ scope: string; classification: string; total: number }[]> {
     const { stdout } = await promisify(execFile)(process.execPath, [
@@ -629,5 +632,102 @@ void test("only the originating Pi execution can authorize a recovered PUT", asy
             assert.equal(opens.mock.callCount(), 0);
             assert.equal(model.state.callCount, 2);
         });
+    }
+});
+
+/** A real Pi receipt for one DM input in the given file, produced by the deterministic model. */
+async function piReceipt(file: string, event: string, body: string, answer: string): Promise<void> {
+    const faux = fauxProvider();
+    faux.setResponses([fauxAssistantMessage(answer)]);
+    const models = createModels();
+    models.setProvider(faux.provider);
+    const harness = await Harness.open(
+        await openNodeSqliteStorage(file),
+        { models, registry: createRegistry() },
+        BACKGROUND_CONTEXT,
+    );
+    try {
+        await harness.root(BACKGROUND_CONTEXT, { agent: { model: { provider: "faux", modelId: "faux-1" } } });
+        assert.equal(await new PiConversation(harness).reply(event, body), answer);
+    } finally {
+        await harness.close(BACKGROUND_CONTEXT);
+    }
+}
+
+for (const [ran, restarted] of [
+    ["pi-anthropic.sqlite", "openai-codex"],
+    ["pi.sqlite", "anthropic"],
+] as const) {
+    void test(`a terminal receipt in ${ran} is recovered after restarting in ${restarted}`, async (t) => {
+        const folder = mkdtempSync(path.join(tmpdir(), "turn-provider-"));
+        t.after(() => rmSync(folder, { recursive: true, force: true }));
+        const store = new AgentStore(path.join(folder, "agents.sqlite"));
+        t.after(() => store.close());
+        const agent = store.create("@owner:test", "key", "Agent", "");
+        store.room(agent.id, "!dm:test");
+        store.token(agent.id, "fixture");
+        store.admit(agent, "$event", "request");
+        assert.ok(store.beginExecution("$event", ran));
+        const dir = path.join(folder, agent.id);
+        mkdirSync(dir, { mode: 0o700 });
+        await piReceipt(path.join(dir, ran), "$event", "request", "recorded answer");
+        // The other provider's file holds unrelated history and no receipt for this event.
+        const other = ran === "pi.sqlite" ? "pi-anthropic.sqlite" : "pi.sqlite";
+        await piReceipt(path.join(dir, other), "$other", "unrelated", "other answer");
+        t.mock.property(process, "env", { ...process.env, PI_PROVIDER: restarted });
+        const expected = [{ scope: "dm", classification: "result_recorded", total: 1 }];
+        assert.deepEqual(
+            recoveryCounts(folder).map((r) => ({ ...r })),
+            expected,
+        );
+        assert.deepEqual(await cliStatus(folder), expected);
+        // Matrix recovery imports the answer from the recorded file; no model runs.
+        const client = Object.assign(new EventEmitter(), { start: async () => {}, stop: () => {} });
+        class Manager extends AgentManager {
+            protected override machine() {
+                return undefined;
+            }
+            protected override createClient(): AgentMatrixClient {
+                return client as unknown as AgentMatrixClient;
+            }
+        }
+        const opens = t.mock.method(PiConversation, "open", () => Promise.reject(new Error("unexpected_open")));
+        const manager = new Manager(
+            {
+                homeserver: "https://invalid.invalid",
+                serverName: "test",
+                adminToken: "fixture",
+                stateDir: folder,
+                model: "faux-1",
+            },
+            store,
+        );
+        await manager.recover(store.get(agent.id)!);
+        await manager.close();
+        assert.equal(opens.mock.callCount(), 0);
+        assert.deepEqual(
+            store.pending(agent.id).map((row) => ({ ...row })),
+            [{ event_id: "$event", body: "request", answer: "recorded answer" }],
+        );
+    });
+}
+
+void test("drain and downgrade inspect both provider files of DMs and room revisions", async (t) => {
+    for (const where of ["dm", "room"] as const) {
+        const folder = mkdtempSync(path.join(tmpdir(), "turn-provider-drain-"));
+        t.after(() => rmSync(folder, { recursive: true, force: true }));
+        const store = new AgentStore(path.join(folder, "agents.sqlite"));
+        const agent = store.create("owner", "key", "Agent", "");
+        store.close();
+        const dir =
+            where === "dm" ? path.join(folder, agent.id) : path.join(folder, agent.id, "rooms", "a".repeat(64), "1");
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
+        const file = path.join(dir, "pi-anthropic.sqlite");
+        await piReceipt(file, "$event", "request", "answer");
+        const pi = new DatabaseSync(file);
+        pi.exec("UPDATE tasks SET status='running'");
+        pi.close();
+        await assert.rejects(downgradeTurns(folder), /pi_execution_quarantined/);
+        await assert.rejects(downgradeTurns(folder, true), /pi_execution_quarantined/);
     }
 });

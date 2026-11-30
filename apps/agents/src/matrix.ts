@@ -15,7 +15,14 @@ import { FirecrackerMachine } from "./FirecrackerMachine.ts";
 import { FactoryChildren } from "./FactoryChildren.ts";
 import { beginTurnActivity } from "./TurnActivity.ts";
 import { ConversationUsage } from "./conversationUsage.ts";
-import { conversationFile, credentialFailureCode, finalPiAnswer, PiConversation } from "./pi.ts";
+import {
+    conversationFile,
+    conversationFileName,
+    credentialFailureCode,
+    finalPiAnswer,
+    PiConversation,
+    recordedConversationFile,
+} from "./pi.ts";
 import { AgentMatrixClient } from "./AgentMatrixClient.ts";
 import { RoomSharing } from "./RoomSharing.ts";
 import type { SharedMessage } from "./roomSharingTypes.ts";
@@ -225,7 +232,12 @@ export class AgentManager {
             }
             const file = conversationFile(folder);
             for (const message of this.store.interruptedMessages(agent.id)) {
-                const answer = finalPiAnswer(file, message.event_id, message.body);
+                // Read the file that ran the turn, even if the provider changed since.
+                const answer = finalPiAnswer(
+                    recordedConversationFile(folder, message.pi_file),
+                    message.event_id,
+                    message.body,
+                );
                 if (answer !== undefined) this.store.answer(message.event_id, answer);
             }
             if (children) await children.recover();
@@ -504,7 +516,7 @@ export class AgentManager {
                         this.conversations.delete(agent.id);
                         return;
                     }
-                    if (!this.store.beginExecution(message.event_id)) continue;
+                    if (!this.store.beginExecution(message.event_id, conversationFileName())) continue;
                     this.executing.set(agent.id, message.event_id);
                     const endActivity = beginTurnActivity(this.config.stateDir, agent.id, message.event_id);
                     try {

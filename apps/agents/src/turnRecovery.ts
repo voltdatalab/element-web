@@ -9,7 +9,7 @@ import { DatabaseSync } from "node:sqlite";
 import { lstatSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { pulseInterval, turnSample } from "./TurnActivity.ts";
-import { finalPiAnswer } from "./pi.ts";
+import { conversationFileNames, finalPiAnswer, recordedConversationFile } from "./pi.ts";
 import { lstat, readdir } from "node:fs/promises";
 import path from "node:path";
 import { lock } from "proper-lockfile";
@@ -132,7 +132,8 @@ export async function downgradeTurns(folder: string, factoryOnly = false): Promi
                     !(await lstat(path.join(agent, "pi.sqlite"))).isFile()
                 )
                     throw new Error("invalid_parent_path");
-                await checkPi(path.join(agent, "pi.sqlite"));
+                // Every provider's file must be idle: a turn may have run in either one.
+                for (const name of conversationFileNames) await checkPi(path.join(agent, name));
                 if (
                     factorySchema &&
                     folderStat &&
@@ -173,7 +174,8 @@ export async function downgradeTurns(folder: string, factoryOnly = false): Promi
                     if (!room.isDirectory()) throw new Error("invalid_room_directory");
                     for (const revision of await readdir(path.join(rooms, room.name), { withFileTypes: true })) {
                         if (!revision.isDirectory()) throw new Error("invalid_revision_directory");
-                        await checkPi(path.join(rooms, room.name, revision.name, "pi.sqlite"));
+                        for (const name of conversationFileNames)
+                            await checkPi(path.join(rooms, room.name, revision.name, name));
                     }
                 }
             }
@@ -251,18 +253,25 @@ function readCounts(
             .get();
         // A fence is not a heartbeat. The writer's per-event executing map is process-local,
         // and a joined child or a stale Pi task does not prove that the parent is executing.
-        db.function("has_dm_result", (agent, event, body) => {
+        // The reservation names the Pi file that ran the turn; rows from before that record used pi.sqlite.
+        const recorded = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='turn_pi_files'").get();
+        db.function("has_dm_result", (agent, event, body, file) => {
             if (
                 typeof agent !== "string" ||
                 !/^[a-z0-9-]+$/iu.test(agent) ||
                 typeof event !== "string" ||
-                typeof body !== "string"
+                typeof body !== "string" ||
+                typeof file !== "string" ||
+                !(conversationFileNames as readonly string[]).includes(file)
             )
                 return 0;
             const directory = path.join(folder, agent);
             if (!lstatSync(directory, { throwIfNoEntry: false })?.isDirectory()) return 0;
-            return Number(finalPiAnswer(path.join(directory, "pi.sqlite"), event, body) !== undefined);
+            return Number(finalPiAnswer(recordedConversationFile(directory, file), event, body) !== undefined);
         });
+        const piFile = recorded
+            ? "coalesce((SELECT file FROM turn_pi_files p WHERE p.agent_id=m.agent_id AND p.event_id=m.event_id),'pi.sqlite')"
+            : "'pi.sqlite'";
         db.function("is_executing", (agent, event) =>
             Number(typeof agent === "string" && typeof event === "string" && !!observed?.(agent, event)),
         );
@@ -274,7 +283,7 @@ function readCounts(
             .prepare(`WITH dm AS MATERIALIZED (
                 SELECT agent_id,event_id,CASE
                     WHEN ${failedApproval} THEN 'execution_lost'
-                    WHEN has_dm_result(agent_id,event_id,body) THEN 'result_recorded'
+                    WHEN has_dm_result(agent_id,event_id,body,${piFile}) THEN 'result_recorded'
                     WHEN is_executing(agent_id,event_id) THEN 'executing'
                     ELSE 'execution_unconfirmed' END AS classification FROM messages m WHERE delivered=-2
             ), counts AS (

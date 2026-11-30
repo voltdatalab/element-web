@@ -420,7 +420,9 @@ void test("the refresh boundary returns only fixed errors to the service realm",
         [() => new Response(`fixture-sensitive ${rotated.refresh}`, { status: 403 }), "anthropic_oauth_forbidden"],
     ] as const) {
         const fetch = t.mock.method(globalThis, "fetch", () => Promise.resolve(response()));
-        const error = await refreshServiceAnthropic({ ...stale, type: "oauth" }, AbortSignal.timeout(15_000)).catch((e: unknown) => e);
+        const error = await refreshServiceAnthropic({ ...stale, type: "oauth" }, AbortSignal.timeout(15_000)).catch(
+            (e: unknown) => e,
+        );
         fetch.mock.restore();
         assert.ok(error instanceof Error && error.message === message);
         const text = inspect(error, { depth: 12 });

@@ -66,7 +66,21 @@ function anthropicModels(env: NodeJS.ProcessEnv): ReturnType<typeof createModels
  * OpenAI and Codex file is unchanged, so switching back resumes it as it was before the switch.
  */
 export function conversationFile(folder: string, env: NodeJS.ProcessEnv = process.env): string {
-    return path.join(folder, env.PI_PROVIDER === "anthropic" ? "pi-anthropic.sqlite" : "pi.sqlite");
+    return path.join(folder, conversationFileName(env));
+}
+
+/** Every Pi file a DM or room revision can have, one per provider family. */
+export const conversationFileNames = ["pi.sqlite", "pi-anthropic.sqlite"] as const;
+
+/** Name of the configured provider's Pi file, recorded with each reserved turn. */
+export function conversationFileName(env: NodeJS.ProcessEnv = process.env): (typeof conversationFileNames)[number] {
+    return env.PI_PROVIDER === "anthropic" ? "pi-anthropic.sqlite" : "pi.sqlite";
+}
+
+/** The Pi file a reserved turn recorded; an unknown name never falls back to another file. */
+export function recordedConversationFile(folder: string, name: string): string {
+    if (!(conversationFileNames as readonly string[]).includes(name)) throw new Error("unsafe_pi_path");
+    return path.join(folder, name);
 }
 
 /** Resolve only the installation's explicitly selected provider and private credentials. */

@@ -27,6 +27,8 @@ export interface RoomTurn {
     answer: string | null;
     state: "pending" | "execution_lost" | "delivered" | "blocked" | "delivery_uncertain";
     encrypted_json: string | null;
+    /** Pi file of the revision that ran or runs this turn. */
+    pi_file?: string;
 }
 
 /** Durable owner command and acknowledgement; never submitted to the model. */
