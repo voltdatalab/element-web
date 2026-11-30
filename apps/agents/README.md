@@ -2,7 +2,7 @@
 
 O menu **Criar agente** abre um formulário de nome e descrição. O serviço autentica o dono pela sessão Matrix, provisiona um usuário de bot e uma DM privada criptografada, abre uma conversa Pi Durable e devolve a sala. O Element entra na sala e registra a DM. Novas mensagens do dono são admitidas em uma fila persistente, processadas pelo Pi e respondidas com transação Matrix estável.
 
-A revisão inicial usa Pi Durable 1.5.2, os providers `openai` (API key) e `openai-codex` (token de acesso), com o modelo da variável `PI_MODEL`. As ferramentas de shell e arquivos pertencem à fatia Firecracker posterior. O estado Pi, a identidade Matrix e as credenciais ficam no serviço.
+A revisão inicial usa Pi Durable 1.5.2, os providers `openai` (API key), `openai-codex` (token de acesso) e `anthropic` (chave de API ou [login de assinatura](#login-anthropic-por-assinatura-claude-promax)), com o modelo da variável `PI_MODEL`. As ferramentas de shell e arquivos pertencem à fatia Firecracker posterior. O estado Pi, a identidade Matrix e as credenciais ficam no serviço.
 
 ## Executar o serviço
 
@@ -14,8 +14,11 @@ Usar Node 22.19 ou superior e as dependências do workspace instaladas. Configur
 | `MATRIX_SERVER_NAME`           | Domínio dos IDs Matrix desse servidor.                                                     |
 | `MATRIX_ADMIN_TOKEN`           | Credencial de provisionamento de usuários do Synapse, restrita ao backend.                 |
 | `ELEMENT_AGENTS_ALLOWED_USERS` | MXIDs autorizados a criar agentes, separados por vírgula.                                  |
-| `PI_PROVIDER`                  | `openai` (padrão) ou `openai-codex`.                                                       |
+| `PI_PROVIDER`                  | `openai` (padrão do código), `openai-codex` ou `anthropic`.                                |
 | `OPENAI_API_KEY`               | Credencial para o provider `openai`.                                                       |
+| `PI_ANTHROPIC_AUTH`            | Com `anthropic`: `api_key` (padrão) ou `oauth` (login de assinatura do serviço).           |
+| `ANTHROPIC_API_KEY`            | Chave da API Anthropic, somente no modo `api_key`.                                         |
+| `PI_ANTHROPIC_OAUTH_FILE`      | Store privado do login Anthropic, padrão `/data/anthropic-service/oauth.json`.             |
 | `PI_CODEX_ACCESS_FILE`         | Caminho de arquivo privado com `access` e `expires` em milissegundos, para `openai-codex`. |
 | `PI_MODEL`                     | ID do modelo no catálogo Pi fixado.                                                        |
 | `ELEMENT_AGENTS_STATE_DIR`     | Diretório privado persistente, padrão `./state`.                                           |
@@ -79,6 +82,54 @@ A recusa «Credencial já instalada» preserva o login atual. Só faça a troca 
 **Validade não é renovação.** O login instalado em 30/11 tinha `expires` em 10/12/2026 às 17:54:03 UTC. Isso e a resposta da DM demonstram que a substituição funcionou, não que houve renovação automática. Para verificá-la depois, registre em privado `mtime`, dono, modo e `expires` antes e depois de um uso normal na janela de renovação, sem outro login ou escritor. Confira que o store foi atualizado, a validade avançou e o modelo respondeu; `mtime` ou uma DM isoladamente não bastam. Não provoque expiração nem exponha tokens.
 
 **Volta autorizada:** repita a drenagem, a parada e a segunda conferência com zero escritores. Preserve o login novo movendo-o primeiro para outro backup privado e inédito no mesmo volume. Só então devolva o anterior ao caminho ativo sem sobrescrever; confira origem, destino, marcador, dono, modos e validade. Não restaure bancos. Retome uma réplica e repita as verificações de saúde, status e DM do passo 4.
+
+## Login Anthropic por assinatura (Claude Pro/Max)
+
+> **Aviso de risco aceito pelo dono do projeto em 30/11/2026.** Os termos da Anthropic não preveem o uso do login de uma assinatura Claude Pro/Max em serviço de terceiros. A Anthropic pode limitar ou bloquear a conta usada. O dono do projeto decidiu, em 30/11/2026 e ciente desse risco, permitir este modo. Ele continua desligado por padrão: produção segue em `openai-codex` até uma mudança explícita de configuração. Uma recusa da Anthropic nunca leva o serviço a outro provedor.
+
+O modo usa somente o código nativo do Pi 1.5.2: login PKCE no fluxo _copy code_, refresh e a apresentação das requisições (cabeçalhos e betas) definidos pela própria biblioteca. O serviço não acrescenta cabeçalhos nem identidade além dos que a biblioteca define. A renovação roda em um worker dedicado, com POST restrito a `https://platform.claude.com/v1/oauth/token` e sem seguir redirecionamentos, como no Codex.
+
+**Ativar (somente configuração).** Na API, defina `PI_PROVIDER=anthropic`, `PI_ANTHROPIC_AUTH=oauth`, `PI_MODEL` com um modelo Anthropic do catálogo Pi (por exemplo `claude-sonnet-4-6`) e, se não usar o padrão, `PI_ANTHROPIC_OAUTH_FILE`. O store fica num diretório próprio `0700`, com arquivo `0600` de `node`, gravação atômica e trava `flock`. Ele não pode ficar no diretório de `PI_CODEX_OAUTH_FILE` nem no de `PI_CODEX_ACCESS_FILE` (`model_credential_path_invalid`). Nesse modo, `ANTHROPIC_API_KEY`, `ANTHROPIC_OAUTH_TOKEN`, `ANTHROPIC_AUTH_TOKEN` e federação do ambiente são ignorados. Sem login instalado, o modelo fica não configurado. Sem `PI_ANTHROPIC_AUTH`, ou com `api_key`, vale o modo de chave de API, que nunca lê o store OAuth. Com `ELEMENT_AGENTS_DELEGATION` ligado, a API recusa iniciar com `delegation_requires_service_codex`: a delegação continua exclusiva de `openai-codex`. Não altere `ELEMENT_AGENTS_DELEGATION` nem `ELEMENT_AGENTS_FACTORY_BINDINGS` para ativar este modo.
+
+**Logar.** O login pode ser feito antes da troca, com a API ainda em `openai-codex`: a CLI só grava o store Anthropic. **Em um terminal privado, sem gravação**, com as mesmas restrições do login Codex (sem console compartilhado, executor de agente, CI, `tee`, redirecionamentos, debug HTTP, tracing ou telemetria), execute:
+
+```sh
+docker exec -it --user node --workdir /app CONTAINER_DA_API \
+    env -i PATH=/usr/local/bin:/usr/bin:/bin \
+    PI_ANTHROPIC_OAUTH_FILE=/data/anthropic-service/oauth.json node apps/agents/src/anthropic-oauth-login.ts
+```
+
+A CLI apresenta uma URL `https://claude.ai/oauth/authorize?...`. Abra-a pessoalmente e entre com a conta destinada ao serviço. A Anthropic mostra um código no formato `código#state`. Cole a linha inteira no mesmo terminal. A CLI só aceita o `state` desta tentativa e recusa código solto, URL ou código de outra tentativa. Não abre servidor de callback e não consulta credenciais pessoais. O código colado aparece no terminal: não envie URL, código, captura de tela ou tokens por chat. Limites: 15 minutos no total e 30 segundos por requisição. Sucesso imprime `Login Anthropic instalado.`, com status `0`. Se houver login instalado, a CLI recusa **antes** de contatar a Anthropic: «Credencial já instalada», apontando para a seção de substituição abaixo. Outras falhas usam mensagens fixas: código de outra tentativa, código recusado/expirado, 403 (conta possivelmente limitada ou bloqueada) e 429 (aguarde antes de tentar de novo).
+
+**Erros em operação.** Uma DM que não abre registra apenas `Agent turn interrupted <código>`. A mensagem do dono fica na fila e é atendida depois que a credencial voltar a funcionar. Se a falha ocorrer durante um turno, inclusive 401, 403 ou 429 na inferência, o dono recebe a mensagem fixa de falha do modelo; em 429, o Pi Durable antes tenta novamente com espera. Logs e erros do serviço não incluem tokens, códigos, URLs de sessão nem o corpo das respostas do endpoint de tokens. O texto de erro da inferência fica apenas nos registros privados do Pi, como nos demais provedores.
+
+| Código                            | Significado e ação                                                                                                            |
+| --------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `model_not_configured`            | Nenhum login instalado. Faça o login.                                                                                         |
+| `anthropic_oauth_revoked`         | O refresh token foi recusado em definitivo (`invalid_grant`). O serviço removeu o arquivo; faça um novo login.                |
+| `anthropic_oauth_unauthorized`    | 401 no endpoint de tokens. A credencial foi mantida; verifique a conta antes de qualquer novo login.                          |
+| `anthropic_oauth_forbidden`       | 403: a conta pode estar limitada ou bloqueada. A credencial foi mantida; não repita logins.                                   |
+| `anthropic_oauth_rate_limited`    | 429 no endpoint de tokens. A credencial foi mantida; aguarde.                                                                 |
+| `model_credential_refresh_failed` | Falha transitória ou resposta inválida na renovação. A credencial foi mantida.                                                |
+| `model_credential_persist_failed` | A renovação girou o token, mas a gravação falhou. O token novo só fica na memória do processo e é gravado antes de ser usado. |
+| `model_credential_invalid`        | Arquivo corrompido, com dono/modo incorreto ou link. Use a substituição abaixo.                                               |
+
+Em `model_credential_persist_failed`, corrija o volume sem reiniciar a API: o próximo turno grava o token pendente. Um reinício antes disso perde esse token e exige novo login. A renovação de cada refresh token ocorre uma vez sob a trava; o novo token é gravado antes de ser entregue ao Pi.
+
+**Contexto na troca de provedor.** Cada DM e cada revisão de sala compartilhada tem um arquivo Pi por provedor no mesmo diretório: `pi.sqlite` para OpenAI/Codex e `pi-anthropic.sqlite` para Anthropic. Na primeira troca para Anthropic, **cada DM recomeça com contexto vazio**: o modelo não vê o histórico Codex. Nome, descrição e ferramentas continuam; o histórico Matrix permanece na sala. Ao voltar para `openai-codex`, cada DM retoma o histórico Codex de antes da troca, sem os turnos atendidos pela Anthropic. Uma nova troca para Anthropic retoma o histórico Anthropic anterior, que não fica vazio de novo. Uma DM Anthropic nunca reabre uma raiz de outro provedor (`model_mismatch_existing_conversation`). Faça a troca com as filas vazias, como no passo 1 da substituição Codex. Um turno iniciado em um provedor e não concluído não é repetido no outro. `turnRecovery.ts status` inspeciona apenas os arquivos `pi.sqlite`.
+
+**Voltar para `openai-codex` (somente configuração).** Com as filas vazias, restaure `PI_PROVIDER=openai-codex` e o `PI_MODEL` anterior; `PI_ANTHROPIC_AUTH` e `PI_ANTHROPIC_OAUTH_FILE` passam a ser ignorados. Reinicie **uma** réplica no mesmo volume. Não apague `/data/anthropic-service/`, os arquivos `pi-anthropic.sqlite` nem a credencial Codex. Confira uma resposta numa DM autorizada.
+
+### Substituir o login Anthropic instalado
+
+A recusa «Credencial já instalada» preserva o login atual. Só faça a troca com autorização explícita para substituir essa credencial. Se o serviço registrou `anthropic_oauth_revoked`, o arquivo já foi removido: basta logar.
+
+1. Com a API em Anthropic, siga o passo 1 da substituição Codex: registre imagem, ambiente e mounts, confira as filas vazias, escale a zero e confirme **zero escritores** no volume. Com a API ainda em `openai-codex`, ela não usa este store e pode continuar ativa.
+2. Como `node`, crie um diretório de backup novo `0700` **no mesmo volume** e mova o `oauth.json` ativo sem sobrescrever (por exemplo, `mv -nT /data/anthropic-service/oauth.json <backup>/oauth.json`). Confirme que a origem ficou ausente e que o destino é arquivo regular de `node`, `0600`. Mantenha `/data/anthropic-service` com `0700`. Não há marcador nem `.pending` neste store.
+3. Execute a CLI de login acima no TTY privado do operador. Se a API estiver parada, use um container temporário da **mesma imagem imutável**, com o mesmo volume em `/data` e o comando de entrada substituído para não iniciar a API. Confira em privado se a conta é a autorizada, se `expires` está no futuro e se dono e modos estão corretos. Não imprima tokens, JSON, códigos nem identificadores. Remova o auxiliar.
+4. Restaure **uma** réplica com a mesma imagem, ambiente e mounts, sem mexer nas flags de delegação. Envie **uma única mensagem nova** com desafio único numa DM autorizada e cifrada. Confirme a resposta correta; a mensagem fixa de falha não conta. Depois de confirmar, descarte o backup com autorização; ele contém um refresh token.
+
+Testes offline (sem TTY, rede ou credenciais reais; o store exige Linux com `/usr/bin/flock`): `cd apps/agents && node --test src/anthropic-oauth-login.test.ts src/ServiceAnthropicCredentials.test.ts src/pi.test.ts`.
 
 ## Verificação
 
