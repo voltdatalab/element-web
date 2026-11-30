@@ -15,7 +15,12 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { AnthropicOAuthRejected, ANTHROPIC_TOKEN_URL } from "./anthropicRefresh.ts";
-import { LoginStateMismatch, loginFailureMessage, runAnthropicLogin } from "./anthropic-oauth-login.ts";
+import {
+    authorizationUrlWarning,
+    LoginStateMismatch,
+    loginFailureMessage,
+    runAnthropicLogin,
+} from "./anthropic-oauth-login.ts";
 import { ServiceAnthropicCredentials } from "./ServiceAnthropicCredentials.ts";
 import { CredentialAlreadyInstalled } from "./ServiceCodexCredentials.ts";
 
@@ -29,7 +34,7 @@ function fixture(responses: Response[], paste = (state: string) => `fixture-code
     const options = {
         privateTty: true,
         write: (text: string) => writes.push(text),
-        readCode: async () => paste(new URL(writes[0]).searchParams.get("state")!),
+        readCode: async () => paste(printedUrl(writes).searchParams.get("state")!),
         installed: async () => false,
         install: async (credential: unknown) => {
             installed.push(credential);
@@ -44,13 +49,20 @@ function fixture(responses: Response[], paste = (state: string) => `fixture-code
 
 const base64url = (bytes: Buffer): string => bytes.toString("base64url");
 
+/** The CLI prints one block: the secrecy warning, then the authorization URL. */
+function printedUrl(writes: string[]): URL {
+    assert.equal(writes.length, 1);
+    const [warning, url, end] = writes[0].split("\n");
+    assert.deepEqual([warning, end], [authorizationUrlWarning, ""]);
+    return new URL(url);
+}
+
 void test("copy-code login prints only the authorization URL, proves PKCE and state, and installs once", async () => {
     const f = fixture([Response.json(tokens)]);
     const previous = globalThis.fetch;
     await runAnthropicLogin(f.options);
     assert.equal(globalThis.fetch, previous);
-    assert.equal(f.writes.length, 1);
-    const url = new URL(f.writes[0]);
+    const url = printedUrl(f.writes);
     assert.equal(`${url.origin}${url.pathname}\n`, "https://claude.ai/oauth/authorize\n");
     const params = url.searchParams;
     assert.equal(params.get("code_challenge_method"), "S256");
@@ -64,13 +76,32 @@ void test("copy-code login prints only the authorization URL, proves PKCE and st
     assert.equal(body.code, "fixture-code");
     assert.equal(body.state, params.get("state"));
     assert.equal(body.redirect_uri, params.get("redirect_uri"));
-    // The verifier stays in the process and matches the published S256 challenge.
+    // The verifier matches the S256 challenge. Pi 1.5.2 also publishes it as the URL's state, which is why the CLI
+    // warns that the URL is a secret until the code has been exchanged.
     assert.equal(base64url(createHash("sha256").update(body.code_verifier).digest()), params.get("code_challenge"));
+    assert.equal(params.get("state"), body.code_verifier);
     assert.equal(f.installed.length, 1);
     assert.partialDeepStrictEqual(f.installed[0], { access: tokens.access_token, refresh: tokens.refresh_token });
     const again = fixture([Response.json(tokens)]);
     await runAnthropicLogin(again.options);
-    assert.notEqual(new URL(again.writes[0]).searchParams.get("state"), params.get("state"));
+    assert.notEqual(printedUrl(again.writes).searchParams.get("state"), params.get("state"));
+});
+
+void test("an attempt allows one code exchange; a second token request is refused and ends it", async () => {
+    const f = fixture([Response.json(tokens), Response.json(tokens)]);
+    // A second exchange in the same attempt, made while the CLI owns the token endpoint.
+    const readCode = async () => {
+        const state = printedUrl(f.writes).searchParams.get("state")!;
+        await globalThis.fetch(ANTHROPIC_TOKEN_URL, {
+            method: "POST",
+            body: JSON.stringify({ grant_type: "authorization_code", code: "fixture-code", state }),
+        });
+        return `fixture-code#${state}`;
+    };
+    const error = await runAnthropicLogin({ ...f.options, readCode }).catch((e: unknown) => e);
+    assert.ok(error instanceof Error && error.message === "anthropic_login_failed");
+    assert.equal(f.calls.length, 1);
+    assert.deepEqual(f.installed, []);
 });
 
 void test("refuses noninteractive invocation before contacting the issuer", async () => {

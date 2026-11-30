@@ -18,6 +18,14 @@ const authorize = "https://claude.ai/oauth/authorize";
 const redirect = "https://platform.claude.com/oauth/code/callback";
 const base64url = /^[A-Za-z0-9_-]+$/u;
 
+/**
+ * Printed before the URL. Pi 1.5.2 sends the PKCE verifier as the URL's `state`, so the URL is a secret until its code
+ * has been exchanged.
+ */
+export const authorizationUrlWarning =
+    "Atenção: esta URL contém o verificador PKCE e vale como segredo até o código ser trocado. " +
+    "Abra-a só no seu navegador; não a cole em chat, histórico ou captura de tela.";
+
 /** The pasted code does not carry the state of this login attempt. */
 export class LoginStateMismatch extends Error {
     public constructor() {
@@ -67,6 +75,9 @@ export async function runAnthropicLogin(options: LoginOptions): Promise<void> {
     let state: string | undefined;
     let refused: AnthropicOAuthRejected | undefined;
     let mismatch = false;
+    // One pasted code and one exchange per attempt; any error ends the attempt.
+    let pasted = false;
+    let exchanged = false;
     let credential: OAuthCredential;
     try {
         // Pi 1.5.2 uses global fetch; constrain its requests for this CLI process only.
@@ -75,9 +86,11 @@ export async function runAnthropicLogin(options: LoginOptions): Promise<void> {
                 url !== ANTHROPIC_TOKEN_URL ||
                 init?.method !== "POST" ||
                 typeof init.body !== "string" ||
-                JSON.parse(init.body)?.grant_type !== "authorization_code"
+                JSON.parse(init.body)?.grant_type !== "authorization_code" ||
+                exchanged
             )
                 throw new Error("unexpected_endpoint");
+            exchanged = true;
             const response = await options.transport(url, {
                 ...init,
                 redirect: "error",
@@ -90,7 +103,8 @@ export async function runAnthropicLogin(options: LoginOptions): Promise<void> {
             signal,
             prompt: async (prompt) => {
                 if (prompt.type === "select" && prompt.options.some((o) => o.id === "copy_code")) return "copy_code";
-                if (prompt.type !== "manual_code" || !state) throw new Error("unexpected_prompt");
+                if (prompt.type !== "manual_code" || !state || pasted) throw new Error("unexpected_prompt");
+                pasted = true;
                 const input = (await options.readCode(signal)).trim();
                 const split = input.indexOf("#");
                 // Anthropic shows code#state. Require this attempt's state (CSRF); never accept a bare code.
@@ -104,7 +118,7 @@ export async function runAnthropicLogin(options: LoginOptions): Promise<void> {
                 if (event.type === "progress") return;
                 if (event.type !== "auth_url" || state) throw new Error("invalid_challenge");
                 state = challengeState(event.url);
-                options.write(`${event.url}\n`);
+                options.write(`${authorizationUrlWarning}\n${event.url}\n`);
             },
         });
         signal.throwIfAborted();
