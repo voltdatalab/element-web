@@ -15,7 +15,7 @@ import { FirecrackerMachine } from "./FirecrackerMachine.ts";
 import { FactoryChildren } from "./FactoryChildren.ts";
 import { beginTurnActivity } from "./TurnActivity.ts";
 import { ConversationUsage } from "./conversationUsage.ts";
-import { conversationFile, finalPiAnswer, PiConversation } from "./pi.ts";
+import { conversationFile, credentialFailureCode, finalPiAnswer, PiConversation } from "./pi.ts";
 import { AgentMatrixClient } from "./AgentMatrixClient.ts";
 import { RoomSharing } from "./RoomSharing.ts";
 import type { SharedMessage } from "./roomSharingTypes.ts";
@@ -570,9 +570,12 @@ export class AgentManager {
                 );
                 this.store.delivered(message.event_id);
             }
-        } catch {
+        } catch (error) {
             // The durable fence decides eligibility; never log the request, event ID or provider error.
-            console.error("Agent turn interrupted");
+            // A fixed credential code (expired, revoked or refused login) tells the operator to act.
+            const code = credentialFailureCode(error);
+            if (code) console.error("Agent turn interrupted", code);
+            else console.error("Agent turn interrupted");
         }
     }
 

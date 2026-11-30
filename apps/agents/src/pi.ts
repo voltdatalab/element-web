@@ -97,6 +97,24 @@ export function createInstallationModels(
     return { models, provider };
 }
 
+const credentialFailures = new Set([
+    "model_not_configured",
+    "model_credential_invalid",
+    "model_credential_refresh_failed",
+    "model_credential_persist_failed",
+    "anthropic_oauth_revoked",
+    "anthropic_oauth_unauthorized",
+    "anthropic_oauth_forbidden",
+    "anthropic_oauth_rate_limited",
+]);
+
+/** The fixed credential code of a failed turn, for the operator log. Never returns provider or token text. */
+export function credentialFailureCode(error: unknown): string | undefined {
+    if (!(error instanceof Error)) return undefined;
+    const code = error.message.split(": ").at(-1);
+    return code && credentialFailures.has(code) ? code : undefined;
+}
+
 /** Enforce access at provider dispatch, including compaction and deferred recovery.
  * Pi extension hook failures are reported and ignored, so hooks cannot enforce authorization.
  */

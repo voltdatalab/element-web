@@ -15,7 +15,7 @@ import path from "node:path";
 import type { OAuthCredential } from "@earendil-works/pi-ai";
 import { ServiceAnthropicCredentials } from "./ServiceAnthropicCredentials.ts";
 import { ANTHROPIC_TOKEN_URL } from "./anthropicRefresh.ts";
-import { PiConversation, createInstallationModels } from "./pi.ts";
+import { PiConversation, createInstallationModels, credentialFailureCode } from "./pi.ts";
 
 const id = "anthropic";
 const stale = { access: "sk-ant-oat01-fixture-access", refresh: "sk-ant-ort01-fixture-first", expires: 1 };
@@ -330,4 +330,45 @@ void test("a refused inference fails the turn with the fixed model error and nev
             assert.equal(apiKey, null);
         }
     }
+});
+
+void test("a refresh refused while a DM is open fails the turn and logs only a fixed credential code", async (t) => {
+    const { env, store, volume } = await fixture(t);
+    await store.installLogin({ ...stale, expires: Date.now() + 3_600_000 });
+    const previous = process.env;
+    process.env = { ...previous, ...env };
+    const file = path.join(volume, "dm", "pi-anthropic.sqlite");
+    await mkdir(path.dirname(file));
+    try {
+        const conversation = await PiConversation.open(file, "Test", "", "claude-sonnet-4-6");
+        try {
+            await store.modify(id, async (current) => (current?.type === "oauth" ? { ...current, expires: 1 } : undefined));
+            const urls: string[] = [];
+            t.mock.method(globalThis, "fetch", (url: string) => {
+                urls.push(String(url));
+                return Promise.resolve(new Response("fixture-sensitive", { status: 403 }));
+            });
+            await assert.rejects(conversation.reply("$expired", "hello"), (error) =>
+                error instanceof Error && ["model_turn_failed", "model_answer_empty"].includes(error.message),
+            );
+            assert.ok(urls.length > 0 && urls.every((url) => url === ANTHROPIC_TOKEN_URL));
+        } finally {
+            await conversation.close();
+        }
+        // The next open reports the refusal as a fixed code for the operator log.
+        const error = await PiConversation.open(file, "Test", "", "claude-sonnet-4-6").catch((e: unknown) => e);
+        assert.equal(credentialFailureCode(error), "anthropic_oauth_forbidden");
+        assert.ok(!inspect(error, { depth: 12 }).includes("fixture-sensitive"));
+    } finally {
+        process.env = previous;
+    }
+    assert.equal((await store.read(id))?.refresh, stale.refresh);
+    for (const [message, code] of [
+        ["Credential store modify failed for anthropic: anthropic_oauth_revoked", "anthropic_oauth_revoked"],
+        ["model_not_configured", "model_not_configured"],
+        ["fixture-sensitive: provider text", undefined],
+        ["Credential store modify failed for anthropic: fixture-sensitive", undefined],
+    ] as const)
+        assert.equal(credentialFailureCode(new Error(message)), code);
+    assert.equal(credentialFailureCode("model_not_configured"), undefined);
 });
