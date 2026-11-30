@@ -9,6 +9,8 @@ import { isatty } from "node:tty";
 import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-codex";
 import type { OAuthCredential } from "@earendil-works/pi-ai";
 
+import { CredentialAlreadyInstalled, installServiceCodexLogin } from "./ServiceCodexCredentials.ts";
+
 const verify = "https://auth.openai.com/codex/device";
 const endpoints = new Set([
     "https://auth.openai.com/api/accounts/deviceauth/usercode",
@@ -30,6 +32,7 @@ export async function runDeviceLogin(options: LoginOptions): Promise<void> {
     const deadline = AbortSignal.timeout(15 * 60_000);
     const signal = options.signal ? AbortSignal.any([deadline, options.signal]) : deadline;
     const previous = globalThis.fetch;
+    let credential: OAuthCredential;
     try {
         // Pi 1.5.2 uses global fetch; constrain its requests for this CLI process only.
         globalThis.fetch = (url, init) => {
@@ -42,7 +45,7 @@ export async function runDeviceLogin(options: LoginOptions): Promise<void> {
                 signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
             });
         };
-        const credential = await openaiCodexProvider().auth.oauth!.login({
+        credential = await openaiCodexProvider().auth.oauth!.login({
             signal,
             prompt: async (prompt) => {
                 if (prompt.type === "select" && prompt.options.some((o) => o.id === "device_code"))
@@ -71,27 +74,35 @@ export async function runDeviceLogin(options: LoginOptions): Promise<void> {
             credential.expires <= Date.now()
         )
             throw new Error("invalid_credential");
-        await options.install(credential);
     } catch {
         // Pi errors may embed the response body; do not propagate them even as a cause.
         throw new Error("device_login_failed");
     } finally {
         globalThis.fetch = previous;
     }
+    try {
+        await options.install(credential);
+    } catch (error) {
+        if (error instanceof CredentialAlreadyInstalled) throw new CredentialAlreadyInstalled();
+        throw new Error("device_login_failed");
+    }
 }
 
-if (import.meta.main) {
+async function main(): Promise<void> {
     try {
         await runDeviceLogin({
             privateTty: [0, 1, 2].every(isatty),
             write: (text) => process.stdout.write(text),
-            install: async (credentials) => {
-                const { installServiceCodexLogin } = await import("./ServiceCodexCredentials.ts");
-                await installServiceCodexLogin(credentials);
-            },
+            install: installServiceCodexLogin,
             transport: globalThis.fetch,
         });
-    } catch {
+    } catch (error) {
+        console.error(
+            error instanceof CredentialAlreadyInstalled
+                ? "Credencial já instalada. Consulte o procedimento de login Codex no README da API."
+                : "Falha no login do dispositivo.",
+        );
         process.exitCode = 1;
     }
 }
+if (import.meta.main) void main();

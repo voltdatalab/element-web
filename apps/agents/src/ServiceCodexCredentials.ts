@@ -20,6 +20,13 @@ import type {
 import { CodexAccessCredentials } from "./CodexAccessCredentials.ts";
 import { CodexRefreshRevoked } from "./codexRefresh.ts";
 
+/** The locked store refused to replace an installed service identity. */
+export class CredentialAlreadyInstalled extends Error {
+    public constructor() {
+        super("model_credential_already_installed");
+    }
+}
+
 const provider = "openai-codex";
 const invalid = (): Error => new Error("model_credential_invalid");
 
@@ -191,7 +198,7 @@ export class ServiceCodexCredentials implements CredentialStore {
         const value = credential(credentials);
         await this.locked(async (volume) => {
             const current = await this.state(volume);
-            if (current && current !== "legacy") throw new Error("model_credential_already_installed");
+            if (current && current !== "legacy") throw new CredentialAlreadyInstalled();
             await mkdir(this.directory, { recursive: true, mode: 0o700 });
             if (current !== "legacy") {
                 // Even an existing directory may be left by a recovery whose volume sync failed.
