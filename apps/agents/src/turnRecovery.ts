@@ -6,6 +6,8 @@ Please see LICENSE in the repository root for full details.
 */
 
 import { DatabaseSync } from "node:sqlite";
+import { lstatSync } from "node:fs";
+import { finalPiAnswer } from "./pi.ts";
 import { lstat, readdir } from "node:fs/promises";
 import path from "node:path";
 import { lock } from "proper-lockfile";
@@ -215,15 +217,50 @@ export function recoveryCounts(folder: string): { scope: string; classification:
         const classified = db
             .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='factory_dm_class'")
             .get();
-        return db
-            .prepare(
-                "SELECT scope,classification,total FROM turn_recovery_counts " +
-                    (classified
-                        ? "UNION ALL SELECT 'factory_dm','unresolved_ciphertext',count(*) FROM factory_ignored_dm i WHERE NOT EXISTS(SELECT 1 FROM factory_dm_class c WHERE c.agent_id=i.agent_id AND c.event_id=i.event_id) HAVING count(*)>0 "
-                        : "") +
-                    (factory ? "UNION ALL SELECT scope,classification,total FROM factory_recovery_counts " : "") +
-                    "ORDER BY scope,classification",
+        // A fence is not a heartbeat. The writer's per-event executing map is process-local,
+        // and a joined child or a stale Pi task does not prove that the parent is executing.
+        db.function("has_dm_result", (agent, event, body) => {
+            if (
+                typeof agent !== "string" ||
+                !/^[a-z0-9-]+$/iu.test(agent) ||
+                typeof event !== "string" ||
+                typeof body !== "string"
             )
+                return 0;
+            const directory = path.join(folder, agent);
+            if (!lstatSync(directory, { throwIfNoEntry: false })?.isDirectory()) return 0;
+            return Number(finalPiAnswer(path.join(directory, "pi.sqlite"), event, body) !== undefined);
+        });
+        const failedApproval = factory
+            ? `EXISTS (SELECT 1 FROM delegations d WHERE d.agent_id=m.agent_id
+            AND d.approval_event_id=m.event_id AND d.state='failed' AND d.refusal='execution_lost')`
+            : "0";
+        return db
+            .prepare(`WITH dm AS MATERIALIZED (
+                SELECT agent_id,event_id,CASE
+                    WHEN ${failedApproval} THEN 'execution_lost'
+                    WHEN has_dm_result(agent_id,event_id,body) THEN 'result_recorded'
+                    ELSE 'execution_unconfirmed' END AS classification FROM messages m WHERE delivered=-2
+            ), counts AS (
+                SELECT scope,classification,total FROM turn_recovery_counts WHERE classification!='execution_lost'
+                UNION ALL SELECT 'dm','execution_lost',count(*) FROM messages WHERE delivered=-4
+                UNION ALL SELECT 'dm',classification,count(*) FROM dm GROUP BY classification
+                UNION ALL SELECT 'room',CASE state WHEN 'executing' THEN 'execution_unconfirmed' ELSE 'execution_lost' END,count(*)
+                    FROM room_turns WHERE state IN ('executing','legacy_lost','execution_lost') GROUP BY state
+                UNION ALL SELECT 'artifact',coalesce(dm.classification,'execution_lost'),count(*) FROM artifacts f
+                    LEFT JOIN messages m ON m.agent_id=f.agent_id AND m.event_id=f.event_id
+                    LEFT JOIN dm ON dm.agent_id=f.agent_id AND dm.event_id=f.event_id
+                    WHERE f.delivered=0 AND (m.delivered IS NULL OR m.delivered NOT IN (0,-3)) GROUP BY dm.classification
+                ${classified ? "UNION ALL SELECT 'factory_dm','unresolved_ciphertext',count(*) FROM factory_ignored_dm i WHERE NOT EXISTS(SELECT 1 FROM factory_dm_class c WHERE c.agent_id=i.agent_id AND c.event_id=i.event_id)" : ""}
+                ${
+                    factory
+                        ? `UNION ALL SELECT scope,classification,total FROM factory_recovery_counts WHERE scope!='child' OR classification!='execution_lost'
+                    UNION ALL SELECT 'child',CASE d.state WHEN 'running' THEN 'execution_unconfirmed' ELSE 'execution_lost' END,count(*)
+                    FROM delegations d LEFT JOIN child_work w ON w.agent=d.agent_id AND w.id=d.id
+                    WHERE (d.state='running' AND coalesce(w.phase,'unknown')!='reserved') OR (d.state='failed' AND d.refusal='execution_lost') GROUP BY d.state`
+                        : ""
+                }
+            ) SELECT scope,classification,sum(total) AS total FROM counts WHERE total>0 GROUP BY scope,classification ORDER BY scope,classification`)
             .all() as { scope: string; classification: string; total: number }[];
     } finally {
         db.close();

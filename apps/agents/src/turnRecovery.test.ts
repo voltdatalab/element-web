@@ -12,7 +12,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { downgradeTurns } from "./turnRecovery.ts";
+import { downgradeTurns, recoveryCounts } from "./turnRecovery.ts";
 import { AgentStore } from "./store.ts";
 import { AgentManager } from "./matrix.ts";
 import type { AgentMatrixClient } from "./AgentMatrixClient.ts";
@@ -39,8 +39,10 @@ for (const cut of [
     void test(`DM crash snapshot at ${cut} survives repeated startup and Matrix replay`, async (t) => {
         const folder = mkdtempSync(path.join(tmpdir(), "turn-"));
         t.after(() => rmSync(folder, { recursive: true, force: true }));
-        const live = path.join(folder, "live.sqlite");
-        const copy = path.join(folder, "restart.sqlite");
+        const live = path.join(folder, "agents.sqlite");
+        const restart = path.join(folder, "restart");
+        mkdirSync(restart);
+        const copy = path.join(restart, "agents.sqlite");
         const store = new AgentStore(live);
         const agent = store.create("@owner:test", "key", "Agent", "");
         store.room(agent.id, "!dm:test");
@@ -59,6 +61,14 @@ for (const cut of [
         const snapshot = (at: string) => {
             if (at !== cut || copied) return;
             copied = true;
+            if (["model", "tool", "pi-done"].includes(at)) {
+                assert.deepEqual(
+                    recoveryCounts(folder)
+                        .filter((r) => r.scope === "dm")
+                        .map((r) => r.classification),
+                    [at === "pi-done" ? "result_recorded" : "execution_unconfirmed"],
+                );
+            }
             store.database.prepare("VACUUM INTO ?").run(copy);
             if (at !== "admission") {
                 const db = new DatabaseSync(path.join(folder, agent.id, "pi.sqlite"), { readOnly: true });
@@ -225,6 +235,14 @@ for (const cut of [
                       ? "delivery_uncertain"
                       : undefined,
             );
+            if (["ensure", "model", "tool", "ambiguous"].includes(cut)) {
+                assert.deepEqual(
+                    recoveryCounts(restart)
+                        .filter((r) => r.scope === "dm")
+                        .map((r) => r.classification),
+                    ["execution_unconfirmed"],
+                );
+            }
             const rows = current.database.prepare("SELECT kind,outcome FROM usage_calls").all();
             const expectedModels = cut === "ensure" ? 0 : ["admission", "model", "tool"].includes(cut) ? 1 : 2;
             assert.equal(rows.filter((r) => r.kind === "model").length, expectedModels);

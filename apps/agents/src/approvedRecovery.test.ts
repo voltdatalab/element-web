@@ -239,6 +239,12 @@ void test("owner approval and terminal child outbox recovery are bound to both P
                     0,
                 );
                 assert.ok(!JSON.stringify(ctx).includes("PARENT_PRIVATE"));
+                assert.deepEqual(
+                    recoveryCounts(dir)
+                        .filter((r) => r.scope === "child")
+                        .map((r) => r.classification),
+                    ["execution_unconfirmed"],
+                );
                 copy("dispatch");
                 await opts?.onProviderStreamEvent?.(
                     { type: "response.completed", response: { usage: { input_tokens: 17, output_tokens: 5 } } },
@@ -492,6 +498,10 @@ void test("owner approval and terminal child outbox recovery are bound to both P
                     await manager.close();
                     store.close();
                 }
+                if (cut === "dispatch")
+                    assert.ok(
+                        recoveryCounts(stateDir).some((r) => r.scope === "dm" && r.classification === "execution_lost"),
+                    );
                 const dispatch = cut === "approved" || cut === "reserved";
                 const complete = dispatch || cut === "terminal";
                 assert.equal(model.state.callCount - calls, Number(dispatch));
