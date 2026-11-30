@@ -17,7 +17,7 @@ import type {
     OAuthCredential,
     OAuthCredentials,
 } from "@earendil-works/pi-ai";
-import { AnthropicOAuthRejected, AnthropicRefreshUnconfirmed } from "./anthropicRefresh.ts";
+import { AnthropicOAuthRejected, AnthropicRefreshNotSent, refreshPostStarted } from "./anthropicRefresh.ts";
 import { CredentialAlreadyInstalled } from "./ServiceCodexCredentials.ts";
 
 const provider = "anthropic";
@@ -339,8 +339,14 @@ export class ServiceAnthropicCredentials implements CredentialStore {
                 next = await fn(current);
             } catch (error) {
                 const cause = error instanceof Error ? error.cause : undefined;
-                // The token may have been rotated: keep the marker; the old token stays unused and in place.
-                if (cause instanceof AnthropicRefreshUnconfirmed) throw unconfirmed();
+                // Once the POST may have started, only a definitive refusal or a proven unsent request ends the
+                // renewal. Anything else, including a worker or process failure, keeps the marker and the old token.
+                if (
+                    refreshPostStarted(current) &&
+                    !(cause instanceof AnthropicOAuthRejected) &&
+                    !(cause instanceof AnthropicRefreshNotSent)
+                )
+                    throw unconfirmed();
                 try {
                     if (cause instanceof AnthropicOAuthRejected && cause.reason === "revoked") await this.remove();
                     else await this.clearRenewal();
@@ -352,6 +358,7 @@ export class ServiceAnthropicCredentials implements CredentialStore {
                 throw new Error("model_credential_refresh_failed");
             }
             if (next === undefined) {
+                if (refreshPostStarted(current)) throw unconfirmed();
                 try {
                     await this.clearRenewal();
                 } catch {

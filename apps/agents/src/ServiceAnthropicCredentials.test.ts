@@ -5,7 +5,10 @@ SPDX-License-Identifier: AGPL-3.0-only
 Please see LICENSE in the repository root for full details.
 */
 
-import { execFile, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { once } from "node:events";
+import { Worker } from "node:worker_threads";
 import { inspect, promisify } from "node:util";
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
@@ -313,55 +316,235 @@ void test("a replacement login supersedes a renewal only this process could stil
     assert.deepEqual(await onDisk(file), { refresh: replacement.refresh });
 });
 
-const rejections: Array<[string, () => Response, string, "kept" | "removed" | "unconfirmed"]> = [
+type Outcome = "removed" | "kept" | "not_sent" | "unconfirmed";
+const sensitive = { error_description: "fixture-sensitive" };
+const fetchError = (cause: unknown) => Promise.reject(new TypeError("fetch failed", { cause }));
+const outcomes: Array<[string, () => Promise<Response>, Outcome]> = [
+    // The closed list of definitive refusals: read in full, with a well-formed OAuth error.
     [
-        "revoked",
-        () => Response.json({ error: "invalid_grant", error_description: "fixture-sensitive" }, { status: 400 }),
-        "anthropic_oauth_revoked",
+        "400 invalid_grant",
+        async () => Response.json({ error: "invalid_grant", ...sensitive }, { status: 400 }),
         "removed",
     ],
     [
-        "unauthorized",
-        () => Response.json({ error: { type: "authentication_error", message: "fixture-sensitive" } }, { status: 401 }),
-        "anthropic_oauth_unauthorized",
+        "401 with an error object",
+        async () =>
+            Response.json({ error: { type: "authentication_error", message: "fixture-sensitive" } }, { status: 401 }),
         "kept",
     ],
     [
-        "account blocked",
-        () => Response.json({ error: { type: "permission_error", message: "fixture-sensitive" } }, { status: 403 }),
-        "anthropic_oauth_forbidden",
+        "401 with an error string",
+        async () => Response.json({ error: "invalid_client", ...sensitive }, { status: 401 }),
         "kept",
     ],
-    ["rate limited", () => new Response("fixture-sensitive", { status: 429 }), "anthropic_oauth_rate_limited", "kept"],
-    ["transient", () => new Response("fixture-sensitive", { status: 503 }), "model_credential_refresh_failed", "kept"],
     [
-        "redirect",
-        () => Response.redirect("https://fixture.invalid/fixture-sensitive", 307),
-        "model_credential_refresh_failed",
+        "403 with an error object",
+        async () =>
+            Response.json({ error: { type: "permission_error", message: "fixture-sensitive" } }, { status: 403 }),
         "kept",
     ],
-    // A 200 without usable tokens has spent the old one.
-    ["malformed", () => new Response("fixture-sensitive"), "model_credential_renewal_unconfirmed", "unconfirmed"],
+    // Proven not sent: refused before any byte.
+    [
+        "connection refused",
+        () => fetchError(Object.assign(new Error("fixture-sensitive"), { code: "ECONNREFUSED" })),
+        "not_sent",
+    ],
+    [
+        "name not resolved",
+        () => fetchError(Object.assign(new Error("fixture-sensitive"), { code: "ENOTFOUND" })),
+        "not_sent",
+    ],
+    [
+        "every address refused",
+        () =>
+            fetchError(new AggregateError([Object.assign(new Error(), { code: "ECONNREFUSED" })], "fixture-sensitive")),
+        "not_sent",
+    ],
+    // Everything else may have spent the token.
+    [
+        "connection reset",
+        () => fetchError(Object.assign(new Error("fixture-sensitive"), { code: "ECONNRESET" })),
+        "unconfirmed",
+    ],
+    ["fetch failed without a cause", () => Promise.reject(new TypeError("fetch failed")), "unconfirmed"],
+    ["aborted", () => Promise.reject(new DOMException("fixture-sensitive", "AbortError")), "unconfirmed"],
+    ["429", async () => Response.json({ error: { type: "rate_limit_error" } }, { status: 429 }), "unconfirmed"],
+    ["500", async () => new Response("fixture-sensitive", { status: 500 }), "unconfirmed"],
+    [
+        "503 with an error object",
+        async () => Response.json({ error: "temporarily_unavailable" }, { status: 503 }),
+        "unconfirmed",
+    ],
+    ["400 other error", async () => Response.json({ error: "invalid_request" }, { status: 400 }), "unconfirmed"],
+    ["401 unreadable body", async () => new Response("fixture-sensitive", { status: 401 }), "unconfirmed"],
+    [
+        "403 without an error field",
+        async () => Response.json({ message: "fixture-sensitive" }, { status: 403 }),
+        "unconfirmed",
+    ],
+    ["404", async () => Response.json({ error: "not_found" }, { status: 404 }), "unconfirmed"],
+    ["redirect", async () => Response.redirect("https://fixture.invalid/fixture-sensitive", 307), "unconfirmed"],
+    [
+        "201 with tokens",
+        async () => Response.json({ access_token: rotated.access, expires_in: 3600 }, { status: 201 }),
+        "unconfirmed",
+    ],
+    ["200 invalid JSON", async () => new Response("fixture-sensitive"), "unconfirmed"],
+    ["200 array", async () => Response.json([rotated.access]), "unconfirmed"],
+    [
+        "200 without access_token",
+        async () => Response.json({ refresh_token: rotated.refresh, expires_in: 3600 }),
+        "unconfirmed",
+    ],
+    [
+        "200 API key as access_token",
+        async () =>
+            Response.json({ access_token: "sk-ant-api03-fixture", refresh_token: rotated.refresh, expires_in: 3600 }),
+        "unconfirmed",
+    ],
+    [
+        "200 numeric refresh_token",
+        async () => Response.json({ access_token: rotated.access, refresh_token: 42, expires_in: 3600 }),
+        "unconfirmed",
+    ],
+    [
+        "200 empty refresh_token",
+        async () => Response.json({ access_token: rotated.access, refresh_token: "", expires_in: 3600 }),
+        "unconfirmed",
+    ],
+    [
+        "200 null refresh_token",
+        async () => Response.json({ access_token: rotated.access, refresh_token: null, expires_in: 3600 }),
+        "unconfirmed",
+    ],
+    [
+        "200 string expires_in",
+        async () => Response.json({ access_token: rotated.access, refresh_token: rotated.refresh, expires_in: "3600" }),
+        "unconfirmed",
+    ],
+    [
+        "200 body lost",
+        async () =>
+            new Response(
+                new ReadableStream({
+                    pull(controller) {
+                        controller.error(new Error("fixture-sensitive"));
+                    },
+                }),
+            ),
+        "unconfirmed",
+    ],
 ];
-for (const [name, response, message, kept] of rejections) {
-    void test(`refresh rejection (${name}) is classified without exposing the response`, async (t) => {
+const expectedMessage: Record<Outcome, string> = {
+    removed: "anthropic_oauth_revoked",
+    kept: "",
+    not_sent: "model_credential_refresh_failed",
+    unconfirmed: "model_credential_renewal_unconfirmed",
+};
+for (const [name, response, outcome] of outcomes) {
+    void test(`refresh response (${name}) ends as ${outcome} without exposing it or posting again`, async (t) => {
         const { env, store, file } = await fixture(t);
         await store.installLogin(stale);
         const calls: Array<[string, RequestRedirect | undefined, boolean]> = [];
         const serviceFetch = t.mock.method(globalThis, "fetch", (url: string, init: RequestInit) => {
             calls.push([url, init.redirect, globalThis.fetch === serviceFetch]);
-            return Promise.resolve(response());
+            return response();
         });
-        await assert.rejects(createInstallationModels(env).models.getAuth(id), (error) => redacted(error, message));
-        // Pi's refresh runs in a worker; the service's own fetch is never replaced.
+        await assert.rejects(createInstallationModels(env).models.getAuth(id), (error) => {
+            const message = expectedMessage[outcome];
+            if (message) return redacted(error, message);
+            return (
+                redacted(error, (error as Error).message.split(": ").at(-1) ?? "") &&
+                /anthropic_oauth_(unauthorized|forbidden)$/u.test((error as Error).message)
+            );
+        });
+        // The service's own fetch sends the request; it is never replaced.
         assert.deepEqual(calls, [[ANTHROPIC_TOKEN_URL, "error", true]]);
         assert.equal(globalThis.fetch, serviceFetch);
-        if (kept === "kept") assert.equal((await store.read(id))?.refresh, stale.refresh);
-        else if (kept === "removed") assert.equal(await createInstallationModels(env).models.getAuth(id), undefined);
-        else await assert.rejects(store.read(id), { message: "model_credential_renewal_unconfirmed" });
-        if (kept !== "unconfirmed") await assert.rejects(stat(`${file}.renewing`), { code: "ENOENT" });
+        const marker = await readFile(`${file}.renewing`, "utf8").then(JSON.parse, () => undefined);
+        if (outcome === "unconfirmed") {
+            // The marker stays and nobody posts the old token again, in this or another process.
+            assert.deepEqual(marker, { from: createHash("sha256").update(stale.refresh).digest("hex") });
+            await assert.rejects(
+                createInstallationModels(env).models.getAuth(id),
+                /model_credential_renewal_unconfirmed/,
+            );
+            assert.deepEqual(await otherProcess(env, "invalid_grant"), {
+                error: "Credential store read failed for anthropic: model_credential_renewal_unconfirmed",
+                posts: 0,
+            });
+            assert.equal(calls.length, 1);
+            assert.equal((await onDisk(file)).refresh, stale.refresh);
+        } else {
+            assert.equal(marker, undefined);
+            if (outcome === "removed") assert.equal(await createInstallationModels(env).models.getAuth(id), undefined);
+            else assert.equal((await store.read(id))?.refresh, stale.refresh);
+        }
     });
 }
+
+void test("the worker that builds the request has ended before the POST, which alone decides the renewal", async (t) => {
+    for (const ending of ["tokens arrive late", "the POST is cut after it may have been sent"] as const) {
+        const { env, store, file } = await fixture(t);
+        await store.installLogin(stale);
+        const events: string[] = [];
+        const terminate = Worker.prototype.terminate;
+        const terminated = t.mock.method(Worker.prototype, "terminate", function (this: Worker) {
+            events.push("worker ended");
+            return terminate.call(this);
+        });
+        const fetch = t.mock.method(globalThis, "fetch", async () => {
+            events.push("POST");
+            await new Promise((done) => setTimeout(done, 200));
+            if (ending === "tokens arrive late") return tokenBody();
+            throw new DOMException("fixture-sensitive", "AbortError");
+        });
+        const result = await createInstallationModels(env)
+            .models.getAuth(id)
+            .catch((e: unknown) => e);
+        terminated.mock.restore();
+        fetch.mock.restore();
+        assert.deepEqual(events.slice(0, 2), ["worker ended", "POST"]);
+        if (ending === "tokens arrive late") {
+            assert.equal((result as { auth?: { apiKey?: string } })?.auth?.apiKey, rotated.access);
+            assert.deepEqual(await onDisk(file), { refresh: rotated.refresh });
+        } else {
+            assert.ok(redacted(result, "model_credential_renewal_unconfirmed"));
+            assert.equal((await onDisk(file)).renewing?.from, createHash("sha256").update(stale.refresh).digest("hex"));
+            assert.deepEqual(await otherProcess(env, "rotate"), {
+                error: "Credential store read failed for anthropic: model_credential_renewal_unconfirmed",
+                posts: 0,
+            });
+        }
+    }
+});
+
+void test("two concurrent renewers: the first dies after its POST and the second never posts the old token", async (t) => {
+    const { env, store, file } = await fixture(t);
+    await store.installLogin(stale);
+    const script = `import { createInstallationModels } from ${JSON.stringify(new URL("./pi.ts", import.meta.url).href)};
+        globalThis.fetch = () => { process.stdout.write("posting\\n"); return new Promise(() => {}); };
+        await createInstallationModels(process.env).models.getAuth("anthropic");`;
+    const first = spawn(process.execPath, ["--input-type=module", "-e", script], {
+        env: { ...env, PATH: process.env.PATH, NODE_NO_WARNINGS: "1" },
+        stdio: ["ignore", "pipe", "ignore"],
+    });
+    const exited = once(first, "exit");
+    t.after(() => first.kill("SIGKILL"));
+    assert.equal(String((await Promise.race([once(first.stdout, "data"), exited]))[0]), "posting\n");
+    // The second renewer waits on the lock while the first holds it through its POST.
+    const second = otherProcess(env, "rotate");
+    await new Promise((done) => setTimeout(done, 300));
+    first.kill("SIGKILL");
+    await exited;
+    assert.deepEqual(await second, {
+        error: "Credential store read failed for anthropic: model_credential_renewal_unconfirmed",
+        posts: 0,
+    });
+    const disk = await onDisk(file);
+    assert.equal(disk.refresh, stale.refresh);
+    assert.equal(disk.renewing?.value, undefined);
+});
 
 void test("corrupt files, loose permissions, links and non-subscription tokens are refused", async (t) => {
     const { store, env, file } = await fixture(t);
@@ -522,7 +705,12 @@ void test("a refresh refused while a DM is open fails the turn and logs only a f
             const urls: string[] = [];
             t.mock.method(globalThis, "fetch", (url: string) => {
                 urls.push(String(url));
-                return Promise.resolve(new Response("fixture-sensitive", { status: 403 }));
+                return Promise.resolve(
+                    Response.json(
+                        { error: { type: "permission_error", message: "fixture-sensitive" } },
+                        { status: 403 },
+                    ),
+                );
             });
             await assert.rejects(
                 conversation.reply("$expired", "hello"),
@@ -579,9 +767,21 @@ void test("the store redacts native refresh errors and keeps only the classified
 
 void test("the refresh boundary returns only fixed errors to the service realm", async (t) => {
     for (const [response, message] of [
-        [() => new Response(`fixture-sensitive ${rotated.refresh}`, { status: 503 }), "anthropic_oauth_refresh_failed"],
+        [
+            () => new Response(`fixture-sensitive ${rotated.refresh}`, { status: 503 }),
+            "anthropic_oauth_refresh_unconfirmed",
+        ],
         [() => new Response(`fixture-sensitive ${rotated.refresh}`), "anthropic_oauth_refresh_unconfirmed"],
-        [() => new Response(`fixture-sensitive ${rotated.refresh}`, { status: 403 }), "anthropic_oauth_forbidden"],
+        [
+            () =>
+                Response.json(
+                    { error: { type: "permission_error", message: `fixture-sensitive ${rotated.refresh}` } },
+                    {
+                        status: 403,
+                    },
+                ),
+            "anthropic_oauth_forbidden",
+        ],
     ] as const) {
         const fetch = t.mock.method(globalThis, "fetch", () => Promise.resolve(response()));
         const error = await refreshServiceAnthropic({ ...stale, type: "oauth" }, AbortSignal.timeout(15_000)).catch(

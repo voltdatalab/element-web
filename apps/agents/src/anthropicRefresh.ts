@@ -25,9 +25,9 @@ export class AnthropicOAuthRejected extends Error {
 }
 
 /**
- * The token endpoint may have accepted the refresh, but its new tokens were not received: the request failed after it
- * could have been sent, the body was lost, or a 200 response could not be decoded. The old refresh token may already
- * be consumed, so it must not be reused or discarded blindly.
+ * The token endpoint may have accepted the refresh, but no usable new credential was received: anything after the POST
+ * may have started other than a durable new credential or a refusal in {@link definitiveRefusal}. The old refresh
+ * token may already be consumed, so it must not be reused or discarded.
  */
 export class AnthropicRefreshUnconfirmed extends Error {
     public constructor() {
@@ -35,10 +35,39 @@ export class AnthropicRefreshUnconfirmed extends Error {
     }
 }
 
-/** Failures before a connection exists prove the request was never sent. */
+/** The refresh POST was proven not to be sent: no request left this process. */
+export class AnthropicRefreshNotSent extends Error {
+    public constructor() {
+        super("anthropic_oauth_refresh_not_sent");
+    }
+}
+
+/** Connection failures before any byte is written prove the request was never sent. */
 const notSent = new Set(["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED"]);
 
-/** Map a token endpoint failure to a fixed reason. Only `invalid_grant` proves the refresh token is dead. */
+function provenNotSent(error: unknown): boolean {
+    const cause = (error as { cause?: { code?: unknown; errors?: unknown } } | undefined)?.cause;
+    if (typeof cause?.code === "string") return notSent.has(cause.code);
+    // Several addresses: every attempt must have been refused before connecting.
+    return (
+        Array.isArray(cause?.errors) &&
+        cause.errors.length > 0 &&
+        cause.errors.every((e: { code?: unknown }) => typeof e?.code === "string" && notSent.has(e.code))
+    );
+}
+
+/** Credentials whose refresh POST has started (or may have), keyed by the object Pi passed to the refresh. */
+const posted = new WeakSet<object>();
+
+/** Whether the refresh of this exact credential object reached the point where a POST may have been sent. */
+export function refreshPostStarted(credential: object): boolean {
+    return posted.has(credential);
+}
+
+/**
+ * Login and replay-safe classification for the operator CLI: a refused authorization code was not exchanged, so its
+ * reasons may include rate limits. Never used to release a renewal.
+ */
 export async function classifyTokenFailure(response: Response): Promise<AnthropicOAuthRejected | undefined> {
     if (response.redirected) return undefined;
     if (response.status === 400 || response.status === 401) {
@@ -52,7 +81,100 @@ export async function classifyTokenFailure(response: Response): Promise<Anthropi
     return undefined;
 }
 
-async function postRefresh(body: string, signal: AbortSignal): Promise<string> {
+/**
+ * The closed list of refresh responses that end a renewal without a new credential. Each was read in full and carries
+ * a well-formed OAuth error object (`error` as a string, or as an object with a string `type`):
+ * - 400 with `invalid_grant`: the refresh token is dead (the login is removed);
+ * - 401: the endpoint refused the client or token without rotating it (the login is kept);
+ * - 403: the account is refused, possibly blocked (the login is kept).
+ * Everything else, including 429, 5xx, other 4xx, redirects and malformed bodies, is unconfirmed.
+ */
+export function definitiveRefusal(status: number, body: unknown): AnthropicOAuthRejected | undefined {
+    if (!body || typeof body !== "object" || Array.isArray(body) || !("error" in body)) return undefined;
+    const error = body.error;
+    const code =
+        typeof error === "string"
+            ? error
+            : error && typeof error === "object" && "type" in error && typeof error.type === "string"
+              ? error.type
+              : undefined;
+    if (!code) return undefined;
+    if (status === 400 && code === "invalid_grant") return new AnthropicOAuthRejected("revoked");
+    if (status === 401) return new AnthropicOAuthRejected("unauthorized");
+    if (status === 403) return new AnthropicOAuthRejected("forbidden");
+    return undefined;
+}
+
+/**
+ * Strictly decode a 200 refresh response, with Pi 1.5.2's expiry margin. Only an absent `refresh_token` keeps the
+ * current one (a non-rotating response); a present but unusable field is unconfirmed.
+ */
+export function decodeRefresh(body: unknown, current: OAuthCredential): OAuthCredential {
+    if (!body || typeof body !== "object" || Array.isArray(body)) throw new AnthropicRefreshUnconfirmed();
+    const fields = body as Record<string, unknown>;
+    const access = fields.access_token;
+    const lifetime = fields.expires_in;
+    if (typeof access !== "string" || !access.startsWith("sk-ant-oat") || /\s/u.test(access))
+        throw new AnthropicRefreshUnconfirmed();
+    if (typeof lifetime !== "number" || !Number.isFinite(lifetime) || lifetime <= 0)
+        throw new AnthropicRefreshUnconfirmed();
+    let refresh = current.refresh;
+    if ("refresh_token" in fields) {
+        const next = fields.refresh_token;
+        if (typeof next !== "string" || !next || /\s/u.test(next)) throw new AnthropicRefreshUnconfirmed();
+        refresh = next;
+    }
+    return { type: "oauth", access, refresh, expires: Math.trunc(Date.now() + lifetime * 1000 - 5 * 60 * 1000) };
+}
+
+/** Pi's native refresh request body, built in a one-shot worker that ends before anything is sent. */
+async function refreshRequest(credential: OAuthCredential, signal: AbortSignal): Promise<string> {
+    const worker = new Worker(new URL("./anthropicRefreshWorker.ts", import.meta.url), {
+        workerData: credential,
+        env: {},
+        execArgv: [],
+    });
+    let fail: () => void = () => {};
+    try {
+        return await new Promise<string>((done, reject) => {
+            fail = () => reject(new AnthropicRefreshNotSent());
+            signal.addEventListener("abort", fail, { once: true });
+            worker.once("error", fail);
+            worker.once("exit", fail);
+            worker.once("message", (message: { kind?: unknown; body?: unknown }) => {
+                if (message?.kind !== "post" || typeof message.body !== "string") return fail();
+                let request: unknown;
+                try {
+                    request = JSON.parse(message.body);
+                } catch {
+                    return fail();
+                }
+                // The body must spend exactly this credential's refresh token.
+                const fields = request as Record<string, unknown> | null;
+                if (fields?.grant_type !== "refresh_token" || fields.refresh_token !== credential.refresh)
+                    return fail();
+                done(message.body);
+            });
+        });
+    } finally {
+        signal.removeEventListener("abort", fail);
+        await worker.terminate();
+    }
+}
+
+/**
+ * Refresh with Pi's native request, sent and decoded by the service. The worker that built the request has ended
+ * before the POST, so no worker event can decide the outcome. Throws {@link AnthropicRefreshNotSent} only when no
+ * request was sent, {@link AnthropicOAuthRejected} for a {@link definitiveRefusal} and
+ * {@link AnthropicRefreshUnconfirmed} for anything else.
+ */
+export async function refreshServiceAnthropic(
+    credential: OAuthCredential,
+    signal: AbortSignal,
+): Promise<OAuthCredential> {
+    if (signal.aborted) throw new AnthropicRefreshNotSent();
+    const body = await refreshRequest(credential, signal);
+    posted.add(credential);
     let response: Response;
     try {
         response = await fetch(ANTHROPIC_TOKEN_URL, {
@@ -63,74 +185,24 @@ async function postRefresh(body: string, signal: AbortSignal): Promise<string> {
             headers: { "Content-Type": "application/json", "Accept": "application/json" },
         });
     } catch (error) {
-        const code = (error as { cause?: { code?: unknown } } | undefined)?.cause?.code;
-        if (typeof code === "string" && notSent.has(code)) throw new Error("anthropic_oauth_refresh_failed");
+        if (provenNotSent(error)) throw new AnthropicRefreshNotSent();
         throw new AnthropicRefreshUnconfirmed();
     }
-    if (response.ok && !response.redirected) {
-        try {
-            return await response.text();
-        } catch {
-            throw new AnthropicRefreshUnconfirmed();
-        }
-    }
-    throw (await classifyTokenFailure(response)) ?? new Error("anthropic_oauth_refresh_failed");
-}
-
-type Message = { kind: "post"; body: string } | { kind: "done"; credential: OAuthCredential } | { kind: "failed" };
-
-/**
- * Run Pi's native Anthropic refresh in its own JS realm, without replacing the server's fetch. A response without a
- * new refresh token keeps the current one; Pi 1.5.2 would otherwise store `undefined`.
- */
-export async function refreshServiceAnthropic(
-    credential: OAuthCredential,
-    signal: AbortSignal,
-): Promise<OAuthCredential> {
-    signal.throwIfAborted();
-    const worker = new Worker(new URL("./anthropicRefreshWorker.ts", import.meta.url), {
-        workerData: credential,
-        env: {},
-        execArgv: [],
-    });
-    const failed = (): Error => new Error("anthropic_oauth_refresh_failed");
-    let cancel: () => void = () => {};
+    let text: string;
     try {
-        const next = await new Promise<OAuthCredential>((done, reject) => {
-            // After a 200 body reached the worker, a failure means the tokens were issued but lost.
-            let answered = false;
-            cancel = () => reject(answered ? new AnthropicRefreshUnconfirmed() : failed());
-            signal.addEventListener("abort", cancel, { once: true });
-            worker.once("error", cancel);
-            worker.once("exit", cancel);
-            let requested = false;
-            worker.on("message", (message: Message) => {
-                if (message.kind === "done" && requested) return done(message.credential);
-                if (message.kind !== "post" || requested) return cancel();
-                requested = true;
-                // The POST and response body use Pi's deadline. Once read, do not discard
-                // already-rotated tokens if the timer expires during worker decoding.
-                signal.removeEventListener("abort", cancel);
-                void postRefresh(message.body, signal)
-                    .then((body) => {
-                        answered = true;
-                        worker.postMessage(body);
-                    })
-                    .catch((error: unknown) =>
-                        reject(
-                            error instanceof AnthropicOAuthRejected || error instanceof AnthropicRefreshUnconfirmed
-                                ? error
-                                : failed(),
-                        ),
-                    );
-            });
-        });
-        return {
-            ...next,
-            refresh: typeof next.refresh === "string" && next.refresh ? next.refresh : credential.refresh,
-        };
-    } finally {
-        signal.removeEventListener("abort", cancel);
-        await worker.terminate();
+        text = await response.text();
+    } catch {
+        throw new AnthropicRefreshUnconfirmed();
     }
+    let parsed: unknown;
+    try {
+        parsed = JSON.parse(text);
+    } catch {
+        throw new AnthropicRefreshUnconfirmed();
+    }
+    if (response.status === 200 && !response.redirected) return decodeRefresh(parsed, credential);
+    throw (
+        (response.redirected ? undefined : definitiveRefusal(response.status, parsed)) ??
+        new AnthropicRefreshUnconfirmed()
+    );
 }
