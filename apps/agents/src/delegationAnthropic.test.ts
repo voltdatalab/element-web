@@ -6,6 +6,7 @@ Please see LICENSE in the repository root for full details.
 */
 
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -171,6 +172,30 @@ void test("delegation with Anthropic through the proxy: Opus parent, Sonnet chil
             return client as unknown as AgentMatrixClient;
         }
     }
+    // When the child opens, keep a copy of the state at its reservation (before any child work).
+    const reserved = path.join(dir, "reserved");
+    const open = PiConversation.open.bind(PiConversation);
+    t.mock.method(PiConversation, "open", (...args: Parameters<typeof PiConversation.open>) => {
+        if (args[9] && !existsSync(reserved)) {
+            mkdirSync(path.join(reserved, agent.id), { recursive: true });
+            store.database.prepare("VACUUM INTO ?").run(path.join(reserved, "agents.sqlite"));
+            const parent = new DatabaseSync(path.join(dir, agent.id, "pi-anthropic.sqlite"), { readOnly: true });
+            try {
+                parent.prepare("VACUUM INTO ?").run(path.join(reserved, agent.id, "pi-anthropic.sqlite"));
+            } finally {
+                parent.close();
+            }
+        }
+        return open(...args);
+    });
+    const config = {
+        model: PARENT_MODEL,
+        modelTiers: { hard: CHILD_MODEL, simple: CHILD_MODEL, search: CHILD_MODEL, orchestrator: PARENT_MODEL },
+        homeserver: "https://invalid.test",
+        serverName: "test",
+        adminToken: "",
+        delegation: new Map([[agent.id, factory]]),
+    };
     const manager = new Manager(
         {
             model: PARENT_MODEL,
@@ -231,6 +256,28 @@ void test("delegation with Anthropic through the proxy: Opus parent, Sonnet chil
     } finally {
         pi.close();
     }
+    // Recovery of the copy taken at reservation proves the parent from its Anthropic file and runs the child once.
+    const calls = seen.length;
+    for (let replay = 0; replay < 2; replay++) {
+        const copy = new AgentStore(path.join(reserved, "agents.sqlite"));
+        const again = new Manager({ ...config, stateDir: reserved }, copy);
+        try {
+            client.removeAllListeners();
+            const recovered = await again.recover(agent);
+            await again.drain(agent, recovered);
+        } finally {
+            await again.close();
+            copy.close();
+        }
+    }
+    assert.deepEqual(
+        seen.slice(calls).map((call) => call.model),
+        [CHILD_MODEL],
+    );
+    assert.deepEqual(
+        recoveryCounts(reserved).filter((row) => row.scope === "child"),
+        [],
+    );
 });
 
 /** An idle Pi file with one answered turn. */
@@ -442,4 +489,72 @@ void test("delegation opens under Anthropic in both modes and stays refused for 
     assert.equal(childConversationFileName("0123abcd", "pi-anthropic.sqlite"), "child-0123abcd-anthropic.sqlite");
     assert.throws(() => childConversationFileName("0123abcd", "other.sqlite"), { message: "unsafe_pi_path" });
     assert.throws(() => childConversationFileName("../x", "pi.sqlite"), { message: "invalid_child_id" });
+});
+
+void test("startup: Anthropic delegation and tiers are accepted, bad tiers and pending children of another provider are refused", async (t) => {
+    const dir = mkdtempSync(path.join(tmpdir(), "anthropic-start-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const stateDir = path.join(dir, "state");
+    mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    const store = new AgentStore(path.join(stateDir, "agents.sqlite"));
+    const agent = store.create("@owner:test", "key", "Agent", "");
+    const factory = await loadFactory(path.join(import.meta.dirname, "factories"), "principal");
+    store.close();
+    const stub =
+        "import { Server } from 'node:http'; Server.prototype.listen=function(port,host){console.log('LISTEN',port,host);throw Error('offline_stop')};";
+    const start = (env: NodeJS.ProcessEnv): { listened: boolean; stderr: string } => {
+        const run = spawnSync(
+            process.execPath,
+            [
+                "--import",
+                "data:text/javascript," + encodeURIComponent(stub),
+                path.join(import.meta.dirname, "server.ts"),
+            ],
+            {
+                encoding: "utf8",
+                env: {
+                    PATH: process.env.PATH,
+                    TMPDIR: tmpdir(),
+                    HOME: dir,
+                    ELEMENT_AGENTS_STATE_DIR: stateDir,
+                    ELEMENT_AGENTS_ALLOWED_USERS: "@owner:test",
+                    MATRIX_ADMIN_TOKEN: "fixture",
+                    MATRIX_SERVER_NAME: "test",
+                    MATRIX_HOMESERVER: "https://invalid.test",
+                    PI_MODEL: PARENT_MODEL,
+                    PI_PROVIDER: "anthropic",
+                    PI_ANTHROPIC_AUTH: "proxy",
+                    ANTHROPIC_PROXY_URL: "http://anthropic-proxy:8788",
+                    ANTHROPIC_PROXY_KEY: PROXY_KEY,
+                    ELEMENT_AGENTS_DELEGATION: "1",
+                    ELEMENT_AGENTS_FACTORY_BINDINGS: JSON.stringify({ [agent.id]: "principal" }),
+                    ...env,
+                },
+            },
+        );
+        return { listened: run.stdout.includes("LISTEN"), stderr: run.stderr };
+    };
+    const tiers = JSON.stringify({
+        hard: CHILD_MODEL,
+        simple: CHILD_MODEL,
+        search: CHILD_MODEL,
+        orchestrator: PARENT_MODEL,
+    });
+    assert.equal(start({ PI_MODEL_TIERS: tiers }).listened, true);
+    assert.equal(start({ PI_ANTHROPIC_AUTH: "api_key", ANTHROPIC_API_KEY: "sk-ant-api03-test-only" }).listened, true);
+    const malformed = start({ PI_MODEL_TIERS: '{"fast":"x"}' });
+    assert.equal(malformed.listened, false);
+    assert.match(malformed.stderr, /model_tiers_invalid/);
+    const foreign = start({ PI_MODEL_TIERS: JSON.stringify({ hard: "gpt-6.1-sol" }) });
+    assert.equal(foreign.listened, false);
+    assert.match(foreign.stderr, /model_not_supported/);
+    assert.equal(start({ PI_PROVIDER: "openai", OPENAI_API_KEY: "unused", PI_MODEL: "gpt-6.1-sol" }).listened, false);
+    // A child still awaiting the owner from a Codex turn keeps Anthropic delegation from starting.
+    const pending = new AgentStore(path.join(stateDir, "agents.sqlite"));
+    reserve(pending, agent.id, "eeeeeeee", "pi.sqlite", "awaiting_owner", factory.hash, "reserved");
+    pending.close();
+    const refused = start({});
+    assert.equal(refused.listened, false);
+    assert.match(refused.stderr, /delegation_provider_drain_required/);
+    assert.equal(start({ ELEMENT_AGENTS_DELEGATION: "0", ELEMENT_AGENTS_FACTORY_BINDINGS: "" }).listened, false);
 });
