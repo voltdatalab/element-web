@@ -180,6 +180,7 @@ export class ServiceAnthropicCredentials implements CredentialStore {
         assertNoLinks(this.file);
         const volume = await open(this.volume, directoryFlags);
         const at = new Bound(volume, path.basename(this.directory), path.basename(this.file));
+        let result: T;
         try {
             await this.verifyVolume(volume);
             // flock(1) locks the inherited open file description; the kernel releases it even on process death.
@@ -195,11 +196,14 @@ export class ServiceAnthropicCredentials implements CredentialStore {
             options?.signal?.throwIfAborted();
             // Again after waiting for the lock; from here on only the held descriptors are used.
             await this.verifyVolume(volume);
-            return await action(at);
-        } finally {
-            await at.close();
-            await volume.close();
+            result = await action(at);
+        } catch (error) {
+            // The operation's own error wins over a failure to close.
+            await release(at, volume).catch(() => undefined);
+            throw error;
         }
+        await release(at, volume);
+        return result;
     }
 
     private async load(at: Bound): Promise<StoredRecord | undefined> {
@@ -384,6 +388,15 @@ export class ServiceAnthropicCredentials implements CredentialStore {
         await this.locked(async (at) => {
             if (await this.load(at)) await this.remove(at);
         }, options);
+    }
+}
+
+/** Close the store directory, then always the volume, which holds the lock, even if the first close fails. */
+async function release(at: Bound, volume: FileHandle): Promise<void> {
+    try {
+        await at.close();
+    } finally {
+        await volume.close();
     }
 }
 

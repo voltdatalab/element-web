@@ -1035,3 +1035,29 @@ void test("a volume swapped right after the lock check cannot make two operation
     assert.equal(new Set(sent).size, sent.length);
     assert.deepEqual([...sent].sort(), [otherLogin.refresh, stale.refresh].sort());
 });
+
+void test("a failed close of the store directory still releases the lock and keeps the operation's error", async (t) => {
+    const { store, volume, file } = await fixture(t);
+    await store.installLogin({ ...stale, expires: Date.now() + 3_600_000 });
+    const proto = ServiceAnthropicCredentials.prototype as unknown as {
+        load: (at: { close: () => Promise<void> }) => Promise<unknown>;
+    };
+    const load = proto.load;
+    // Close the held store directory for real, then report EIO, on every operation.
+    t.mock.method(proto, "load", async function (this: unknown, at: { close: () => Promise<void> }) {
+        const close = at.close.bind(at);
+        at.close = async () => {
+            await close();
+            throw Object.assign(new Error("fixture-sensitive"), { code: "EIO" });
+        };
+        return load.call(this, at);
+    });
+    const unlocked = () => spawnSync("/usr/bin/flock", ["-xn", volume, "true"]).status === 0;
+    // Only the close failed: its error surfaces, and the lock is free right away.
+    await assert.rejects(store.read(id), { code: "EIO" });
+    assert.ok(unlocked());
+    // The operation failed too: its own error wins, and the lock is still free.
+    await writeFile(file, JSON.stringify({ state: "renewing", from: fingerprint(stale.refresh), since: 1 }));
+    await assert.rejects(store.read(id), { message: "model_credential_renewal_unconfirmed" });
+    assert.ok(unlocked());
+});
