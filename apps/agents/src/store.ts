@@ -75,6 +75,10 @@ export class AgentStore {
             CREATE TABLE IF NOT EXISTS room_ignored_events (
                 agent_id TEXT NOT NULL, event_id TEXT NOT NULL, PRIMARY KEY(agent_id,event_id)
             );
+            CREATE TABLE IF NOT EXISTS turn_pi_files (
+                agent_id TEXT NOT NULL, event_id TEXT NOT NULL,
+                file TEXT NOT NULL CHECK(file IN ('pi.sqlite','pi-anthropic.sqlite')), PRIMARY KEY(agent_id,event_id)
+            );
             CREATE TABLE IF NOT EXISTS room_turns (
                 agent_id TEXT NOT NULL, event_id TEXT NOT NULL, room_id TEXT NOT NULL,
                 revision INTEGER NOT NULL, sender TEXT NOT NULL, body TEXT NOT NULL, answer TEXT,
@@ -242,10 +246,13 @@ export class AgentStore {
             .run(eventId, agent.id, body);
     }
 
-    public interruptedMessages(agentId: string): { event_id: string; body: string }[] {
+    /** Reserved DM turns without a result, with the Pi file that ran them (`pi.sqlite` before files were recorded). */
+    public interruptedMessages(agentId: string): { event_id: string; body: string; pi_file: string }[] {
         return this.database
-            .prepare("SELECT event_id,body FROM messages WHERE agent_id=? AND delivered=-2 AND answer IS NULL")
-            .all(agentId) as { event_id: string; body: string }[];
+            .prepare(`SELECT m.event_id,m.body,coalesce(p.file,'pi.sqlite') AS pi_file FROM messages m
+                LEFT JOIN turn_pi_files p ON p.agent_id=m.agent_id AND p.event_id=m.event_id
+                WHERE m.agent_id=? AND m.delivered=-2 AND m.answer IS NULL`)
+            .all(agentId) as { event_id: string; body: string; pi_file: string }[];
     }
 
     public pending(
@@ -263,13 +270,25 @@ export class AgentStore {
         }[];
     }
 
-    /** Claim before any model or tool can run; only this caller can finish the turn. */
-    public beginExecution(eventId: string): boolean {
-        return (
+    /**
+     * Claim before any model or tool can run; only this caller can finish the turn. The claim records which Pi file
+     * runs it, so recovery reads that file even after a provider switch.
+     */
+    public beginExecution(eventId: string, piFile = "pi.sqlite"): boolean {
+        return this.savepoint(() => {
+            if (
+                this.database
+                    .prepare("UPDATE messages SET delivered=-2 WHERE event_id=? AND delivered=0 AND answer IS NULL")
+                    .run(eventId).changes !== 1
+            )
+                return false;
             this.database
-                .prepare("UPDATE messages SET delivered=-2 WHERE event_id=? AND delivered=0 AND answer IS NULL")
-                .run(eventId).changes === 1
-        );
+                .prepare(
+                    "INSERT OR REPLACE INTO turn_pi_files SELECT agent_id,event_id,? FROM messages WHERE event_id=?",
+                )
+                .run(piFile, eventId);
+            return true;
+        });
     }
 
     /** A lost receipt must never cause another Matrix request, even in the same process. */
@@ -524,19 +543,29 @@ export class AgentStore {
     public roomTurns(grant: RoomGrant, state: "pending" | "execution_lost" = "pending"): RoomTurn[] {
         return this.database
             .prepare(
-                "SELECT * FROM room_turns WHERE agent_id=? AND room_id=? AND revision=? AND state=? ORDER BY answer IS NULL, rowid",
+                `SELECT t.*,coalesce(p.file,'pi.sqlite') AS pi_file FROM room_turns t
+                LEFT JOIN turn_pi_files p ON p.agent_id=t.agent_id AND p.event_id=t.event_id
+                WHERE t.agent_id=? AND t.room_id=? AND t.revision=? AND t.state=? ORDER BY t.answer IS NULL, t.rowid`,
             )
             .all(grant.agent_id, grant.room_id, grant.revision, state) as unknown as RoomTurn[];
     }
 
-    public beginRoomExecution(turn: RoomTurn): boolean {
-        return (
+    /** As in the DM, the claim records which Pi file of the revision runs the turn. */
+    public beginRoomExecution(turn: RoomTurn, piFile = "pi.sqlite"): boolean {
+        return this.savepoint(() => {
+            if (
+                this.database
+                    .prepare(
+                        "UPDATE room_turns SET state='executing' WHERE agent_id=? AND event_id=? AND state='pending' AND answer IS NULL",
+                    )
+                    .run(turn.agent_id, turn.event_id).changes !== 1
+            )
+                return false;
             this.database
-                .prepare(
-                    "UPDATE room_turns SET state='executing' WHERE agent_id=? AND event_id=? AND state='pending' AND answer IS NULL",
-                )
-                .run(turn.agent_id, turn.event_id).changes === 1
-        );
+                .prepare("INSERT OR REPLACE INTO turn_pi_files VALUES (?,?,?)")
+                .run(turn.agent_id, turn.event_id, piFile);
+            return true;
+        });
     }
 
     public roomAnswer(turn: RoomTurn, answer: string): void {
@@ -868,6 +897,19 @@ export class AgentStore {
                 .run(eventId, agentId, reply.body, reply.answer);
             return previous === undefined ? { outcome } : { outcome, previous };
         });
+    }
+
+    /** Atomic on its own and inside a caller's transaction, unlike BEGIN. */
+    private savepoint<T>(work: () => T): T {
+        this.database.exec("SAVEPOINT claim");
+        try {
+            const result = work();
+            this.database.exec("RELEASE claim");
+            return result;
+        } catch (error) {
+            this.database.exec("ROLLBACK TO claim; RELEASE claim");
+            throw error;
+        }
     }
 
     private transaction<T>(work: () => T): T {

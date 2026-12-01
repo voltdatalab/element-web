@@ -11,7 +11,14 @@ import path from "node:path";
 import type { MatrixClient } from "matrix-bot-sdk";
 import type { Agent, AgentStore } from "./store.ts";
 import { ConversationUsage } from "./conversationUsage.ts";
-import { finalPiAnswer, PiConversation } from "./pi.ts";
+import { roomRevisionFolder, roomTurnPrompt } from "./roomTurnFiles.ts";
+import {
+    conversationFile,
+    conversationFileName,
+    finalPiAnswer,
+    PiConversation,
+    recordedConversationFile,
+} from "./pi.ts";
 import { isDecisionEdit, looksLikeDecision, type DelegationCommands } from "./DelegationCommands.ts";
 import type {
     RoomGrant,
@@ -328,16 +335,11 @@ export class RoomSharing {
     }
 
     private piFile(grant: RoomGrant): string {
-        return path.join(
-            this.folder,
-            createHash("sha256").update(grant.room_id).digest("hex"),
-            String(grant.revision),
-            "pi.sqlite",
-        );
+        return conversationFile(roomRevisionFolder(this.folder, grant.room_id, grant.revision));
     }
 
     private prompt(message: RoomTurn): string {
-        return `Solicitante Matrix: ${message.sender}\nMensagem na sala autorizada:\n${message.body}`;
+        return roomTurnPrompt(message);
     }
 
     private async conversation(grant: RoomGrant): Promise<SharedConversation> {
@@ -362,7 +364,11 @@ export class RoomSharing {
         if (!this.reconciled.has(key)) {
             for (const message of this.store.roomTurns(grant, "execution_lost")) {
                 await this.authorize(grant);
-                const answer = finalPiAnswer(this.piFile(grant), message.event_id, this.prompt(message));
+                const answer = finalPiAnswer(
+                    recordedConversationFile(path.dirname(this.piFile(grant)), message.pi_file ?? "pi.sqlite"),
+                    message.event_id,
+                    this.prompt(message),
+                );
                 if (answer !== undefined) this.store.roomAnswer(message, answer);
             }
             this.reconciled.add(key);
@@ -373,7 +379,7 @@ export class RoomSharing {
             if (answer === null) {
                 const conversation = await this.conversation(grant);
                 await this.authorize(grant);
-                if (!this.store.beginRoomExecution(message)) continue;
+                if (!this.store.beginRoomExecution(message, conversationFileName())) continue;
                 try {
                     answer = await conversation.reply(message.event_id, this.prompt(message));
                 } catch (error) {

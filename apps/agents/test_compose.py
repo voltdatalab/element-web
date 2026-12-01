@@ -76,6 +76,21 @@ class ComposeTests(unittest.TestCase):
                 config = configuration(environment)
                 self.assertEqual(config['services']['agents']['environment']['ELEMENT_AGENTS_ALLOWED_USERS'], expected)
 
+    def test_anthropic_settings_are_forwarded_with_the_service_defaults(self):
+        environment = configuration()['services']['agents']['environment']
+        self.assertEqual(environment['PI_ANTHROPIC_AUTH'], 'api_key')
+        self.assertEqual(environment['PI_ANTHROPIC_OAUTH_FILE'], '/data/anthropic-service/oauth.json')
+        self.assertEqual(environment['ANTHROPIC_API_KEY'], '')
+        explicit = {
+            'PI_ANTHROPIC_AUTH': 'oauth',
+            'PI_ANTHROPIC_OAUTH_FILE': '/data/anthropic-lab/oauth.json',
+            'ANTHROPIC_API_KEY': 'sk-ant-api03-compose-fixture',
+        }
+        environment = configuration(explicit)['services']['agents']['environment']
+        for key, value in explicit.items():
+            with self.subTest(key=key):
+                self.assertEqual(environment[key], value)
+
 
 if __name__ == '__main__':
     unittest.main()
