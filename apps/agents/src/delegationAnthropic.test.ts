@@ -541,6 +541,8 @@ void test("startup: Anthropic delegation and tiers are accepted, bad tiers and p
         orchestrator: PARENT_MODEL,
     });
     assert.equal(start({ PI_MODEL_TIERS: tiers }).listened, true);
+    // Under Anthropic the Codex store is never touched, even with a Codex path it would refuse.
+    assert.equal(start({ PI_CODEX_OAUTH_FILE: "relative/oauth.json" }).listened, true);
     assert.equal(start({ PI_ANTHROPIC_AUTH: "api_key", ANTHROPIC_API_KEY: "sk-ant-api03-test-only" }).listened, true);
     const malformed = start({ PI_MODEL_TIERS: '{"fast":"x"}' });
     assert.equal(malformed.listened, false);
