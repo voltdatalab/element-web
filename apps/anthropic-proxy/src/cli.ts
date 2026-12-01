@@ -23,7 +23,7 @@ function log(entry: LogEntry): void {
 
 async function serve(env: NodeJS.ProcessEnv): Promise<void> {
     const config = loadConfig(env);
-    const running = await startProxy(config, { upstream: fetch, tokenTransport: fetch, log });
+    const running = await startProxy(config, { upstream: fetch, log });
     for (const signal of ["SIGTERM", "SIGINT"] as const) process.once(signal, () => void running.close());
 }
 

@@ -16,7 +16,7 @@ import { CredentialFile } from "./CredentialFile.ts";
 import { LoginRefused, runLogin } from "./login.ts";
 import { startProxy, type RunningProxy } from "./service.ts";
 import { StoreLock } from "./StoreLock.ts";
-import { ACCESS, active, deferred, hasFlock, tempDir } from "./testSupport.ts";
+import { ACCESS, active, deferred, hasFlock, NEW_ACCESS, NEW_REFRESH, tempDir } from "./testSupport.ts";
 
 // The lock is flock(2) through /usr/bin/flock, as in the proxy image; macOS has neither.
 // A broken lock must fail these tests, never hang them: every test has a timeout and closes what it opened.
@@ -124,3 +124,80 @@ void test("serve and login exclude each other on the same volume", linuxOnly, as
     // Nothing was written by the refused or aborted logins.
     assert.equal(JSON.parse(readFileSync(config.credentialFile, "utf8")).access, ACCESS);
 });
+
+void test(
+    "closing the proxy keeps the lock until the refresh in flight is written; a login never loses its tokens",
+    linuxOnly,
+    async (t) => {
+        const dir = tempDir(t);
+        const config = loadConfig({
+            ANTHROPIC_PROXY_KEY: KEY,
+            ANTHROPIC_PROXY_CREDENTIAL_FILE: path.join(dir, "credential.json"),
+            HOST: "127.0.0.1",
+            PORT: "1",
+        });
+        config.port = 0;
+        const file = new CredentialFile(config.credentialFile);
+        await file.write(active({ expires: Date.now() - 1 }), null);
+        const release = deferred();
+        const refreshing = deferred();
+        const proxy = await startProxy(config, {
+            upstream: (async () => Response.json({ type: "message", content: [] })) as typeof fetch,
+            log: () => {},
+            refresh: async () => {
+                refreshing.resolve();
+                await release.promise;
+                return {
+                    kind: "ok",
+                    tokens: { access: NEW_ACCESS, refresh: NEW_REFRESH, expires: Date.now() + 3_600_000 },
+                };
+            },
+        });
+        t.after(() => {
+            release.resolve();
+            return proxy.close();
+        });
+        // A request starts the refresh, then the proxy is told to stop.
+        void fetch(`http://127.0.0.1:${proxy.port}/v1/messages`, {
+            method: "POST",
+            headers: { "x-api-key": KEY, "content-type": "application/json" },
+            body: JSON.stringify({ model: "claude-sonnet-4-6", max_tokens: 1, messages: [] }),
+        }).catch(() => undefined);
+        await refreshing.promise;
+        let closed = false;
+        const closing = proxy.close().then(() => (closed = true));
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        assert.equal(closed, false);
+        // A login now is refused: the refresh outcome has not been written yet.
+        const LOGIN_ACCESS = "sk-ant-oat01-fixture-login-access-FFFFFFFFFFFFFFFFFF";
+        const loginWith = (): Promise<void> => {
+            let printed = "";
+            return runLogin({
+                file,
+                lock: () => StoreLock.acquire(dir),
+                replace: true,
+                privateTty: true,
+                write: (text) => (printed += text),
+                readCode: async () => {
+                    const url = printed.split("\n").find((line) => line.startsWith("https://"))!;
+                    return `code#${new URL(url).searchParams.get("state")}`;
+                },
+                transport: (async () =>
+                    Response.json({
+                        access_token: LOGIN_ACCESS,
+                        refresh_token: NEW_REFRESH,
+                        expires_in: 28_800,
+                    })) as typeof fetch,
+                signal: AbortSignal.timeout(5000),
+            });
+        };
+        await assert.rejects(loginWith(), (error) => error instanceof LoginRefused && error.message === "store_locked");
+        release.resolve();
+        await closing;
+        assert.equal(JSON.parse(readFileSync(config.credentialFile, "utf8")).access, NEW_ACCESS);
+        // Now the login gets the lock, and its write is the last one: nothing of the proxy follows it.
+        await loginWith();
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        assert.equal(JSON.parse(readFileSync(config.credentialFile, "utf8")).access, LOGIN_ACCESS);
+    },
+);

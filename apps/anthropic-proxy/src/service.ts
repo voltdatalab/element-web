@@ -9,10 +9,10 @@ import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
 
-import { refreshTokens } from "./anthropicOAuth.ts";
+import { ANTHROPIC_TOKEN_TARGET, refreshTokens, type TokenTarget } from "./anthropicOAuth.ts";
 import type { ProxyConfig } from "./config.ts";
 import { CredentialFile } from "./CredentialFile.ts";
-import { CredentialManager } from "./CredentialManager.ts";
+import { CredentialManager, type Refresh } from "./CredentialManager.ts";
 import { createProxyServer, type LogEntry } from "./server.ts";
 import { StoreLock } from "./StoreLock.ts";
 
@@ -25,17 +25,26 @@ export interface RunningProxy {
 
 /**
  * Start `serve`: take the store lock (refusing with `store_locked` if a login or another proxy holds it), load the
- * credential and listen. The lock is held until {@link RunningProxy.close} or process exit.
+ * credential and listen. The lock is held until {@link RunningProxy.close} has waited for any refresh in flight and
+ * the write of its outcome, or until the process exits.
  */
 export async function startProxy(
     config: ProxyConfig,
-    deps: { upstream: typeof fetch; tokenTransport: typeof fetch; log: (entry: LogEntry) => void },
+    deps: {
+        upstream: typeof fetch;
+        log: (entry: LogEntry) => void;
+        /** Where refreshes go (default: Anthropic), or a replacement refresh for tests. */
+        tokenTarget?: TokenTarget;
+        refresh?: Refresh;
+    },
 ): Promise<RunningProxy> {
     const lock = await StoreLock.acquire(path.dirname(config.credentialFile));
     try {
         const credentials = new CredentialManager({
             file: new CredentialFile(config.credentialFile),
-            refresh: (refresh, signal) => refreshTokens(refresh, deps.tokenTransport, signal),
+            refresh:
+                deps.refresh ??
+                ((refresh, signal) => refreshTokens(refresh, deps.tokenTarget ?? ANTHROPIC_TOKEN_TARGET, signal)),
             log: (code) => deps.log({ event: "credential", code }),
         });
         await credentials.load();
@@ -55,6 +64,8 @@ export async function startProxy(
                     server.close(() => resolve());
                     server.closeAllConnections();
                 });
+                // The lock is the only thing keeping a login out: hold it until no write can follow.
+                await credentials.shutdown();
                 await lock.release();
             },
         };

@@ -19,7 +19,9 @@ export type CredentialFailure =
     /** Another writer changed the credential file while the proxy runs; restart the proxy to load it. */
     | "credential_changed"
     /** The file could not be read or is not a valid private record. */
-    | "credential_unreadable";
+    | "credential_unreadable"
+    /** The proxy is shutting down: no new refresh starts. */
+    | "shutting_down";
 
 export class CredentialUnavailable extends Error {
     public readonly code: CredentialFailure;
@@ -34,7 +36,7 @@ type State =
     /** `stamp` undefined: a write failed and what is on disk is unknown (never the spent refresh token). */
     | { kind: "active"; credential: ActiveCredential; stamp: Stamp | undefined }
     | { kind: "login_required"; reason: LoginRequiredReason | "missing" }
-    | { kind: "failed"; code: Exclude<CredentialFailure, "login_required" | "refresh_unavailable"> };
+    | { kind: "failed"; code: Exclude<CredentialFailure, "login_required" | "refresh_unavailable" | "shutting_down"> };
 
 /** Send one refresh request with `refresh`. */
 export type Refresh = (refresh: string, signal: AbortSignal) => Promise<RefreshOutcome>;
@@ -63,6 +65,7 @@ export class CredentialManager {
     private readonly refreshTimeoutMs: number;
     private state: State = { kind: "failed", code: "credential_unreadable" };
     private refreshing?: Promise<string>;
+    private closing = false;
 
     public constructor(options: CredentialManagerOptions) {
         this.file = options.file;
@@ -104,10 +107,20 @@ export class CredentialManager {
         if (state.kind === "login_required") throw new CredentialUnavailable("login_required");
         if (state.kind === "failed") throw new CredentialUnavailable(state.code);
         if (this.now() < state.credential.expires) return state.credential.access;
+        if (this.closing && !this.refreshing) throw new CredentialUnavailable("shutting_down");
         this.refreshing ??= this.renew(state).finally(() => {
             this.refreshing = undefined;
         });
         return this.refreshing;
+    }
+
+    /**
+     * Stop starting refreshes and wait for the one in flight, including the write of its outcome. Only then may the
+     * store lock be released: a login taking it earlier could be overwritten by that write.
+     */
+    public async shutdown(): Promise<void> {
+        this.closing = true;
+        while (this.refreshing) await this.refreshing.catch(() => undefined);
     }
 
     /**
