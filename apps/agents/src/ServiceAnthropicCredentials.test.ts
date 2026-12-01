@@ -842,8 +842,16 @@ void test("a volume directory swapped while waiting for the lock is refused afte
     const { volume, store, file } = await fixture(t);
     await store.installLogin({ ...stale, expires: Date.now() + 3_600_000 });
     // Hold the lock from another process until the store is waiting for it.
-    const holder = spawn("/usr/bin/flock", ["-x", volume, "sleep", "30"], { stdio: "ignore" });
-    t.after(() => holder.kill("SIGKILL"));
+    // `-o` keeps the lock in flock itself, not in its child, so killing the group releases it.
+    const holder = spawn("/usr/bin/flock", ["-o", "-x", volume, "sleep", "30"], { stdio: "ignore", detached: true });
+    const release = () => {
+        try {
+            process.kill(-holder.pid!, "SIGKILL");
+        } catch {
+            // Already gone.
+        }
+    };
+    t.after(release);
     for (let i = 0; spawnSync("/usr/bin/flock", ["-xn", volume, "true"]).status !== 1; i++) {
         assert.ok(i < 200, "holder_never_locked");
         await new Promise((done) => setTimeout(done, 25));
@@ -855,7 +863,7 @@ void test("a volume directory swapped while waiting for the lock is refused afte
     t.after(() => rm(moved, { recursive: true, force: true }));
     await rename(volume, moved);
     await mkdir(volume, { mode: 0o700 });
-    holder.kill("SIGKILL");
+    release();
     const result = await reading;
     assert.ok(result instanceof Error && result.message === "model_credential_path_invalid");
     assert.ok((await stat(path.join(moved, "anthropic-service", "oauth.json"))).isFile());
