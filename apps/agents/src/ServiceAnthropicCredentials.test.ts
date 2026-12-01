@@ -315,6 +315,7 @@ for (const [name, response, outcome, message] of outcomes) {
 /** Writes of the store, for injecting volume failures in this process only. */
 const storeIo = ServiceAnthropicCredentials.prototype as unknown as {
     write: (record: { state: string }) => Promise<void>;
+    syncDirectory: () => Promise<void>;
 };
 
 void test("if the renewing record cannot be written, nothing is posted and the login stays active", async (t) => {
@@ -348,7 +349,7 @@ void test("a new credential that cannot be written is never handed out and the r
         return write.call(this, record);
     });
     await assert.rejects(createInstallationModels(env).models.getAuth(id), (error) =>
-        redacted(error, "model_credential_persist_failed"),
+        redacted(error, "model_credential_renewal_unconfirmed"),
     );
     io.mock.restore();
     assert.equal(onDisk(file)?.state, "renewing");
@@ -811,5 +812,27 @@ void test("a request that could not be prepared was never sent: the login stays 
     assert.deepEqual(onDisk(file), installed);
     // The next use sends the same, still unspent, token once.
     assert.equal((await createInstallationModels(env).models.getAuth(id))?.auth.apiKey, rotated.access);
+    assert.equal(fetch.mock.callCount(), 1);
+});
+
+void test("a failed directory sync after the new record's rename puts renewing back before the lock is released", async (t) => {
+    const { env, store, file } = await fixture(t);
+    await store.installLogin(stale);
+    const fetch = t.mock.method(globalThis, "fetch", () => Promise.resolve(tokenBody()));
+    const sync = storeIo.syncDirectory;
+    // Syncs: after `renewing`, then after the new `active` record (failing), then after the rollback.
+    let syncs = 0;
+    const io = t.mock.method(storeIo, "syncDirectory", async function (this: unknown) {
+        if (++syncs === 2) throw new Error("fixture-sensitive EIO");
+        return sync.call(this);
+    });
+    await assert.rejects(createInstallationModels(env).models.getAuth(id), (error) =>
+        redacted(error, "model_credential_renewal_unconfirmed"),
+    );
+    io.mock.restore();
+    assert.equal(syncs, 3);
+    assert.deepEqual(Object.keys(onDisk(file)!).sort(), ["from", "since", "state"]);
+    assert.equal(onDisk(file)?.state, "renewing");
+    assert.deepEqual(await otherProcess(env, "rotate"), { error: unconfirmedRead, posts: 0 });
     assert.equal(fetch.mock.callCount(), 1);
 });

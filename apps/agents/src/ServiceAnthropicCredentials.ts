@@ -225,26 +225,37 @@ export class ServiceAnthropicCredentials implements CredentialStore {
         }
     }
 
+    /** Write a record next to the store file, synced, ready to replace it. */
+    private async stage(record: StoredRecord): Promise<string> {
+        const tmp = `${this.file}.${randomUUID()}.tmp`;
+        const file = await open(tmp, "wx", 0o600);
+        try {
+            await file.writeFile(JSON.stringify(record));
+            await file.sync();
+        } catch (error) {
+            await unlink(tmp).catch(() => undefined);
+            throw error;
+        } finally {
+            await file.close();
+        }
+        return tmp;
+    }
+
+    /** Replace the record with a staged one; returns only after the directory entry is synced. */
+    private async commit(tmp: string): Promise<void> {
+        try {
+            assertNoLinks(this.file);
+            await rename(tmp, this.file);
+        } catch (error) {
+            await unlink(tmp).catch(() => undefined);
+            throw error;
+        }
+        await this.syncDirectory();
+    }
+
     /** Replace the record atomically; returns only after the file and its directory entry are synced. */
     private async write(record: StoredRecord): Promise<void> {
-        assertNoLinks(this.file);
-        const tmp = `${this.file}.${randomUUID()}.tmp`;
-        let created = false;
-        try {
-            const file = await open(tmp, "wx", 0o600);
-            created = true;
-            try {
-                await file.writeFile(JSON.stringify(record));
-                await file.sync();
-            } finally {
-                await file.close();
-            }
-            await rename(tmp, this.file);
-            created = false;
-            await this.syncDirectory();
-        } finally {
-            if (created) await unlink(tmp);
-        }
+        await this.commit(await this.stage(record));
     }
 
     /** Remove the record: one unlink and a directory sync. */
@@ -308,8 +319,9 @@ export class ServiceAnthropicCredentials implements CredentialStore {
             if (current.expires - OAUTH_MARGIN_MS > Date.now()) return current;
             if (!record.refresh) throw new Error("model_credential_login_required");
             const from = createHash("sha256").update(record.refresh).digest("hex");
+            const since = Date.now();
             try {
-                await this.write({ state: "renewing", from, since: Date.now() });
+                await this.write({ state: "renewing", from, since });
             } catch {
                 // No POST happened, so putting the login back is safe. If that fails too, the record fails closed.
                 await this.write(record).catch(() => undefined);
@@ -331,12 +343,17 @@ export class ServiceAnthropicCredentials implements CredentialStore {
                 throw new Error(revoked ? "anthropic_oauth_revoked" : "model_credential_refresh_failed");
             }
             const renewed = activeRecord(next);
+            // Stage the rollback first: if the new record's directory sync fails after its rename, put `renewing`
+            // back before the lock is released, so no process sees an `active` record that may not be durable.
+            let rollback: string | undefined;
             try {
+                rollback = await this.stage({ state: "renewing", from, since });
                 await this.write(renewed);
             } catch {
-                // Never hand out a token that is not on disk.
-                throw persistFailed();
+                if (rollback) await this.commit(rollback).catch(() => undefined);
+                throw unconfirmed();
             }
+            await unlink(rollback).catch(() => undefined);
             return credentialOf(renewed);
         }, options);
     }
