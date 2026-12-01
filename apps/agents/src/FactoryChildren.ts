@@ -10,7 +10,7 @@ import { lstatSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import path from "node:path";
 import { ConversationUsage } from "./conversationUsage.ts";
-import { brief, canonical, checkDelegation, childInstructions } from "./delegation.ts";
+import { brief, canonical, checkDelegation, childInstructions, delegationId } from "./delegation.ts";
 import type { ResolvedFactory } from "./factoryTypes.ts";
 import {
     PiConversation,
@@ -184,8 +184,7 @@ export class FactoryChildren {
     private provenParent(row: Delegation): boolean {
         let pi: DatabaseSync | undefined;
         try {
-            if (createHash("sha256").update(`${this.agent}:${row.first_task_id}`).digest("hex").slice(0, 8) !== row.id)
-                return false;
+            if (delegationId(this.agent, row.first_task_id, this.parentFile(row)) !== row.id) return false;
             const file = recordedConversationFile(this.folder, this.parentFile(row));
             if (!lstatSync(file).isFile()) return false;
             pi = new DatabaseSync(file, { readOnly: true });

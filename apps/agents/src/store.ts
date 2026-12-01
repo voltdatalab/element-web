@@ -192,6 +192,14 @@ export class AgentStore {
         return row.file;
     }
 
+    /** The Pi file that ran a reserved DM turn; turns from before that record ran in `pi.sqlite`. */
+    public turnPiFile(agentId: string, eventId: string): string {
+        const row = this.database
+            .prepare("SELECT file FROM turn_pi_files WHERE agent_id=? AND event_id=?")
+            .get(agentId, eventId);
+        return typeof row?.file === "string" ? row.file : "pi.sqlite";
+    }
+
     /**
      * Refuse to start delegation under a provider other than the one each pending child was reserved under: such a
      * child would run, or be resumed, in another provider. Drain the factory with the old provider first.
@@ -636,9 +644,15 @@ export class AgentStore {
     public claimDelegation(request: DelegationRequest): DelegationClaim {
         return this.transaction(() => {
             const select = "SELECT * FROM delegations WHERE agent_id=? AND ";
+            // Task IDs are numbered per Pi file: only a row whose parent turn ran in this turn's file is the same call.
+            const piFile = this.turnPiFile(request.agentId, request.requestEventId);
             let own = this.database
-                .prepare(select + "(task_id=? OR (first_task_id=? AND task_id IS NULL)) ORDER BY rowid LIMIT 1")
-                .get(request.agentId, request.taskId, request.taskId) as unknown as Delegation | undefined;
+                .prepare(
+                    `SELECT d.* FROM delegations d WHERE d.agent_id=? AND (d.task_id=? OR (d.first_task_id=? AND d.task_id IS NULL))
+                    AND coalesce((SELECT file FROM turn_pi_files p WHERE p.agent_id=d.agent_id AND p.event_id=d.request_event_id),'pi.sqlite')=?
+                    ORDER BY d.rowid LIMIT 1`,
+                )
+                .get(request.agentId, request.taskId, request.taskId, piFile) as unknown as Delegation | undefined;
             // A turn started by an approval may only resume the delegation it approves; it opens no new quota.
             const approved = own
                 ? undefined
