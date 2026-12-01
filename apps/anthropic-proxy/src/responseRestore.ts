@@ -32,6 +32,31 @@ export function collectUsage(into: Usage, usage: unknown): void {
     for (const field of usageFields) if (typeof usage[field] === "number") into[field] = usage[field];
 }
 
+/**
+ * Restore the client's names in one content block, in place: a `tool_use` name or the `tool_references` of a tool
+ * search result. Returns whether anything changed. Server tool blocks (`server_tool_use`) keep their names.
+ */
+function restoreBlock(block: unknown, restore: ReadonlyMap<string, string>, rules: IdentityRules): boolean {
+    if (!isObject(block)) return false;
+    let changed = false;
+    const fix = (holder: Record<string, unknown>, key: string): void => {
+        const value = holder[key];
+        if (typeof value !== "string") return;
+        const name = restoreToolName(value, restore, rules);
+        if (name !== value) {
+            holder[key] = name;
+            changed = true;
+        }
+    };
+    if (block.type === "tool_use") fix(block, "name");
+    if (block.type === "tool_search_tool_result" && isObject(block.content)) {
+        const references = block.content.tool_references;
+        for (const reference of Array.isArray(references) ? references : [])
+            if (isObject(reference) && reference.type === "tool_reference") fix(reference, "tool_name");
+    }
+    return changed;
+}
+
 /** Restore the client's tool names in a non-streaming Messages response (a parsed JSON object, changed in place). */
 export function restoreMessage(
     message: unknown,
@@ -42,14 +67,12 @@ export function restoreMessage(
     if (!isObject(message)) return;
     if (usage) collectUsage(usage, message.usage);
     if (!Array.isArray(message.content)) return;
-    for (const block of message.content)
-        if (isObject(block) && block.type === "tool_use" && typeof block.name === "string")
-            block.name = restoreToolName(block.name, restore, rules);
+    for (const block of message.content) restoreBlock(block, restore, rules);
 }
 
 /**
- * Rewrite one SSE line. Only `data:` lines of a `tool_use` block start are changed; everything else, including
- * malformed data, passes byte for byte.
+ * Rewrite one SSE line. Only `data:` lines of a block start whose names change are rewritten; everything else,
+ * including malformed data, passes byte for byte.
  */
 function restoreLine(line: string, restore: ReadonlyMap<string, string>, rules: IdentityRules, usage: Usage): string {
     if (!line.startsWith("data:")) return line;
@@ -67,17 +90,7 @@ function restoreLine(line: string, restore: ReadonlyMap<string, string>, rules: 
     if (!isObject(event)) return line;
     if (event.type === "message_start" && isObject(event.message)) collectUsage(usage, event.message.usage);
     if (event.type === "message_delta") collectUsage(usage, event.usage);
-    const block = event.content_block;
-    if (
-        event.type !== "content_block_start" ||
-        !isObject(block) ||
-        block.type !== "tool_use" ||
-        typeof block.name !== "string"
-    )
-        return line;
-    const name = restoreToolName(block.name, restore, rules);
-    if (name === block.name) return line;
-    block.name = name;
+    if (event.type !== "content_block_start" || !restoreBlock(event.content_block, restore, rules)) return line;
     return `data: ${JSON.stringify(event)}${carriage}`;
 }
 

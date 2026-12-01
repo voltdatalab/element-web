@@ -170,3 +170,23 @@ void test("non-streaming responses restore tool_use names and report usage", () 
     );
     assert.deepEqual(usage, { input_tokens: 3, output_tokens: 4 });
 });
+
+void test("tool search results are restored in JSON and in the event stream", async () => {
+    const result = (names: string[]): Record<string, unknown> => ({
+        type: "tool_search_tool_result",
+        tool_use_id: "srvtoolu_1",
+        content: {
+            type: "tool_search_tool_search_result",
+            tool_references: names.map((tool_name) => ({ type: "tool_reference", tool_name })),
+        },
+    });
+    const wire = ["mcp__read_file", "mcp__context_notes", "mcp__linear_get_issue"];
+    const client = ["read_file", "memory", "mcp_linear_get_issue"];
+    const message = { content: [result(wire)] };
+    restoreMessage(message, restore, rules);
+    assert.deepEqual(message.content, [result(client)]);
+    const start = (names: string[]): string =>
+        event("content_block_start", { type: "content_block_start", index: 0, content_block: result(names) });
+    const bytes = new TextEncoder().encode(start(wire));
+    for (let cut = 0; cut <= bytes.length; cut += 5) assert.equal((await run(split(bytes, [cut]))).text, start(client));
+});

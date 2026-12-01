@@ -194,3 +194,64 @@ void test("response names resolve through this request's map first, then Hermes'
     assert.equal(restoreToolName("mcp__unknown", restore, rules), "unknown");
     assert.equal(restoreToolName("web_search", restore, rules), "web_search");
 });
+
+void test("server tools keep their names in tool_choice, and every client tool reference is renamed", () => {
+    const { body, restore } = applyClaudeCodeIdentity(
+        {
+            tools: [tool("read_file"), { type: "tool_search_tool_bm25_20251119", name: "tool_search_tool_bm25" }],
+            tool_choice: { type: "tool", name: "tool_search_tool_bm25" },
+            messages: [
+                {
+                    role: "assistant",
+                    content: [
+                        { type: "server_tool_use", id: "s1", name: "tool_search_tool_bm25", input: { query: "file" } },
+                        {
+                            type: "tool_search_tool_result",
+                            tool_use_id: "s1",
+                            content: {
+                                type: "tool_search_tool_search_result",
+                                tool_references: [
+                                    { type: "tool_reference", tool_name: "read_file" },
+                                    { type: "tool_reference", tool_name: "memory" },
+                                ],
+                            },
+                        },
+                    ],
+                },
+                {
+                    role: "user",
+                    content: [
+                        {
+                            type: "tool_result",
+                            tool_use_id: "t",
+                            content: [{ type: "tool_reference", tool_name: "read_file" }],
+                        },
+                    ],
+                },
+                {
+                    role: "system",
+                    content: [
+                        { type: "tool_removal", tool: { type: "tool_reference", name: "old_tool" } },
+                        {
+                            type: "tool_addition",
+                            tool: { type: "tool_definition", definition: tool("session_search") },
+                        },
+                    ],
+                },
+            ],
+        },
+        rules,
+    );
+    assert.deepEqual(body.tool_choice, { type: "tool", name: "tool_search_tool_bm25" });
+    const [assistant, user, system] = body.messages as { content: Record<string, any>[] }[];
+    assert.equal(assistant.content[0].name, "tool_search_tool_bm25");
+    assert.deepEqual(
+        assistant.content[1].content.tool_references.map((reference: { tool_name: string }) => reference.tool_name),
+        ["mcp__read_file", "mcp__context_notes"],
+    );
+    assert.deepEqual(user.content[0].content, [{ type: "tool_reference", tool_name: "mcp__read_file" }]);
+    assert.deepEqual(system.content[0].tool, { type: "tool_reference", name: "mcp__old_tool" });
+    assert.equal(system.content[1].tool.definition.name, "mcp__chat_history_lookup");
+    // A tool added mid-conversation can be called, so its name is restorable too.
+    assert.equal(restore.get("mcp__chat_history_lookup"), "session_search");
+});

@@ -125,15 +125,38 @@ export interface IdentityResult {
     restore: Map<string, string>;
 }
 
+/** Tool definitions Pi adds mid-conversation (`tool_addition` blocks of its inline-tools beta). */
+function addedDefinitions(messages: unknown): Json[] {
+    const definitions: Json[] = [];
+    for (const message of Array.isArray(messages) ? messages : []) {
+        if (!isObject(message) || !Array.isArray(message.content)) continue;
+        for (const block of message.content)
+            if (isObject(block) && block.type === "tool_addition" && isObject(block.tool))
+                if (isObject(block.tool.definition)) definitions.push(block.tool.definition);
+    }
+    return definitions;
+}
+
+/** Rename a `tool_reference` (`tool_name` in the Messages API, `name` in Pi's inline-tools blocks). */
+function renameReference(reference: unknown, rename: (name: unknown) => unknown): void {
+    if (!isObject(reference) || reference.type !== "tool_reference") return;
+    if (typeof reference.tool_name === "string") reference.tool_name = rename(reference.tool_name);
+    if (typeof reference.name === "string") reference.name = rename(reference.name);
+}
+
 /**
  * Apply the Claude Code identity to a Messages request body (a parsed JSON object, not modified): the Claude Code
- * system block first, product-name replacements in the system text, and the same tool renaming in `tools[]`,
- * `tool_choice`, replayed `tool_use` blocks and `tool_reference` blocks inside tool results.
+ * system block first, product-name replacements in the system text, and the same renaming of client tools in
+ * `tools[]`, tools Pi adds mid-conversation, `tool_choice`, replayed `tool_use` blocks and every `tool_reference`.
+ * Server tools (with a `type`, such as `web_search_20250305`) keep their names everywhere.
  */
 export function applyClaudeCodeIdentity(input: Json, rules: IdentityRules): IdentityResult {
     const body = structuredClone(input);
     const tools = Array.isArray(body.tools) ? body.tools.filter(isObject) : [];
-    const custom = tools.filter(isCustomTool);
+    const custom = [...tools, ...addedDefinitions(body.messages)].filter(isCustomTool);
+    const serverNames = new Set(
+        tools.filter((tool) => !isCustomTool(tool) && typeof tool.name === "string").map((tool) => tool.name as string),
+    );
     const toWire = wireNamer(
         custom.map((tool) => tool.name as string),
         rules,
@@ -145,16 +168,15 @@ export function applyClaudeCodeIdentity(input: Json, rules: IdentityRules): Iden
         // Two client tools landing on one wire name (`read` and `mcp_read`) would be a 400 upstream and could not be
         // told apart in the response.
         if (restore.has(wire) && restore.get(wire) !== original) throw new IdentityError("tool_name_collision");
+        // A wire name may also be a server tool's own name; never leave two tools with one name.
+        if (serverNames.has(wire)) throw new IdentityError("tool_name_collision");
         restore.set(wire, original);
         tool.name = wire;
         if (typeof tool.description === "string") tool.description = proseAliases(tool.description, rules);
     }
-    // A wire name may also be a server tool's own name; never leave two tools with one name.
-    for (const tool of tools)
-        if (!isCustomTool(tool) && typeof tool.name === "string" && restore.has(tool.name))
-            throw new IdentityError("tool_name_collision");
 
-    const rename = (name: unknown): unknown => (typeof name === "string" ? toWire(name) : name);
+    const rename = (name: unknown): unknown =>
+        typeof name === "string" && !serverNames.has(name) ? toWire(name) : name;
 
     if (isObject(body.tool_choice) && body.tool_choice.type === "tool")
         body.tool_choice.name = rename(body.tool_choice.name);
@@ -183,8 +205,13 @@ export function applyClaudeCodeIdentity(input: Json, rules: IdentityRules): Iden
             // tool_result pairs with its tool_use by id, never by name.
             if (block.type === "tool_use") block.name = rename(block.name);
             if (block.type === "tool_result" && Array.isArray(block.content))
-                for (const part of block.content)
-                    if (isObject(part) && part.type === "tool_reference") part.name = rename(part.name);
+                for (const part of block.content) renameReference(part, rename);
+            if (block.type === "tool_search_tool_result" && isObject(block.content))
+                for (const reference of Array.isArray(block.content.tool_references)
+                    ? block.content.tool_references
+                    : [])
+                    renameReference(reference, rename);
+            if (block.type === "tool_removal") renameReference(block.tool, rename);
         }
     }
     return { body, restore };
