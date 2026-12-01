@@ -189,7 +189,16 @@ export function createProxyHandler(options: ProxyServerOptions): (req: IncomingM
 
         let token: string;
         try {
-            token = await credentials.accessToken();
+            // Wait for a shared refresh only while the client is still there; the refresh itself carries on.
+            const pending = credentials.accessToken();
+            pending.catch(() => undefined);
+            const left = new Promise<undefined>((resolve) => {
+                if (abort.signal.aborted) resolve(undefined);
+                else abort.signal.addEventListener("abort", () => resolve(undefined), { once: true });
+            });
+            const result = await Promise.race([pending, left]);
+            if (result === undefined) return finish(499, { error_type: "client_closed" });
+            token = result;
         } catch (error) {
             const code = error instanceof CredentialUnavailable ? error.code : "credential_unreadable";
             // Only a refresh proven unsent is worth retrying; the SDK honours this header.

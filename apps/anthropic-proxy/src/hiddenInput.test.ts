@@ -11,11 +11,13 @@ import { EventEmitter } from "node:events";
 
 import { readHiddenLine } from "./hiddenInput.ts";
 
-/** A TTY stand-in that records raw-mode changes. */
+/** A TTY stand-in that records raw-mode changes and writes, in order. */
 class FakeTty extends EventEmitter {
-    public raw: boolean[] = [];
+    public readonly events: string[] = [];
+    public raw = false;
     public setRawMode(mode: boolean): this {
-        this.raw.push(mode);
+        this.raw = mode;
+        this.events.push(`raw:${mode}`);
         return this;
     }
     public resume(): this {
@@ -24,36 +26,50 @@ class FakeTty extends EventEmitter {
     public pause(): this {
         return this;
     }
+    public readonly output = {
+        write: (text: string): boolean => {
+            this.events.push(`write:${JSON.stringify(text)}`);
+            return true;
+        },
+    };
 }
 
-void test("the pasted code is read without echo; only the prompt and a newline are written", async () => {
-    const input = new FakeTty();
-    let output = "";
-    const line = readHiddenLine(
-        input,
-        { write: (text: string) => (output += text) },
-        "Code: ",
-        AbortSignal.timeout(5000),
-    );
-    input.emit("data", Buffer.from("secret-cod"));
-    input.emit("data", "x\u007fe#state-value");
-    input.emit("data", "\r");
+void test("echo is off before the prompt appears; the code is read without echo", async () => {
+    const tty = new FakeTty();
+    const signals = new EventEmitter();
+    const line = readHiddenLine(tty, tty.output, "Code: ", AbortSignal.timeout(5000), signals);
+    assert.deepEqual(tty.events, ["raw:true", 'write:"Code: "']);
+    tty.emit("data", Buffer.from("secret-cod"));
+    tty.emit("data", "x\u007fe#state-value");
+    tty.emit("data", "\r");
     assert.equal(await line, "secret-code#state-value");
-    assert.equal(output, "Code: \n");
-    assert.deepEqual(input.raw, [true, false]);
-    assert.equal(input.listenerCount("data"), 0);
+    assert.deepEqual(tty.events, ["raw:true", 'write:"Code: "', "raw:false", 'write:"\\n"']);
+    assert.equal(tty.listenerCount("data"), 0);
+    for (const name of ["SIGHUP", "SIGQUIT", "SIGTERM"]) assert.equal(signals.listenerCount(name), 0);
 });
 
-void test("Ctrl-C and the signal abort the read and restore the terminal", async () => {
-    const input = new FakeTty();
-    const pending = readHiddenLine(input, { write: () => true }, "", AbortSignal.timeout(5000));
-    input.emit("data", "abc\u0003");
+void test("Ctrl-C, the abort signal and SIGHUP/SIGQUIT/SIGTERM end the read and restore the terminal", async () => {
+    const ctrlC = new FakeTty();
+    const pending = readHiddenLine(ctrlC, ctrlC.output, "", AbortSignal.timeout(5000), new EventEmitter());
+    ctrlC.emit("data", "abc\u0003");
     await assert.rejects(pending, { message: "input_aborted" });
-    assert.deepEqual(input.raw, [true, false]);
+    assert.equal(ctrlC.raw, false);
+
     const stop = new AbortController();
-    const second = new FakeTty();
-    const waiting = readHiddenLine(second, { write: () => true }, "", stop.signal);
+    const aborted = new FakeTty();
+    const waiting = readHiddenLine(aborted, aborted.output, "", stop.signal, new EventEmitter());
     stop.abort();
     await assert.rejects(waiting, { message: "input_aborted" });
-    assert.deepEqual(second.raw, [true, false]);
+    assert.equal(aborted.raw, false);
+
+    for (const name of ["SIGHUP", "SIGQUIT", "SIGTERM"] as const) {
+        const tty = new FakeTty();
+        const signals = new EventEmitter();
+        const read = readHiddenLine(tty, tty.output, "", AbortSignal.timeout(5000), signals);
+        tty.emit("data", "half-typed");
+        signals.emit(name);
+        await assert.rejects(read, { message: "input_aborted" }, name);
+        assert.equal(tty.raw, false, name);
+        for (const other of ["SIGHUP", "SIGQUIT", "SIGTERM"]) assert.equal(signals.listenerCount(other), 0);
+    }
 });

@@ -476,7 +476,12 @@ void test("a client that leaves while the credential refreshes causes no upstrea
     await new Promise((resolve) => setTimeout(resolve, 50));
     leave.abort();
     await aborted;
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    // The handler of the departed client ends now, while the shared refresh is still pending.
+    const deadline = Date.now() + 5000;
+    while (!logs.some((entry) => entry.error_type === "client_closed") && Date.now() < deadline)
+        await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(logs.filter((entry) => entry.error_type === "client_closed").length, 1);
+    assert.equal(logs.find((entry) => entry.error_type === "client_closed")?.status, 499);
     release.resolve();
     await pending;
     await new Promise((resolve) => setTimeout(resolve, 50));
