@@ -8,6 +8,7 @@ Please see LICENSE in the repository root for full details.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import type { ServerResponse } from "node:http";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
@@ -19,7 +20,7 @@ import {
     refreshTokens,
     type Authorization,
 } from "./anthropicOAuth.ts";
-import { href, NEW_ACCESS, NEW_REFRESH, REFRESH } from "./testSupport.ts";
+import { href, NEW_ACCESS, NEW_REFRESH, REFRESH, tokenServer } from "./testSupport.ts";
 
 function json(status: number, body: unknown): Response {
     return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -150,67 +151,121 @@ void test("login refusals map to fixed reasons without token text", async () => 
     }
 });
 
-void test("a refresh sends Pi's request and returns the rotated login", async () => {
-    const { transport, requests } = endpoint(() =>
-        json(200, { access_token: NEW_ACCESS, refresh_token: NEW_REFRESH, expires_in: 3600 }),
-    );
-    const outcome = await refreshTokens(REFRESH, transport, AbortSignal.timeout(5000));
+const usable = { access_token: NEW_ACCESS, refresh_token: NEW_REFRESH, expires_in: 28_800 };
+
+function reply(response: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void {
+    response.writeHead(status, { "content-type": "application/json", ...headers });
+    response.end(typeof body === "string" ? body : JSON.stringify(body));
+}
+
+void test("a refresh sends Pi's request once over HTTPS and returns the rotated login", async (t) => {
+    const server = await tokenServer(t, (_, response) => reply(response, 200, usable));
+    const outcome = await refreshTokens(REFRESH, server.target, AbortSignal.timeout(5000));
     assert.equal(outcome.kind, "ok");
     assert.equal(outcome.kind === "ok" && outcome.tokens.access, NEW_ACCESS);
     assert.equal(outcome.kind === "ok" && outcome.tokens.refresh, NEW_REFRESH);
-    assert.deepEqual(requests, [
+    assert.ok(outcome.kind === "ok" && outcome.tokens.expires > Date.now() + 28_000_000);
+    assert.deepEqual(server.bodies, [
         { grant_type: "refresh_token", client_id: ANTHROPIC_OAUTH.clientId, refresh_token: REFRESH },
     ]);
+    assert.equal(server.connections(), 1);
 });
 
-void test("refresh refusals are classified from the status and OAuth code alone", async () => {
-    const cases: [Response, string][] = [
-        [json(400, { error: "invalid_grant", error_description: `bad ${REFRESH}` }), "rejected"],
-        [json(400, { error: { type: "invalid_grant" } }), "rejected"],
-        [json(401, { error: "unauthorized" }), "rejected"],
-        [json(403, { error: "forbidden" }), "rejected"],
-        [json(400, { error: "invalid_request" }), "unconfirmed"],
-        [json(429, { error: "rate_limited" }), "unconfirmed"],
-        [json(500, { error: "server" }), "unconfirmed"],
-        [new Response(`not json ${NEW_ACCESS}`, { status: 200 }), "unconfirmed"],
-        [json(200, { refresh_token: NEW_REFRESH, expires_in: 3600 }), "unconfirmed"],
-        [json(200, { access_token: NEW_ACCESS, refresh_token: NEW_REFRESH }), "unconfirmed"],
-        [json(200, { access_token: NEW_ACCESS, refresh_token: 42, expires_in: 3600 }), "unconfirmed"],
+void test("the reviewer's case: body received, 421 and the port closed is ambiguous and never retried", async (t) => {
+    const server = await tokenServer(t, (_, response, self) => {
+        reply(response, 421, { error: "misdirected" }, { connection: "close" });
+        void self.close();
+    });
+    assert.deepEqual(await refreshTokens(REFRESH, server.target, AbortSignal.timeout(5000)), { kind: "unconfirmed" });
+    assert.equal(server.bodies.length, 1);
+    assert.equal(server.connections(), 1);
+});
+
+void test("every HTTP answer other than a usable 200 or a definitive refusal is ambiguous", async (t) => {
+    const cases: [number, unknown, string, Record<string, string>?][] = [
+        [400, { error: "invalid_grant", error_description: `bad ${REFRESH}` }, "rejected"],
+        [400, { error: { type: "invalid_grant" } }, "rejected"],
+        [401, { error: "unauthorized" }, "rejected"],
+        [403, { error: "forbidden" }, "rejected"],
+        [400, { error: "invalid_request" }, "unconfirmed"],
+        [302, {}, "unconfirmed", { location: "https://127.0.0.1:1/elsewhere" }],
+        [307, {}, "unconfirmed", { location: "/v1/oauth/token" }],
+        [421, {}, "unconfirmed"],
+        [429, { error: "rate_limited" }, "unconfirmed"],
+        [500, { error: "server" }, "unconfirmed"],
+        [200, `not json ${NEW_ACCESS}`, "unconfirmed"],
     ];
-    for (const [response, kind] of cases) {
-        const { transport, requests } = endpoint(() => response.clone());
+    for (const [status, body, kind, headers] of cases) {
+        const server = await tokenServer(t, (_, response) => reply(response, status, body, headers));
         assert.deepEqual(
-            await refreshTokens(REFRESH, transport, AbortSignal.timeout(5000)),
+            await refreshTokens(REFRESH, server.target, AbortSignal.timeout(5000)),
             { kind },
-            `status ${response.status}`,
+            `status ${status}`,
         );
-        assert.equal(requests.length, 1);
+        assert.equal(server.bodies.length, 1, `exactly one request for ${status}`);
     }
 });
 
-void test("transport failures are unsent only when the connection provably never opened", async () => {
-    const failure = (cause: unknown): typeof fetch =>
-        (async () => {
-            throw Object.assign(new TypeError("fetch failed"), { cause });
-        }) as typeof fetch;
-    for (const cause of [
-        { code: "ECONNREFUSED" },
-        { code: "ENOTFOUND" },
-        { errors: [{ code: "ECONNREFUSED" }, { code: "EAI_AGAIN" }] },
-    ])
-        assert.deepEqual(await refreshTokens(REFRESH, failure(cause), AbortSignal.timeout(5000)), { kind: "not_sent" });
-    for (const cause of [
-        { code: "ECONNRESET" },
-        { code: "UND_ERR_HEADERS_TIMEOUT" },
-        { errors: [{ code: "ECONNREFUSED" }, { code: "ECONNRESET" }] },
-        undefined,
-    ])
-        assert.deepEqual(await refreshTokens(REFRESH, failure(cause), AbortSignal.timeout(5000)), {
-            kind: "unconfirmed",
-        });
+void test("a malformed 200 is ambiguous: lifetimes and token characters are checked", async (t) => {
+    const malformed = [
+        { ...usable, expires_in: 28_800.5 },
+        { ...usable, expires_in: "28800" },
+        { ...usable, expires_in: 0 },
+        { ...usable, expires_in: -3600 },
+        { ...usable, expires_in: 300 },
+        { ...usable, expires_in: 400_000_000 },
+        { ...usable, access_token: undefined },
+        { ...usable, access_token: "short" },
+        { ...usable, access_token: `${NEW_ACCESS} x` },
+        { ...usable, access_token: `${NEW_ACCESS}\r\nx-injected: 1` },
+        { ...usable, access_token: "a".repeat(4097) },
+        { ...usable, refresh_token: `${NEW_REFRESH}\u0000` },
+        { ...usable, refresh_token: "" },
+        { ...usable, refresh_token: 42 },
+    ];
+    for (const body of malformed) {
+        const server = await tokenServer(t, (_, response) => reply(response, 200, body));
+        assert.deepEqual(
+            await refreshTokens(REFRESH, server.target, AbortSignal.timeout(5000)),
+            { kind: "unconfirmed" },
+            JSON.stringify(body).slice(0, 80),
+        );
+    }
+    // A valid 200 without a refresh token is an access-only login, not an error.
+    const accessOnly = await tokenServer(t, (_, response) =>
+        reply(response, 200, { access_token: NEW_ACCESS, expires_in: 28_800 }),
+    );
+    const outcome = await refreshTokens(REFRESH, accessOnly.target, AbortSignal.timeout(5000));
+    assert.equal(outcome.kind === "ok" && outcome.tokens.refresh, "");
+});
+
+void test("not sent only before the handshake: refused connection, failed TLS or an early abort", async (t) => {
+    // Refused: a port nobody listens on any more.
+    const gone = await tokenServer(t, (_, response) => response.end());
+    await gone.close();
+    assert.deepEqual(await refreshTokens(REFRESH, gone.target, AbortSignal.timeout(5000)), { kind: "not_sent" });
+    // TLS fails (certificate not trusted): the body is never written.
+    const untrusted = await tokenServer(t, (_, response) => response.end());
+    assert.deepEqual(await refreshTokens(REFRESH, { url: untrusted.target.url }, AbortSignal.timeout(5000)), {
+        kind: "not_sent",
+    });
+    assert.equal(untrusted.bodies.length, 0);
+    // Aborted before starting.
     const aborted = new AbortController();
     aborted.abort();
-    const { transport, requests } = endpoint(() => json(200, {}));
-    assert.deepEqual(await refreshTokens(REFRESH, transport, aborted.signal), { kind: "not_sent" });
-    assert.equal(requests.length, 0);
+    const idle = await tokenServer(t, (_, response) => response.end());
+    assert.deepEqual(await refreshTokens(REFRESH, idle.target, aborted.signal), { kind: "not_sent" });
+    assert.equal(idle.connections(), 0);
+});
+
+void test("after the handshake every failure is ambiguous: a close right away, or a timeout with no answer", async (t) => {
+    // Closed as soon as the handshake is done (and, if the body still got through, before any answer).
+    const slammed = await tokenServer(t, (_, response) => response.socket?.destroy(), {
+        onSecureConnection: (socket) => setImmediate(() => socket.destroy()),
+    });
+    assert.deepEqual(await refreshTokens(REFRESH, slammed.target, AbortSignal.timeout(5000)), { kind: "unconfirmed" });
+    assert.equal(slammed.connections(), 1);
+    const silent = await tokenServer(t, () => {});
+    assert.deepEqual(await refreshTokens(REFRESH, silent.target, AbortSignal.timeout(300)), { kind: "unconfirmed" });
+    assert.equal(silent.bodies.length, 1);
 });

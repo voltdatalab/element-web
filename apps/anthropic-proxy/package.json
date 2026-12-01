@@ -8,7 +8,7 @@
     },
     "scripts": {
         "start": "node src/cli.ts serve",
-        "test:unit": "node --test src/*.test.ts",
+        "test:unit": "node --test --test-timeout=60000 src/*.test.ts",
         "lint:types": "tsc --noEmit"
     },
     "devDependencies": {

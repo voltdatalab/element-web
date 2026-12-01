@@ -10,10 +10,10 @@ import assert from "node:assert/strict";
 import { chmodSync, readFileSync } from "node:fs";
 import path from "node:path";
 
-import type { RefreshOutcome } from "./anthropicOAuth.ts";
+import { refreshTokens, type RefreshOutcome } from "./anthropicOAuth.ts";
 import { CredentialFile, type CredentialRecord, type Stamp } from "./CredentialFile.ts";
 import { CredentialManager, type Refresh } from "./CredentialManager.ts";
-import { ACCESS, active, deferred, NEW_ACCESS, NEW_REFRESH, REFRESH, tempDir } from "./testSupport.ts";
+import { ACCESS, active, deferred, NEW_ACCESS, NEW_REFRESH, REFRESH, tempDir, tokenServer } from "./testSupport.ts";
 
 const expired = (): CredentialRecord => active({ expires: Date.now() - 1 });
 
@@ -282,4 +282,47 @@ void test("missing and unreadable files fail closed", async (t) => {
     await unreadable.load();
     assert.equal(unreadable.status(), "credential_unreadable");
     await assert.rejects(unreadable.accessToken(), { message: "anthropic_proxy_credential_unreadable" });
+});
+
+void test("the reviewer's case end to end: 421 after the body, then a restart, never resends the refresh", async (t) => {
+    const server = await tokenServer(t, (_, response, self) => {
+        response.writeHead(421, { "content-type": "application/json", "connection": "close" });
+        response.end("{}");
+        void self.close();
+    });
+    const { manager, file } = await setup(t, expired(), (refresh, signal) =>
+        refreshTokens(refresh, server.target, signal),
+    );
+    await assert.rejects(manager.accessToken(), { message: "anthropic_proxy_login_required" });
+    assert.deepEqual(JSON.parse(onDisk(file)), { version: 1, state: "renewing" });
+    assert.equal(server.bodies.length, 1);
+    // A new process pointed at a live endpoint still sends nothing.
+    const live = await tokenServer(t, (_, response) => response.end());
+    const next = new CredentialManager({
+        file,
+        refresh: (refresh, signal) => refreshTokens(refresh, live.target, signal),
+    });
+    await next.load();
+    await assert.rejects(next.accessToken(), { message: "anthropic_proxy_login_required" });
+    assert.equal(live.connections(), 0);
+});
+
+void test("shutdown waits for the refresh in flight and its write, and starts no new refresh", async (t) => {
+    const release = deferred();
+    const { manager, file } = await setup(t, expired(), async () => {
+        await release.promise;
+        return refreshed();
+    });
+    const token = manager.accessToken();
+    let stopped = false;
+    const shutdown = manager.shutdown().then(() => (stopped = true));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(stopped, false);
+    release.resolve();
+    await shutdown;
+    assert.equal(await token, NEW_ACCESS);
+    // The outcome was written before shutdown returned.
+    assert.equal(JSON.parse(onDisk(file)).access, NEW_ACCESS);
+    manager.invalidate(NEW_ACCESS);
+    await assert.rejects(manager.accessToken(), { message: "anthropic_proxy_shutting_down" });
 });

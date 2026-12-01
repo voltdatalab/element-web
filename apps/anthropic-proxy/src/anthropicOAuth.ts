@@ -6,6 +6,7 @@ Please see LICENSE in the repository root for full details.
 */
 
 import { createHash, randomBytes } from "node:crypto";
+import https from "node:https";
 
 /**
  * Anthropic's subscription OAuth client, as Pi 1.5.2 uses it (`auth/oauth/anthropic.js`, copy-code flow): the same
@@ -73,17 +74,41 @@ export class LoginError extends Error {
 
 const codePattern = /^[A-Za-z0-9_-]{1,512}$/u;
 
-/** Decode a 200 token response strictly; undefined when it is not a usable login. */
+/** A token Anthropic may return: printable ASCII only (safe in a header), of plausible length. */
+const tokenPattern = /^[\x21-\x7e]{16,4096}$/u;
+
+/** `expires_in` must leave the token usable past Pi's margin, and be no longer than a year. */
+const MIN_LIFETIME_S = EXPIRY_MARGIN_MS / 1000 + 1;
+const MAX_LIFETIME_S = 365 * 24 * 3600;
+
+/**
+ * Decode a 200 token response strictly; undefined when it is not a usable login (the caller treats a refresh 200 it
+ * cannot use as ambiguous: the old refresh token may already be spent). A 200 without `refresh_token` is a valid
+ * access-only login: it is used until it expires and then a new login is required; the old refresh token is never
+ * reused.
+ */
 function decodeTokens(body: unknown, now: number): OAuthTokens | undefined {
     if (!body || typeof body !== "object" || Array.isArray(body)) return undefined;
     const fields = body as Record<string, unknown>;
-    if (typeof fields.access_token !== "string" || fields.access_token.length === 0) return undefined;
-    if (typeof fields.expires_in !== "number" || !Number.isFinite(fields.expires_in)) return undefined;
-    if (fields.refresh_token !== undefined && (typeof fields.refresh_token !== "string" || !fields.refresh_token))
+    if (typeof fields.access_token !== "string" || !tokenPattern.test(fields.access_token)) return undefined;
+    const lifetime = fields.expires_in;
+    if (
+        typeof lifetime !== "number" ||
+        !Number.isSafeInteger(lifetime) ||
+        lifetime < MIN_LIFETIME_S ||
+        lifetime > MAX_LIFETIME_S
+    )
         return undefined;
-    const expires = Math.trunc(now + fields.expires_in * 1000 - EXPIRY_MARGIN_MS);
-    if (!Number.isSafeInteger(expires)) return undefined;
-    return { access: fields.access_token, refresh: fields.refresh_token ?? "", expires };
+    if (
+        fields.refresh_token !== undefined &&
+        (typeof fields.refresh_token !== "string" || !tokenPattern.test(fields.refresh_token))
+    )
+        return undefined;
+    return {
+        access: fields.access_token,
+        refresh: fields.refresh_token ?? "",
+        expires: now + lifetime * 1000 - EXPIRY_MARGIN_MS,
+    };
 }
 
 async function readJson(response: Response): Promise<unknown> {
@@ -151,24 +176,114 @@ export async function exchangeCode(
 /** What happened to one refresh attempt. Only `not_sent` leaves the old refresh token usable. */
 export type RefreshOutcome =
     | { kind: "ok"; tokens: OAuthTokens }
-    /** Proven never to have left this process: sending it later is its first use. */
+    /** Proven never to have left this process: no byte of the request body was written. */
     | { kind: "not_sent" }
     /** `invalid_grant`, 401 or 403: the login is dead. */
     | { kind: "rejected" }
-    /** The request may have reached Anthropic and spent the token, but no usable login came back. */
+    /** The body may have reached Anthropic and spent the token, but no usable login came back. */
     | { kind: "unconfirmed" };
 
-/** Connection failures before any byte is written prove the request was never sent. */
-const notSentCodes = new Set(["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED"]);
+/** Where refresh requests go. Tests point it at a local HTTPS server with their own CA. */
+export interface TokenTarget {
+    url: string;
+    ca?: string | Buffer;
+}
 
-function provenNotSent(error: unknown): boolean {
-    const cause = (error as { cause?: { code?: unknown; errors?: unknown } } | undefined)?.cause;
-    if (typeof cause?.code === "string") return notSentCodes.has(cause.code);
-    return (
-        Array.isArray(cause?.errors) &&
-        cause.errors.length > 0 &&
-        cause.errors.every((e: { code?: unknown }) => typeof e?.code === "string" && notSentCodes.has(e.code))
+export const ANTHROPIC_TOKEN_TARGET: TokenTarget = { url: ANTHROPIC_OAUTH.tokenUrl };
+
+type PostResult = { sent: false } | { sent: true; status: number; body: string } | { sent: true; status?: undefined };
+
+/**
+ * One HTTPS POST with no retry, no redirect and no connection reuse (`node:https` with a one-off agent; `fetch`
+ * may retry a request on a fresh connection by itself). The body is written only once this socket's TLS handshake
+ * has completed, so `sent: false` is proof that no byte of it left the process: DNS failure, refused connection, TLS
+ * failure, or abort before the handshake. Anything after that point is `sent: true`.
+ */
+function postOnce(target: TokenTarget, payload: string, signal: AbortSignal): Promise<PostResult> {
+    return new Promise((resolve) => {
+        if (signal.aborted) return resolve({ sent: false });
+        const url = new URL(target.url);
+        let written = false;
+        let settled = false;
+        const settle = (result: PostResult): void => {
+            if (settled) return;
+            settled = true;
+            signal.removeEventListener("abort", onAbort);
+            resolve(result);
+        };
+        const request = https.request({
+            protocol: "https:",
+            host: url.hostname,
+            port: url.port || 443,
+            path: `${url.pathname}${url.search}`,
+            method: "POST",
+            agent: false,
+            ca: target.ca,
+            headers: {
+                "content-type": "application/json",
+                "accept": "application/json",
+                "content-length": Buffer.byteLength(payload),
+                "connection": "close",
+            },
+        });
+        const onAbort = (): void => {
+            request.destroy(new Error("aborted"));
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+        request.once("socket", (socket) => {
+            socket.once("secureConnect", () => {
+                if (signal.aborted || settled) return;
+                written = true;
+                request.end(payload);
+            });
+        });
+        request.once("response", (response) => {
+            const chunks: Buffer[] = [];
+            let size = 0;
+            response.on("data", (chunk: Buffer) => {
+                size += chunk.length;
+                if (size > 64 * 1024) return request.destroy(new Error("response_too_large"));
+                chunks.push(chunk);
+            });
+            response.once("end", () =>
+                settle({ sent: true, status: response.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") }),
+            );
+            response.once("error", () => settle({ sent: true }));
+        });
+        request.once("error", () => settle(written ? { sent: true } : { sent: false }));
+        request.once("close", () => settle(written ? { sent: true } : { sent: false }));
+    });
+}
+
+/**
+ * Refresh with the same request Pi sends. Any HTTP status other than a usable 200 or a definitive refusal, any error
+ * after the body may have been written, and a timeout after the handshake are all `unconfirmed`.
+ */
+export async function refreshTokens(
+    refresh: string,
+    target: TokenTarget,
+    signal: AbortSignal,
+): Promise<RefreshOutcome> {
+    const result = await postOnce(
+        target,
+        JSON.stringify({ grant_type: "refresh_token", client_id: ANTHROPIC_OAUTH.clientId, refresh_token: refresh }),
+        signal,
     );
+    if (!result.sent) return { kind: "not_sent" };
+    if (result.status === undefined) return { kind: "unconfirmed" };
+    let body: unknown;
+    try {
+        body = JSON.parse(result.body);
+    } catch {
+        body = undefined;
+    }
+    if (result.status === 200) {
+        const tokens = decodeTokens(body, Date.now());
+        return tokens ? { kind: "ok", tokens } : { kind: "unconfirmed" };
+    }
+    if (result.status === 400 && oauthErrorCode(body) === "invalid_grant") return { kind: "rejected" };
+    if (result.status === 401 || result.status === 403) return { kind: "rejected" };
+    return { kind: "unconfirmed" };
 }
 
 function oauthErrorCode(body: unknown): string | undefined {
@@ -178,31 +293,4 @@ function oauthErrorCode(body: unknown): string | undefined {
     if (error && typeof error === "object" && typeof (error as { type?: unknown }).type === "string")
         return (error as { type: string }).type;
     return undefined;
-}
-
-/** Refresh with the same request Pi sends; classify the result from the status and OAuth error code only. */
-export async function refreshTokens(
-    refresh: string,
-    transport: typeof fetch,
-    signal: AbortSignal,
-): Promise<RefreshOutcome> {
-    if (signal.aborted) return { kind: "not_sent" };
-    let response: Response;
-    try {
-        response = await post(
-            transport,
-            { grant_type: "refresh_token", client_id: ANTHROPIC_OAUTH.clientId, refresh_token: refresh },
-            signal,
-        );
-    } catch (error) {
-        return provenNotSent(error) ? { kind: "not_sent" } : { kind: "unconfirmed" };
-    }
-    const body = await readJson(response);
-    if (response.status === 200) {
-        const tokens = decodeTokens(body, Date.now());
-        return tokens ? { kind: "ok", tokens } : { kind: "unconfirmed" };
-    }
-    if (response.status === 400 && oauthErrorCode(body) === "invalid_grant") return { kind: "rejected" };
-    if (response.status === 401 || response.status === 403) return { kind: "rejected" };
-    return { kind: "unconfirmed" };
 }
