@@ -23,29 +23,69 @@ import type { FirecrackerMachine } from "./FirecrackerMachine.ts";
 import type { MachineArtifact } from "./MachineArtifact.ts";
 import { ServiceCodexCredentials } from "./ServiceCodexCredentials.ts";
 import { refreshServiceCodex } from "./codexRefresh.ts";
-import { ServiceAnthropicCredentials } from "./ServiceAnthropicCredentials.ts";
+
+/** The OAuth marker Pi 1.5.2 looks for anywhere in a key before applying its own Claude Code imitation. */
+const subscriptionMarker = "sk-ant-oat";
 
 /**
- * Anthropic with exactly one installation credential. `PI_ANTHROPIC_AUTH=oauth` uses only the service subscription
- * login; otherwise only the API key. Neither reads a bearer, subscription token or federation from the environment.
+ * The internal Anthropic proxy: an `http(s)` origin without credentials, path, query or fragment. The proxy owns the
+ * subscription login; this service only knows its address and shared key.
+ */
+function proxyUrl(value: string | undefined): string {
+    let url: URL;
+    try {
+        url = new URL(value ?? "");
+    } catch {
+        throw new Error("anthropic_proxy_url_invalid");
+    }
+    if (
+        (url.protocol !== "http:" && url.protocol !== "https:") ||
+        url.username ||
+        url.password ||
+        url.search ||
+        url.hash ||
+        url.pathname !== "/"
+    )
+        throw new Error("anthropic_proxy_url_invalid");
+    return url.origin;
+}
+
+/**
+ * The shared key of the internal proxy. It travels as Pi's API key, so it must never look like a subscription token:
+ * Pi would then add its own Claude Code imitation on top of the proxy's.
+ */
+function proxyKey(value: string | undefined): string {
+    if (typeof value !== "string" || !/^[\x21-\x7e]{32,256}$/u.test(value) || value.includes(subscriptionMarker))
+        throw new Error("anthropic_proxy_key_invalid");
+    return value;
+}
+
+/**
+ * Anthropic with exactly one installation credential. `PI_ANTHROPIC_AUTH=proxy` sends every request to the internal
+ * subscription proxy with its shared key; otherwise only the API key. Neither reads a bearer, subscription token or
+ * federation from the environment.
  */
 function anthropicModels(env: NodeJS.ProcessEnv): ReturnType<typeof createModels> {
     // Compose passes unset variables as empty strings.
     const auth = env.PI_ANTHROPIC_AUTH || "api_key";
-    if (auth === "oauth") {
+    if (auth === "proxy") {
+        const baseUrl = proxyUrl(env.ANTHROPIC_PROXY_URL);
+        const apiKey = proxyKey(env.ANTHROPIC_PROXY_KEY);
         const models = createModels({
-            credentials: ServiceAnthropicCredentials.fromEnv(env),
             authContext: { env: () => Promise.resolve(undefined), fileExists: () => Promise.resolve(false) },
         });
         const anthropic = anthropicProvider();
-        // Without the API key handler, a missing login is "not configured", never an ambient key. The store performs
-        // every refresh itself; Pi's own refresh path must never send a token.
+        // Only the API key method remains, and it resolves only to the proxy. Without the OAuth method Pi can never
+        // log in or refresh a subscription token here.
         models.setProvider({
             ...anthropic,
             auth: {
-                oauth: {
-                    ...anthropic.auth.oauth!,
-                    refresh: () => Promise.reject(new Error("model_credential_refresh_failed")),
+                apiKey: {
+                    ...anthropic.auth.apiKey!,
+                    resolve: async ({ signal }) => {
+                        signal.throwIfAborted();
+                        return { auth: { apiKey, baseUrl }, source: "anthropic proxy" };
+                    },
                 },
             },
         });
@@ -54,7 +94,7 @@ function anthropicModels(env: NodeJS.ProcessEnv): ReturnType<typeof createModels
     if (auth !== "api_key") throw new Error("model_provider_not_supported");
     const key = env.ANTHROPIC_API_KEY;
     // Pi 1.5.2 treats the OAuth marker anywhere in a key as a subscription credential.
-    if (typeof key !== "string" || !/^sk-ant-api[0-9]+-[A-Za-z0-9_-]+$/.test(key) || key.includes("sk-ant-oat")) {
+    if (typeof key !== "string" || !/^sk-ant-api[0-9]+-[A-Za-z0-9_-]+$/.test(key) || key.includes(subscriptionMarker)) {
         throw new Error("ANTHROPIC_API_KEY must be an Anthropic API key");
     }
     const models = createModels({
@@ -121,16 +161,11 @@ const credentialFailures = new Set([
     "model_not_configured",
     "model_credential_invalid",
     "model_credential_refresh_failed",
-    "model_credential_persist_failed",
-    "model_credential_renewal_unconfirmed",
-    "model_credential_login_required",
-    "anthropic_oauth_revoked",
-    "anthropic_oauth_unauthorized",
-    "anthropic_oauth_forbidden",
-    "anthropic_oauth_rate_limited",
+    "anthropic_proxy_url_invalid",
+    "anthropic_proxy_key_invalid",
 ]);
 
-/** The fixed credential code of a failed turn, for the operator log. Never returns provider or token text. */
+/** The fixed configuration or credential code of a failed turn, for the operator log. Never returns provider text. */
 export function credentialFailureCode(error: unknown): string | undefined {
     if (!(error instanceof Error)) return undefined;
     const code = error.message.split(": ").at(-1);

@@ -584,7 +584,7 @@ export class AgentManager {
             }
         } catch (error) {
             // The durable fence decides eligibility; never log the request, event ID or provider error.
-            // A fixed credential code (expired, revoked or refused login) tells the operator to act.
+            // A fixed configuration or credential code tells the operator to act.
             const code = credentialFailureCode(error);
             if (code) console.error("Agent turn interrupted", code);
             else console.error("Agent turn interrupted");

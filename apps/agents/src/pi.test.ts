@@ -8,6 +8,8 @@ Please see LICENSE in the repository root for full details.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync, readFileSync } from "node:fs";
+import { createServer, type IncomingHttpHeaders } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -164,6 +166,150 @@ void test("Anthropic opens its own empty Pi file and leaves the Codex history fi
         process.env = previous;
     }
     assert.equal(readFileSync(codex, "utf8"), "fixture-codex-history");
+});
+
+const proxyKey = "element-agents-proxy-key-0123456789abcdef";
+
+/** Environment of an installation in proxy mode, plus every ambient credential the mode must ignore. */
+function proxyEnvironment(url: string, overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+    return {
+        PI_PROVIDER: "anthropic",
+        PI_ANTHROPIC_AUTH: "proxy",
+        ANTHROPIC_PROXY_URL: url,
+        ANTHROPIC_PROXY_KEY: proxyKey,
+        ANTHROPIC_API_KEY: "sk-ant-api03-unused",
+        ANTHROPIC_AUTH_TOKEN: "unused-bearer",
+        ANTHROPIC_OAUTH_TOKEN: "sk-ant-oat01-unused",
+        OPENAI_API_KEY: "unused-openai",
+        ...overrides,
+    };
+}
+
+void test("Anthropic proxy mode resolves only the proxy key and address", async () => {
+    const { models, provider } = createInstallationModels(proxyEnvironment("http://anthropic-proxy:8788"));
+    assert.equal(provider, "anthropic");
+    assert.equal(models.getModel(provider, "claude-sonnet-4-6")?.api, "anthropic-messages");
+    assert.deepEqual((await models.getAuth(provider))?.auth, {
+        apiKey: proxyKey,
+        baseUrl: "http://anthropic-proxy:8788",
+    });
+    assert.equal(models.getProviders().find((p) => p.id === provider)?.auth.oauth, undefined);
+    assert.equal(await models.getAuth("openai"), undefined);
+    assert.equal(await models.getAuth("openai-codex"), undefined);
+});
+
+void test("Anthropic proxy mode rejects a subscription-looking key and unsafe addresses", () => {
+    const keys = [
+        undefined,
+        "",
+        "short",
+        "element-agents-proxy-key with space-0123456789",
+        "element-agents-proxy-key-0123456789-sk-ant-oat01-x",
+        "sk-ant-oat01-0123456789abcdef0123456789abcdef",
+        "x".repeat(257),
+    ];
+    for (const key of keys)
+        assert.throws(
+            () =>
+                createInstallationModels(proxyEnvironment("http://anthropic-proxy:8788", { ANTHROPIC_PROXY_KEY: key })),
+            { message: "anthropic_proxy_key_invalid" },
+        );
+    const urls = [
+        undefined,
+        "",
+        "anthropic-proxy:8788",
+        "ftp://anthropic-proxy",
+        "http://user:pass@anthropic-proxy:8788",
+        "http://anthropic-proxy:8788/v1",
+        "http://anthropic-proxy:8788/?x=1",
+        "http://anthropic-proxy:8788/#x",
+    ];
+    for (const url of urls)
+        assert.throws(() => createInstallationModels(proxyEnvironment("", { ANTHROPIC_PROXY_URL: url })), {
+            message: "anthropic_proxy_url_invalid",
+        });
+    for (const auth of ["oauth", "subscription"])
+        assert.throws(() => createInstallationModels(proxyEnvironment("http://p:1", { PI_ANTHROPIC_AUTH: auth })), {
+            message: "model_provider_not_supported",
+        });
+});
+
+/** One complete streamed Messages response with only text. */
+function textStream(text: string): string {
+    const events: [string, unknown][] = [
+        [
+            "message_start",
+            {
+                type: "message_start",
+                message: {
+                    id: "msg_fixture",
+                    type: "message",
+                    role: "assistant",
+                    model: "claude-sonnet-4-6",
+                    content: [],
+                    stop_reason: null,
+                    usage: { input_tokens: 3, output_tokens: 0 },
+                },
+            },
+        ],
+        ["content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }],
+        ["content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } }],
+        ["content_block_stop", { type: "content_block_stop", index: 0 }],
+        ["message_delta", { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 2 } }],
+        ["message_stop", { type: "message_stop" }],
+    ];
+    return events.map(([event, data]) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`).join("");
+}
+
+void test("Anthropic proxy mode sends Pi's plain API-key request to the proxy, without Pi's subscription imitation", async (t) => {
+    const requests: { url: string; headers: IncomingHttpHeaders; body: Record<string, unknown> }[] = [];
+    const proxy = createServer((request, response) => {
+        const chunks: Buffer[] = [];
+        request.on("data", (chunk: Buffer) => chunks.push(chunk));
+        request.on("end", () => {
+            requests.push({
+                url: request.url ?? "",
+                headers: request.headers,
+                body: JSON.parse(Buffer.concat(chunks).toString("utf8")),
+            });
+            response.writeHead(200, { "content-type": "text/event-stream" });
+            response.end(textStream("proxied answer"));
+        });
+    });
+    await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+    t.after(() => proxy.close());
+    const url = `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`;
+    const dir = mkdtempSync(path.join(tmpdir(), "clawdia-proxy-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const machine = {} as FirecrackerMachine;
+    const conversation = await PiConversation.open(
+        conversationFile(dir, { PI_PROVIDER: "anthropic" }),
+        "Ada",
+        "Helps the newsroom.",
+        "claude-sonnet-4-6",
+        { prepare: async () => {}, machine, record: () => {} },
+        undefined,
+        () => createInstallationModels(proxyEnvironment(url)),
+    );
+    try {
+        assert.equal(await conversation.reply("$event", "hello"), "proxied answer");
+    } finally {
+        await conversation.close();
+    }
+    assert.equal(requests.length, 1);
+    const [sent] = requests;
+    assert.match(sent.url, /^\/v1\/messages(\?beta=true)?$/);
+    assert.equal(sent.headers["x-api-key"], proxyKey);
+    assert.equal(sent.headers.authorization, undefined);
+    assert.doesNotMatch(String(sent.headers["anthropic-beta"] ?? ""), /claude-code|oauth/);
+    assert.notEqual(sent.headers["x-app"], "cli");
+    const system = JSON.stringify(sent.body.system);
+    assert.doesNotMatch(system, /Claude Code/);
+    assert.match(system, /Your name is Ada\. Helps the newsroom\./);
+    const tools = (sent.body.tools as { name: string }[]).map((tool) => tool.name);
+    assert.deepEqual(tools.toSorted(), ["read_file", "restart_machine", "write_file"]);
+    // The real prompt and tool names the proxy rewrites; kept visible for its default replacement list.
+    t.diagnostic(`system=${system} tools=${tools.join(",")}`);
 });
 
 void test("selects Codex explicitly and resolves only the lab access credential", async () => {
