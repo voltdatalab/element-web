@@ -14,12 +14,13 @@ import path from "node:path";
 import { loadConfig } from "./config.ts";
 import { CredentialFile } from "./CredentialFile.ts";
 import { LoginRefused, runLogin } from "./login.ts";
-import { startProxy } from "./service.ts";
+import { startProxy, type RunningProxy } from "./service.ts";
 import { StoreLock } from "./StoreLock.ts";
 import { ACCESS, active, deferred, hasFlock, tempDir } from "./testSupport.ts";
 
 // The lock is flock(2) through /usr/bin/flock, as in the proxy image; macOS has neither.
-const linuxOnly = { skip: hasFlock ? false : "needs /usr/bin/flock (Linux)" };
+// A broken lock must fail these tests, never hang them: every test has a timeout and closes what it opened.
+const linuxOnly = { skip: hasFlock ? false : "needs /usr/bin/flock (Linux)", timeout: 20_000 };
 const KEY = "proxy-shared-key-0123456789abcdef0123";
 
 const isLocked = (error: unknown): boolean => error instanceof Error && error.message === "store_locked";
@@ -27,13 +28,17 @@ const isLocked = (error: unknown): boolean => error instanceof Error && error.me
 void test("only one of two concurrent owners gets the store", linuxOnly, async (t) => {
     const dir = tempDir(t);
     const results = await Promise.allSettled([StoreLock.acquire(dir), StoreLock.acquire(dir)]);
+    t.after(async () => {
+        for (const result of results) if (result.status === "fulfilled") await result.value.release();
+    });
     const held = results.filter((result) => result.status === "fulfilled");
     const refused = results.filter((result) => result.status === "rejected");
     assert.equal(held.length, 1);
     assert.equal(refused.length, 1);
     assert.ok(isLocked((refused[0] as PromiseRejectedResult).reason));
     await (held[0] as PromiseFulfilledResult<StoreLock>).value.release();
-    await (await StoreLock.acquire(dir)).release();
+    const again = await StoreLock.acquire(dir);
+    t.after(() => again.release());
 });
 
 void test("the lock goes away with a killed owner process", linuxOnly, async (t) => {
@@ -59,7 +64,8 @@ void test("the lock goes away with a killed owner process", linuxOnly, async (t)
     const exited = new Promise((resolve) => child.once("exit", resolve));
     child.kill("SIGKILL");
     await exited;
-    await (await StoreLock.acquire(dir)).release();
+    const again = await StoreLock.acquire(dir);
+    t.after(() => again.release());
 });
 
 void test("serve and login exclude each other on the same volume", linuxOnly, async (t) => {
@@ -75,6 +81,17 @@ void test("serve and login exclude each other on the same volume", linuxOnly, as
     await file.write(active(), null);
     const never = (async () => assert.fail("no network")) as typeof fetch;
     const deps = { upstream: never, tokenTransport: never, log: () => {} };
+    const opened: RunningProxy[] = [];
+    const stop = new AbortController();
+    t.after(async () => {
+        stop.abort();
+        for (const proxy of opened) await proxy.close().catch(() => {});
+    });
+    const start = async (): Promise<RunningProxy> => {
+        const proxy = await startProxy(config, deps);
+        opened.push(proxy);
+        return proxy;
+    };
     const loginWith = (signal?: AbortSignal, readCode?: () => Promise<string>): Promise<void> =>
         runLogin({
             file,
@@ -88,24 +105,22 @@ void test("serve and login exclude each other on the same volume", linuxOnly, as
         });
 
     // A running proxy keeps every login out.
-    const running = await startProxy(config, deps);
+    const running = await start();
     await assert.rejects(loginWith(), (error) => error instanceof LoginRefused && error.message === "store_locked");
-    await assert.rejects(startProxy(config, deps), isLocked);
+    await assert.rejects(start(), isLocked);
     await running.close();
 
     // A login in progress keeps the proxy from starting; once it ends, the proxy starts.
     const prompted = deferred();
-    const stop = new AbortController();
     const pending = loginWith(stop.signal, () => {
         prompted.resolve();
         return new Promise((_, reject) => stop.signal.addEventListener("abort", () => reject(new Error("aborted"))));
     });
     await prompted.promise;
-    await assert.rejects(startProxy(config, deps), isLocked);
+    await assert.rejects(start(), isLocked);
     stop.abort();
     await assert.rejects(pending);
-    const after = await startProxy(config, deps);
-    await after.close();
+    await (await start()).close();
     // Nothing was written by the refused or aborted logins.
     assert.equal(JSON.parse(readFileSync(config.credentialFile, "utf8")).access, ACCESS);
 });
