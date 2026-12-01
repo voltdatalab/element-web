@@ -13,7 +13,8 @@ import MatrixBotSdk from "matrix-bot-sdk";
 import { logMatrixError } from "./AgentMatrixClient.ts";
 import { AgentStore } from "./store.ts";
 import { AgentManager } from "./matrix.ts";
-import { createInstallationModels } from "./pi.ts";
+import { createInstallationModels, delegationProviders } from "./pi.ts";
+import { assertTierModels, readModelTiers } from "./modelTiers.ts";
 import { ServiceCodexCredentials } from "./ServiceCodexCredentials.ts";
 import { describeStartupError, loadDelegationFactories, readDelegationConfig } from "./delegationConfig.ts";
 
@@ -132,11 +133,16 @@ export async function main(): Promise<void> {
     const model = process.env.PI_MODEL;
     const { allowed, stateDir } = agentEnvironment();
     if (!homeserver || !serverName || !adminToken || !model || !allowed.size) throw new Error("service_not_configured");
-    const { provider } = createInstallationModels();
+    const { models, provider } = createInstallationModels();
+    // Child models per factory tier are checked against the provider's catalog before anything starts.
+    const modelTiers = readModelTiers();
+    assertTierModels(modelTiers, (id) => !!models.getModel(provider, id));
     // Factories load once, from the service's own files, before any agent starts.
     const delegation = readDelegationConfig();
-    if (delegation.enabled && provider !== "openai-codex") throw new Error("delegation_requires_service_codex");
-    if (delegation.enabled) await ServiceCodexCredentials.fromEnv(process.env, true).read(provider);
+    if (delegation.enabled && !delegationProviders.includes(provider))
+        throw new Error("delegation_requires_service_codex");
+    if (delegation.enabled && provider === "openai-codex")
+        await ServiceCodexCredentials.fromEnv(process.env, true).read(provider);
     const factories = delegation.enabled
         ? await loadDelegationFactories(delegation, path.join(import.meta.dirname, "factories"))
         : undefined;
@@ -149,7 +155,15 @@ export async function main(): Promise<void> {
     });
     const store = new AgentStore(path.join(stateDir, "agents.sqlite"));
     const manager = new AgentManager(
-        { homeserver, serverName, adminToken, model, stateDir, ...(factories ? { delegation: factories } : {}) },
+        {
+            homeserver,
+            serverName,
+            adminToken,
+            model,
+            stateDir,
+            modelTiers,
+            ...(factories ? { delegation: factories } : {}),
+        },
         store,
     );
     const server = createAgentHttpServer(manager, allowed, serverName);

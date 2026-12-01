@@ -12,18 +12,29 @@ import path from "node:path";
 import { ConversationUsage } from "./conversationUsage.ts";
 import { brief, canonical, checkDelegation, childInstructions } from "./delegation.ts";
 import type { ResolvedFactory } from "./factoryTypes.ts";
-import { PiConversation, createInstallationModels, finalPiAnswer } from "./pi.ts";
+import {
+    PiConversation,
+    childConversationFileName,
+    conversationFileName,
+    createInstallationModels,
+    finalPiAnswer,
+    recordedConversationFile,
+} from "./pi.ts";
 import type { Delegation } from "./delegationTypes.ts";
 import type { AgentStore } from "./store.ts";
 
-/** One private, tool-free Pi file per durable reservation, never the parent registry or transcript. */
+/**
+ * One private, tool-free Pi file per durable reservation, never the parent registry or transcript. A child runs in the
+ * provider family of the parent turn that reserved it and is never opened under another one.
+ */
 export class FactoryChildren {
     public constructor(
         privateStore: AgentStore,
         agent: string,
         folder: string,
         factory: ResolvedFactory,
-        model: string,
+        /** The service model, or the model for a child's recorded tier. */
+        model: string | ((tier: string) => string),
         audience: () => Promise<boolean>,
         installation = createInstallationModels,
     ) {
@@ -39,7 +50,7 @@ export class FactoryChildren {
     private readonly agent: string;
     private readonly folder: string;
     private readonly factory: ResolvedFactory;
-    private readonly model: string;
+    private readonly model: string | ((tier: string) => string);
     private readonly audience: () => Promise<boolean>;
     private readonly installation: typeof createInstallationModels;
 
@@ -49,10 +60,25 @@ export class FactoryChildren {
         await this.active.get(id)?.abort();
     }
 
+    /** The parent turn's Pi file, as recorded when the turn was reserved. */
+    private parentFile(row: Delegation): string {
+        return this.store.delegationParentFile(this.agent, row.id);
+    }
+
+    private childFile(row: Delegation): string {
+        return path.join(this.folder, childConversationFileName(row.id, this.parentFile(row)));
+    }
+
+    /** A child reserved under another provider family is left untouched until that provider is back. */
+    private foreign(row: Delegation): boolean {
+        return this.parentFile(row) !== conversationFileName();
+    }
+
     /** Resume only service reservations with an undelivered original execution; never wake its parent Pi scheduler. */
     public async recover(): Promise<void> {
         const db = this.store.database;
         for (const row of this.store.delegations(this.agent).filter((d) => d.state === "running")) {
+            if (this.foreign(row)) continue;
             const work = db.prepare("SELECT args,phase FROM child_work WHERE agent=? AND id=?").get(this.agent, row.id);
             if (work?.phase === "dispatch" && this.provenParent(row) && this.restoreTerminal(row, work.args)) continue;
             if (work?.phase !== "reserved" || !this.provenParent(row)) {
@@ -119,8 +145,7 @@ export class FactoryChildren {
             (!row.approval_event_id || row.task_id !== row.approval_event_id || !this.ownerReceipt(row))
         )
             return false;
-        const file = path.join(this.folder, `child-${row.id}.sqlite`);
-        const answer = finalPiAnswer(file, this.childInput(row), brief(args.args));
+        const answer = finalPiAnswer(this.childFile(row), this.childInput(row), brief(args.args));
         if (answer === undefined) return false;
         this.complete(row, answer);
         return true;
@@ -161,7 +186,7 @@ export class FactoryChildren {
         try {
             if (createHash("sha256").update(`${this.agent}:${row.first_task_id}`).digest("hex").slice(0, 8) !== row.id)
                 return false;
-            const file = path.join(this.folder, "pi.sqlite");
+            const file = recordedConversationFile(this.folder, this.parentFile(row));
             if (!lstatSync(file).isFile()) return false;
             pi = new DatabaseSync(file, { readOnly: true });
             const original = this.store.database
@@ -219,7 +244,13 @@ export class FactoryChildren {
         try {
             return await this.execute(id, approval);
         } catch (error) {
-            if (error instanceof Error && ["owner_dm_unavailable", "child_unavailable"].includes(error.message))
+            // A foreign provider is not a lost execution: switching back resumes the child where it was.
+            if (
+                error instanceof Error &&
+                ["owner_dm_unavailable", "child_unavailable", "model_mismatch_existing_conversation"].includes(
+                    error.message,
+                )
+            )
                 throw error;
             const db = this.store.database;
             db.exec("BEGIN IMMEDIATE");
@@ -254,6 +285,7 @@ export class FactoryChildren {
             typeof work.args !== "string"
         )
             throw new Error("child_not_authorized");
+        if (this.foreign(row)) throw new Error("model_mismatch_existing_conversation");
         const check = checkDelegation(factory, JSON.parse(work.args), 1);
         if (
             !check.ok ||
@@ -299,7 +331,7 @@ export class FactoryChildren {
                 throw new Error("child_not_authorized");
         };
         await authorize();
-        const file = path.join(this.folder, `child-${id}.sqlite`);
+        const file = this.childFile(row);
         const stat = lstatSync(file, { throwIfNoEntry: false });
         if (!stat && ["-wal", "-shm", "-journal"].some((suffix) => lstatSync(file + suffix, { throwIfNoEntry: false })))
             throw new Error("child_execution_lost");
@@ -323,7 +355,7 @@ export class FactoryChildren {
             file,
             check.args.role,
             childInstructions(check.args.role, check.role),
-            this.model,
+            typeof this.model === "string" ? this.model : this.model(row.model_tier),
             undefined,
             authorize,
             this.installation,

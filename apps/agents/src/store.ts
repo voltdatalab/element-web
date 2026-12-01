@@ -177,6 +177,36 @@ export class AgentStore {
         }
     }
 
+    /**
+     * The Pi file of the parent turn that reserved a delegation (its provider family). Rows from before that record,
+     * or from Codex, use `pi.sqlite`.
+     */
+    public delegationParentFile(agentId: string, id: string): string {
+        const row = this.database
+            .prepare(
+                `SELECT coalesce(p.file,'pi.sqlite') AS file FROM delegations d LEFT JOIN turn_pi_files p
+                ON p.agent_id=d.agent_id AND p.event_id=d.request_event_id WHERE d.agent_id=? AND d.id=?`,
+            )
+            .get(agentId, id);
+        if (typeof row?.file !== "string") throw new Error("child_not_authorized");
+        return row.file;
+    }
+
+    /**
+     * Refuse to start delegation under a provider other than the one each pending child was reserved under: such a
+     * child would run, or be resumed, in another provider. Drain the factory with the old provider first.
+     */
+    public assertDelegationProvider(file: string): void {
+        const row = this.database
+            .prepare(
+                `SELECT 1 FROM delegations d LEFT JOIN turn_pi_files p ON p.agent_id=d.agent_id AND p.event_id=d.request_event_id
+                WHERE (d.state IN ('awaiting_owner','approved','running') OR EXISTS (SELECT 1 FROM owner_notices n
+                WHERE n.agent_id=d.agent_id AND n.delegation_id=d.id AND n.delivered!=1)) AND coalesce(p.file,'pi.sqlite')!=? LIMIT 1`,
+            )
+            .get(file);
+        if (row) throw new Error("delegation_provider_drain_required");
+    }
+
     public bindFactory(agent: string): void {
         this.transaction(() => {
             this.database

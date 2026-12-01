@@ -9,7 +9,7 @@ import { DatabaseSync } from "node:sqlite";
 import { lstatSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { pulseInterval, turnSample } from "./TurnActivity.ts";
-import { conversationFileNames, finalPiAnswer, recordedConversationFile } from "./pi.ts";
+import { childConversationFileName, conversationFileNames, finalPiAnswer, recordedConversationFile } from "./pi.ts";
 import { roomRevisionFolder, roomTurnPrompt } from "./roomTurnFiles.ts";
 import { lstat, readdir } from "node:fs/promises";
 import path from "node:path";
@@ -29,6 +29,17 @@ async function checkPi(file: string): Promise<void> {
             pi.prepare("SELECT 1 FROM submissions WHERE status NOT IN ('done','unanswered') LIMIT 1").get()
         )
             throw new Error("pi_execution_quarantined");
+    } finally {
+        pi.close();
+    }
+}
+
+/** A Pi file that recorded a factory root baseline (the parent was configured for the factory in it). */
+function hasFactoryRoot(file: string): boolean {
+    if (!lstatSync(file, { throwIfNoEntry: false })?.isFile()) return false;
+    const pi = new DatabaseSync(file, { readOnly: true });
+    try {
+        return !!pi.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='factory_root_baselines'").get();
     } finally {
         pi.close();
     }
@@ -120,6 +131,13 @@ export async function downgradeTurns(folder: string, factoryOnly = false): Promi
             )
                 throw new Error("factory_dm_unresolved");
             const parents: string[] = [];
+            // Each delegation ran under the provider family of the parent turn that reserved it.
+            const recorded = !!db
+                .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='turn_pi_files'")
+                .get();
+            const parentFile = recorded
+                ? "coalesce((SELECT file FROM turn_pi_files p WHERE p.agent_id=d.agent_id AND p.event_id=d.request_event_id),'pi.sqlite')"
+                : "'pi.sqlite'";
             for (const { id } of db.prepare("SELECT id FROM agents").all()) {
                 if (typeof id !== "string" || !/^[a-z0-9-]+$/i.test(id)) throw new Error("invalid_agent_directory");
                 const agent = path.join(folder, id);
@@ -127,12 +145,12 @@ export async function downgradeTurns(folder: string, factoryOnly = false): Promi
                     if (e.code !== "ENOENT") throw e;
                 });
                 if (folderStat && !folderStat.isDirectory()) throw new Error("invalid_agent_directory");
-                if (
-                    factorySchema &&
-                    db.prepare("SELECT 1 FROM delegations WHERE agent_id=? LIMIT 1").get(id) &&
-                    !(await lstat(path.join(agent, "pi.sqlite"))).isFile()
-                )
-                    throw new Error("invalid_parent_path");
+                if (factorySchema)
+                    for (const { file } of db
+                        .prepare(`SELECT DISTINCT ${parentFile} AS file FROM delegations d WHERE d.agent_id=?`)
+                        .all(id))
+                        if (!(await lstat(recordedConversationFile(agent, String(file)))).isFile())
+                            throw new Error("invalid_parent_path");
                 // Every provider's file must be idle: a turn may have run in either one.
                 for (const name of conversationFileNames) await checkPi(path.join(agent, name));
                 if (
@@ -148,19 +166,34 @@ export async function downgradeTurns(folder: string, factoryOnly = false): Promi
                     }))
                 )
                     parents.push(path.join(agent, "pi.sqlite"));
+                // An Anthropic parent was configured for the factory in its own file: restore that root too.
+                const anthropicParent = path.join(agent, "pi-anthropic.sqlite");
+                if (
+                    factorySchema &&
+                    folderStat &&
+                    db
+                        .prepare(
+                            "SELECT 1 FROM factory_parents WHERE agent=? AND agent NOT IN (SELECT agent FROM factory_released)",
+                        )
+                        .get(id) &&
+                    hasFactoryRoot(anthropicParent)
+                )
+                    parents.push(anthropicParent);
                 const files = await readdir(agent, { withFileTypes: true }).catch((e: NodeJS.ErrnoException) => {
                     if (e.code !== "ENOENT") throw e;
                     return [];
                 });
                 if (factorySchema)
                     for (const work of db
-                        .prepare("SELECT id FROM child_work WHERE agent=? AND phase='dispatch'")
+                        .prepare(
+                            `SELECT w.id,${parentFile} AS file FROM child_work w JOIN delegations d ON d.agent_id=w.agent AND d.id=w.id WHERE w.agent=? AND w.phase='dispatch'`,
+                        )
                         .all(id)) {
-                        if (!files.some((f) => f.name === `child-${work.id}.sqlite` && f.isFile()))
-                            throw new Error("missing_child_file");
+                        const name = childConversationFileName(String(work.id), String(work.file));
+                        if (!files.some((f) => f.name === name && f.isFile())) throw new Error("missing_child_file");
                     }
                 for (const child of files.filter((f) => f.name.startsWith("child-"))) {
-                    if (!/^child-[a-f0-9]{8}\.sqlite(?:-wal|-shm)?$/.test(child.name) || !child.isFile())
+                    if (!/^child-[a-f0-9]{8}(?:-anthropic)?\.sqlite(?:-wal|-shm)?$/.test(child.name) || !child.isFile())
                         throw new Error("invalid_child_path");
                     const base = child.name.replace(/-(wal|shm)$/u, "");
                     if (!files.some((f) => f.name === base && f.isFile())) throw new Error("invalid_child_path");

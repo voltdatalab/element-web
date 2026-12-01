@@ -7,6 +7,7 @@ Please see LICENSE in the repository root for full details.
 
 import { FactoryManifestError, ID_PATTERN, loadFactory } from "./FactoryManifest.ts";
 import type { ResolvedFactory } from "./factoryTypes.ts";
+import { ModelTiersError } from "./modelTiers.ts";
 
 /** Agent ids the store creates (`randomUUID()`). */
 const AGENT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -79,5 +80,8 @@ export async function loadDelegationFactories(
 export function describeStartupError(error: unknown): string | undefined {
     if (error instanceof DelegationConfigError) return error.code;
     if (error instanceof FactoryManifestError) return `factory_manifest_invalid ${error.code} ${error.path}`;
+    if (error instanceof ModelTiersError) return error.code;
+    // A provider switch with children still pending: drain the factory with the previous provider first.
+    if (error instanceof Error && error.message === "delegation_provider_drain_required") return error.message;
     return undefined;
 }

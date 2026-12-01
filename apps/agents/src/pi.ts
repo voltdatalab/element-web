@@ -129,6 +129,21 @@ export function recordedConversationFile(folder: string, name: string): string {
     return path.join(folder, name);
 }
 
+/**
+ * The Pi file of a delegated child, in the provider family of the parent turn that reserved it (`parentFile`, as
+ * recorded for that turn). The OpenAI/Codex name is unchanged; an Anthropic child gets its own name, so a child
+ * started under one provider is never opened by the other.
+ */
+export function childConversationFileName(id: string, parentFile: string): string {
+    if (!/^[a-f0-9]{8}$/u.test(id)) throw new Error("invalid_child_id");
+    if (parentFile === "pi.sqlite") return `child-${id}.sqlite`;
+    if (parentFile === "pi-anthropic.sqlite") return `child-${id}-anthropic.sqlite`;
+    throw new Error("unsafe_pi_path");
+}
+
+/** Providers whose parent and child resolve the same service credential without sharing mutable state. */
+export const delegationProviders: readonly string[] = ["openai-codex", "anthropic"];
+
 /** Resolve only the installation's explicitly selected provider and private credentials. */
 export function createInstallationModels(
     env: NodeJS.ProcessEnv = process.env,
@@ -339,7 +354,8 @@ export class PiConversation {
     ): Promise<PiConversation> {
         await authorize?.();
         const { models, provider } = installation(undefined, !!(delegation || childTurns));
-        if ((delegation || childTurns) && provider !== "openai-codex")
+        // Codex needs its own OAuth store (checked by the resolver); Anthropic resolves the proxy or API key from env.
+        if ((delegation || childTurns) && !delegationProviders.includes(provider))
             throw new Error("delegation_requires_service_codex");
         if (!models.getModel(provider, modelId)) throw new Error("model_not_supported");
         const registry = createRegistry();
