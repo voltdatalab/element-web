@@ -743,3 +743,54 @@ void test("the refresh boundary returns only fixed errors", async (t) => {
         assert.ok(!["fixture-sensitive", refresh, rotated.refresh].some((secret) => text.includes(secret)));
     }
 });
+
+/** Install a login in a separate process whose `lstat` of the record follows `plan`, one entry per call. */
+async function installWithReads(env: NodeJS.ProcessEnv, file: string, plan: string[]): Promise<string> {
+    const script = `import fs from "node:fs/promises";
+        import { syncBuiltinESMExports } from "node:module";
+        const [file, plan] = process.argv.slice(1);
+        const steps = plan.split(",");
+        const lstat = fs.lstat;
+        fs.lstat = async (target, ...rest) => {
+            if (target === file && steps.length) {
+                const step = steps.shift();
+                if (step !== "real") throw Object.assign(new Error("fixture-sensitive"), { code: step });
+            }
+            return lstat(target, ...rest);
+        };
+        syncBuiltinESMExports();
+        const { installServiceAnthropicLogin } = await import(${JSON.stringify(new URL("./ServiceAnthropicCredentials.ts", import.meta.url).href)});
+        try {
+            await installServiceAnthropicLogin({ access: "sk-ant-oat01-fixture-intruder-access", refresh: "sk-ant-ort01-fixture-intruder-0000", expires: Date.now() + 3600000 });
+            process.stdout.write("installed");
+        } catch (error) {
+            process.stdout.write(error.message);
+        }`;
+    const { stdout } = await promisify(execFile)(
+        process.execPath,
+        ["--input-type=module", "-e", script, file, plan.join(",")],
+        { env: { ...env, PATH: process.env.PATH, NODE_NO_WARNINGS: "1" } },
+    );
+    return stdout;
+}
+
+void test("only ENOENT reads as an empty store: a failed read never lets a login overwrite a record", async (t) => {
+    const { env, store, file } = await fixture(t);
+    await store.installLogin({ ...stale, expires: Date.now() + 3_600_000 });
+    const active = await readFile(file, "utf8");
+    const renewing = JSON.stringify({ state: "renewing", from: fingerprint(stale.refresh), since: 1 });
+    for (const [record, plan, outcome] of [
+        // I/O error on the first read, under the lock.
+        [active, ["EIO"], "model_credential_invalid"],
+        [active, ["EACCES"], "model_credential_invalid"],
+        // The first read missed the record; the second read under the lock fails or finds it.
+        [active, ["ENOENT", "EIO"], "model_credential_invalid"],
+        [active, ["ENOENT", "real"], "model_credential_already_installed"],
+        [renewing, ["ENOENT", "real"], "model_credential_already_installed"],
+        ["fixture-unreadable", ["ENOENT", "real"], "model_credential_invalid"],
+    ] as const) {
+        await writeFile(file, record);
+        assert.equal(await installWithReads(env, file, [...plan]), outcome);
+        assert.equal(await readFile(file, "utf8"), record);
+    }
+});

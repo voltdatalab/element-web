@@ -7,7 +7,7 @@ Please see LICENSE in the repository root for full details.
 
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { constants, lstatSync } from "node:fs";
+import { constants, lstatSync, type Stats } from "node:fs";
 import { lstat, mkdir, open, rename, unlink } from "node:fs/promises";
 import path from "node:path";
 import type {
@@ -96,6 +96,16 @@ function assertNoLinks(file: string): void {
     }
 }
 
+/** Only ENOENT means absent; any other failure to look is a closed failure, never an empty store. */
+async function absentOrStat(file: string): Promise<Stats | undefined> {
+    try {
+        return await lstat(file);
+    } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+        throw invalid();
+    }
+}
+
 function within(child: string, parent: string): boolean {
     const relative = path.relative(parent, child);
     return (
@@ -181,11 +191,11 @@ export class ServiceAnthropicCredentials implements CredentialStore {
 
     private async load(): Promise<StoredRecord | undefined> {
         assertNoLinks(this.file);
-        const dir = await lstat(this.directory).catch(() => undefined);
+        const dir = await absentOrStat(this.directory);
         if (!dir) return undefined;
         if (!dir.isDirectory() || (Number(dir.mode) & 0o777) !== 0o700 || dir.uid !== process.getuid?.())
             throw invalid();
-        const info = await lstat(this.file).catch(() => undefined);
+        const info = await absentOrStat(this.file);
         if (!info) return undefined;
         if (
             !info.isFile() ||
@@ -194,7 +204,9 @@ export class ServiceAnthropicCredentials implements CredentialStore {
             (Number(info.mode) & 0o777) !== 0o600
         )
             throw invalid();
-        const handle = await open(this.file, constants.O_RDONLY | constants.O_NOFOLLOW);
+        const handle = await open(this.file, constants.O_RDONLY | constants.O_NOFOLLOW).catch(() => {
+            throw invalid();
+        });
         try {
             return parseRecord(JSON.parse(await handle.readFile("utf8")));
         } catch {
@@ -257,8 +269,8 @@ export class ServiceAnthropicCredentials implements CredentialStore {
             } finally {
                 await volume.close();
             }
-            // A new or left-over directory must still be private before the token is written.
-            await this.load();
+            // A new or left-over directory must still be private, and still empty, before the token is written.
+            if (await this.load()) throw new CredentialAlreadyInstalled();
             await this.write(record);
         });
     }
