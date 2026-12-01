@@ -8,7 +8,7 @@ Please see LICENSE in the repository root for full details.
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, lstatSync, type Stats } from "node:fs";
-import { lstat, mkdir, open, rename, unlink } from "node:fs/promises";
+import { lstat, mkdir, open, rename, unlink, type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import type {
     AuthOperationOptions,
@@ -165,17 +165,23 @@ export class ServiceAnthropicCredentials implements CredentialStore {
         });
     }
 
-    private async locked<T>(action: () => Promise<T>, options?: AuthOperationOptions): Promise<T> {
+    /** The volume descriptor must name the directory the checked path names, through no link. */
+    private async verifyVolume(volume: FileHandle): Promise<void> {
+        const [held, named] = [await volume.stat(), await lstat(this.volume)];
+        if (held.dev !== named.dev || held.ino !== named.ino) throw pathInvalid();
+        assertNoLinks(this.file);
+    }
+
+    /**
+     * Run under the exclusive lock on the volume directory, with every file operation bound to descriptors held
+     * since the lock was checked: a later swap or remount of the path cannot redirect them.
+     */
+    private async locked<T>(action: (at: Bound) => Promise<T>, options?: AuthOperationOptions): Promise<T> {
         assertNoLinks(this.file);
         const volume = await open(this.volume, directoryFlags);
+        const at = new Bound(volume, path.basename(this.directory), path.basename(this.file));
         try {
-            // The descriptor must be the directory the checked path names, not one swapped in meanwhile.
-            const same = async (): Promise<void> => {
-                const [held, named] = [await volume.stat(), await lstat(this.volume)];
-                if (held.dev !== named.dev || held.ino !== named.ino) throw pathInvalid();
-                assertNoLinks(this.file);
-            };
-            await same();
+            await this.verifyVolume(volume);
             // flock(1) locks the inherited open file description; the kernel releases it even on process death.
             await new Promise<void>((done, reject) => {
                 const lock = spawn("/usr/bin/flock", ["-x", "-w", "30", "3"], {
@@ -187,21 +193,21 @@ export class ServiceAnthropicCredentials implements CredentialStore {
                 lock.once("close", (code) => (code === 0 ? done() : reject(new Error("model_credential_lock_failed"))));
             });
             options?.signal?.throwIfAborted();
-            // Again after waiting for the lock, before anything is read or written.
-            await same();
-            return await action();
+            // Again after waiting for the lock; from here on only the held descriptors are used.
+            await this.verifyVolume(volume);
+            return await action(at);
         } finally {
+            await at.close();
             await volume.close();
         }
     }
 
-    private async load(): Promise<StoredRecord | undefined> {
-        assertNoLinks(this.file);
-        const dir = await absentOrStat(this.directory);
+    private async load(at: Bound): Promise<StoredRecord | undefined> {
+        const dir = await at.directory();
         if (!dir) return undefined;
-        if (!dir.isDirectory() || (Number(dir.mode) & 0o777) !== 0o700 || dir.uid !== process.getuid?.())
-            throw invalid();
-        const info = await absentOrStat(this.file);
+        const held = await dir.stat();
+        if ((Number(held.mode) & 0o777) !== 0o700 || held.uid !== process.getuid?.()) throw invalid();
+        const info = await absentOrStat(at.path());
         if (!info) return undefined;
         if (
             !info.isFile() ||
@@ -210,7 +216,7 @@ export class ServiceAnthropicCredentials implements CredentialStore {
             (Number(info.mode) & 0o777) !== 0o600
         )
             throw invalid();
-        const handle = await open(this.file, constants.O_RDONLY | constants.O_NOFOLLOW).catch(() => {
+        const handle = await open(at.path(), constants.O_RDONLY | constants.O_NOFOLLOW).catch(() => {
             throw invalid();
         });
         let record: StoredRecord;
@@ -225,7 +231,7 @@ export class ServiceAnthropicCredentials implements CredentialStore {
             // durable. Confirm it under the lock before any use; until then it is not usable.
             if (record.state === "active") {
                 await handle.sync();
-                await this.syncDirectory();
+                await this.syncDirectory(at);
             }
         } catch {
             throw persistFailed();
@@ -235,19 +241,16 @@ export class ServiceAnthropicCredentials implements CredentialStore {
         return record;
     }
 
-    private async syncDirectory(): Promise<void> {
-        const dir = await open(this.directory, directoryFlags);
-        try {
-            await dir.sync();
-        } finally {
-            await dir.close();
-        }
+    private async syncDirectory(at: Bound): Promise<void> {
+        const dir = await at.directory();
+        if (!dir) throw invalid();
+        await dir.sync();
     }
 
-    /** Write a record next to the store file, synced, ready to replace it. */
-    private async stage(record: StoredRecord): Promise<string> {
-        const tmp = `${this.file}.${randomUUID()}.tmp`;
-        const file = await open(tmp, "wx", 0o600);
+    /** Write a record next to the store file, synced, ready to replace it; returns its name in the directory. */
+    private async stage(at: Bound, record: StoredRecord): Promise<string> {
+        const tmp = `${path.basename(this.file)}.${randomUUID()}.tmp`;
+        const file = await open(at.path(tmp), "wx", 0o600);
         // Any failure, including the close, removes the temporary file: it may hold a credential.
         try {
             try {
@@ -257,62 +260,54 @@ export class ServiceAnthropicCredentials implements CredentialStore {
                 await file.close();
             }
         } catch (error) {
-            await unlink(tmp).catch(() => undefined);
+            await unlink(at.path(tmp)).catch(() => undefined);
             throw error;
         }
         return tmp;
     }
 
     /** Replace the record with a staged one; returns only after the directory entry is synced. */
-    private async commit(tmp: string): Promise<void> {
+    private async commit(at: Bound, tmp: string): Promise<void> {
         try {
-            assertNoLinks(this.file);
-            await rename(tmp, this.file);
+            await rename(at.path(tmp), at.path());
         } catch (error) {
-            await unlink(tmp).catch(() => undefined);
+            await unlink(at.path(tmp)).catch(() => undefined);
             throw error;
         }
-        await this.syncDirectory();
+        await this.syncDirectory(at);
     }
 
     /** Replace the record atomically; returns only after the file and its directory entry are synced. */
-    private async write(record: StoredRecord): Promise<void> {
-        await this.commit(await this.stage(record));
+    private async write(at: Bound, record: StoredRecord): Promise<void> {
+        await this.commit(at, await this.stage(at, record));
     }
 
     /** Remove the record: one unlink and a directory sync. */
-    private async remove(): Promise<void> {
-        assertNoLinks(this.file);
-        await unlink(this.file).catch((error: NodeJS.ErrnoException) => {
+    private async remove(at: Bound): Promise<void> {
+        await unlink(at.path()).catch((error: NodeJS.ErrnoException) => {
             if (error.code !== "ENOENT") throw error;
         });
-        await this.syncDirectory();
+        await this.syncDirectory(at);
     }
 
     /** Explicit operator login. Any record, `active` or `renewing`, wins: a replacement moves it away first. */
     public async installLogin(credentials: OAuthCredentials): Promise<void> {
         const record = activeRecord(credentials);
         if (!record.refresh) throw invalid();
-        await this.locked(async () => {
-            if (await this.load()) throw new CredentialAlreadyInstalled();
-            await mkdir(this.directory, { recursive: true, mode: 0o700 });
-            const volume = await open(this.volume, directoryFlags);
-            try {
-                await volume.sync();
-            } finally {
-                await volume.close();
-            }
+        await this.locked(async (at) => {
+            if (await this.load(at)) throw new CredentialAlreadyInstalled();
+            await at.createDirectory();
             // A new or left-over directory must still be private, and still empty, before the token is written.
-            if (await this.load()) throw new CredentialAlreadyInstalled();
-            await this.write(record);
+            if (await this.load(at)) throw new CredentialAlreadyInstalled();
+            await this.write(at, record);
         });
     }
 
     /** The usable credential. A `renewing` record fails closed in every process until a new login. */
     public async read(id: string, options?: AuthOperationOptions): Promise<OAuthCredential | undefined> {
         if (id !== provider) return undefined;
-        return this.locked(async () => {
-            const record = await this.load();
+        return this.locked(async (at) => {
+            const record = await this.load(at);
             if (record?.state === "renewing") throw unconfirmed();
             return record && credentialOf(record);
         }, options);
@@ -332,8 +327,8 @@ export class ServiceAnthropicCredentials implements CredentialStore {
         options?: AuthOperationOptions,
     ): Promise<OAuthCredential | undefined> {
         if (id !== provider) throw new Error("model_provider_not_supported");
-        return this.locked(async () => {
-            const record = await this.load();
+        return this.locked(async (at) => {
+            const record = await this.load(at);
             if (!record) return undefined;
             if (record.state === "renewing") throw unconfirmed();
             const current = credentialOf(record);
@@ -343,10 +338,10 @@ export class ServiceAnthropicCredentials implements CredentialStore {
             const from = createHash("sha256").update(record.refresh).digest("hex");
             const since = Date.now();
             try {
-                await this.write({ state: "renewing", from, since });
+                await this.write(at, { state: "renewing", from, since });
             } catch {
                 // No POST happened, so putting the login back is safe. If that fails too, the record fails closed.
-                await this.write(record).catch(() => undefined);
+                await this.write(at, record).catch(() => undefined);
                 throw persistFailed();
             }
             let next: OAuthCredential;
@@ -357,8 +352,8 @@ export class ServiceAnthropicCredentials implements CredentialStore {
                 const revoked = error instanceof AnthropicOAuthRejected && error.reason === "revoked";
                 if (!revoked && !(error instanceof AnthropicRefreshNotSent)) throw unconfirmed();
                 try {
-                    if (revoked) await this.remove();
-                    else await this.write(record);
+                    if (revoked) await this.remove(at);
+                    else await this.write(at, record);
                 } catch {
                     throw persistFailed();
                 }
@@ -373,22 +368,72 @@ export class ServiceAnthropicCredentials implements CredentialStore {
             // back before the lock is released, so no process sees an `active` record that may not be durable.
             let rollback: string | undefined;
             try {
-                rollback = await this.stage({ state: "renewing", from, since });
-                await this.write(renewed);
+                rollback = await this.stage(at, { state: "renewing", from, since });
+                await this.write(at, renewed);
             } catch {
-                if (rollback) await this.commit(rollback).catch(() => undefined);
+                if (rollback) await this.commit(at, rollback).catch(() => undefined);
                 throw unconfirmed();
             }
-            await unlink(rollback).catch(() => undefined);
+            await unlink(at.path(rollback)).catch(() => undefined);
             return credentialOf(renewed);
         }, options);
     }
 
     public async delete(id: string, options?: AuthOperationOptions): Promise<void> {
         if (id !== provider) return;
-        await this.locked(async () => {
-            if (await this.load()) await this.remove();
+        await this.locked(async (at) => {
+            if (await this.load(at)) await this.remove(at);
         }, options);
+    }
+}
+
+/**
+ * The store directory and record reached only through descriptors: the locked volume and, once it exists, the store
+ * directory opened from it without following a link. `/proc/self/fd` stands in for `openat`, which Node lacks.
+ */
+class Bound {
+    private readonly volume: FileHandle;
+    private readonly name: string;
+    private readonly record: string;
+    private held?: FileHandle;
+
+    public constructor(volume: FileHandle, name: string, record: string) {
+        this.volume = volume;
+        this.name = name;
+        this.record = record;
+    }
+
+    /** The pinned store directory, or undefined if it does not exist yet. */
+    public async directory(): Promise<FileHandle | undefined> {
+        if (this.held) return this.held;
+        try {
+            this.held = await open(`/proc/self/fd/${this.volume.fd}/${this.name}`, directoryFlags);
+            return this.held;
+        } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+            throw invalid();
+        }
+    }
+
+    /** Create the private store directory inside the locked volume and pin it. */
+    public async createDirectory(): Promise<void> {
+        await mkdir(`/proc/self/fd/${this.volume.fd}/${this.name}`, { mode: 0o700 }).catch(
+            (error: NodeJS.ErrnoException) => {
+                if (error.code !== "EEXIST") throw error;
+            },
+        );
+        await this.volume.sync();
+        if (!(await this.directory())) throw invalid();
+    }
+
+    /** A name inside the pinned store directory; the record itself by default. */
+    public path(name = this.record): string {
+        if (!this.held) throw invalid();
+        return `/proc/self/fd/${this.held.fd}/${name}`;
+    }
+
+    public async close(): Promise<void> {
+        await this.held?.close();
     }
 }
 

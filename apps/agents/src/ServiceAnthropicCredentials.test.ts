@@ -314,8 +314,8 @@ for (const [name, response, outcome, message] of outcomes) {
 
 /** Writes of the store, for injecting volume failures in this process only. */
 const storeIo = ServiceAnthropicCredentials.prototype as unknown as {
-    write: (record: { state: string }) => Promise<void>;
-    syncDirectory: () => Promise<void>;
+    write: (at: unknown, record: { state: string }) => Promise<void>;
+    syncDirectory: (at: unknown) => Promise<void>;
 };
 
 void test("if the renewing record cannot be written, nothing is posted and the login stays active", async (t) => {
@@ -325,12 +325,12 @@ void test("if the renewing record cannot be written, nothing is posted and the l
     const fetch = t.mock.method(globalThis, "fetch", () => Promise.resolve(tokenBody()));
     const write = storeIo.write;
     let failed = false;
-    t.mock.method(storeIo, "write", async function (this: unknown, record: { state: string }) {
+    t.mock.method(storeIo, "write", async function (this: unknown, at: unknown, record: { state: string }) {
         if (record.state === "renewing" && !failed) {
             failed = true;
             throw new Error("fixture-sensitive EIO");
         }
-        return write.call(this, record);
+        return write.call(this, at, record);
     });
     await assert.rejects(createInstallationModels(env).models.getAuth(id), (error) =>
         redacted(error, "model_credential_persist_failed"),
@@ -344,9 +344,9 @@ void test("a new credential that cannot be written is never handed out and the r
     await store.installLogin(stale);
     const fetch = t.mock.method(globalThis, "fetch", () => Promise.resolve(tokenBody()));
     const write = storeIo.write;
-    const io = t.mock.method(storeIo, "write", async function (this: unknown, record: { state: string }) {
+    const io = t.mock.method(storeIo, "write", async function (this: unknown, at: unknown, record: { state: string }) {
         if (record.state === "active") throw new Error("fixture-sensitive ENOSPC");
-        return write.call(this, record);
+        return write.call(this, at, record);
     });
     await assert.rejects(createInstallationModels(env).models.getAuth(id), (error) =>
         redacted(error, "model_credential_renewal_unconfirmed"),
@@ -754,7 +754,8 @@ async function installWithReads(env: NodeJS.ProcessEnv, file: string, plan: stri
         const steps = plan.split(",");
         const lstat = fs.lstat;
         fs.lstat = async (target, ...rest) => {
-            if (target === file && steps.length) {
+            // The store reaches the record through its held directory descriptor: match the record's name.
+            if (String(target).endsWith("/" + file.split("/").at(-1)) && steps.length) {
                 const step = steps.shift();
                 if (step !== "real") throw Object.assign(new Error("fixture-sensitive"), { code: step });
             }
@@ -824,9 +825,9 @@ void test("a failed directory sync after the new record's rename puts renewing b
     // Syncs: confirming the login on Pi's read and on the refresh, after `renewing`, after the new `active` record
     // (failing), after the rollback.
     let syncs = 0;
-    const io = t.mock.method(storeIo, "syncDirectory", async function (this: unknown) {
+    const io = t.mock.method(storeIo, "syncDirectory", async function (this: unknown, at: unknown) {
         if (++syncs === 4) throw new Error("fixture-sensitive EIO");
-        return sync.call(this);
+        return sync.call(this, at);
     });
     await assert.rejects(createInstallationModels(env).models.getAuth(id), (error) =>
         redacted(error, "model_credential_renewal_unconfirmed"),
@@ -958,11 +959,79 @@ void test("an active record is used only after its durability is confirmed under
     await assert.rejects(createInstallationModels(env).models.getAuth(id), /model_credential_persist_failed/);
     io.mock.restore();
     let syncs = 0;
-    t.mock.method(storeIo, "syncDirectory", async function (this: unknown) {
+    t.mock.method(storeIo, "syncDirectory", async function (this: unknown, at: unknown) {
         syncs++;
-        return sync.call(this);
+        return sync.call(this, at);
     });
     assert.equal((await store.read(id))?.access, stale.access);
     assert.equal(syncs, 1);
     assert.equal(onDisk(file)?.state, "active");
+});
+
+void test("a volume swapped right after the lock check cannot make two operations send one refresh token", async (t) => {
+    const { env, store: first, volume } = await fixture(t);
+    await first.installLogin(stale);
+    // Another volume with its own expired login, swapped in at the configured path.
+    const other = `${volume}-other`;
+    const old = `${volume}-old`;
+    t.after(() => rm(other, { recursive: true, force: true }));
+    t.after(() => rm(old, { recursive: true, force: true }));
+    await mkdir(other, { mode: 0o700 });
+    const otherLogin = {
+        access: "sk-ant-oat01-fixture-other-volume-access",
+        refresh: `sk-ant-ort01-fixture-other-volume-${randomUUID()}`,
+        expires: 1,
+    };
+    await new ServiceAnthropicCredentials(path.join(other, "anthropic-service", "oauth.json")).installLogin(otherLogin);
+    const second = ServiceAnthropicCredentials.fromEnv(env);
+    const proto = ServiceAnthropicCredentials.prototype as unknown as Record<
+        "load" | "stage",
+        (...args: unknown[]) => Promise<unknown>
+    >;
+    let swapped!: () => void;
+    const swap = new Promise<void>((done) => (swapped = done));
+    let secondLoaded!: () => void;
+    const loadedBySecond = new Promise<void>((done) => (secondLoaded = done));
+    const load = proto.load;
+    let firstLoads = 0;
+    t.mock.method(proto, "load", async function (this: unknown, ...args: unknown[]) {
+        // Right after the first operation checked its locked volume, swap the path.
+        if (this === first && ++firstLoads === 1) {
+            await rename(volume, old);
+            await rename(other, volume);
+            swapped();
+        }
+        const record = await load.apply(this, args);
+        if (this === second) secondLoaded();
+        return record;
+    });
+    const stage = proto.stage;
+    let paused = false;
+    t.mock.method(proto, "stage", async function (this: unknown, ...args: unknown[]) {
+        // The first operation writes `renewing` only after the second one has read its record.
+        if (this === first && !paused) {
+            paused = true;
+            await loadedBySecond;
+        }
+        return stage.apply(this, args);
+    });
+    const sent: string[] = [];
+    t.mock.method(globalThis, "fetch", (_url: string, init: RequestInit) => {
+        const refresh = JSON.parse(init.body as string).refresh_token as string;
+        sent.push(refresh);
+        return Promise.resolve(
+            Response.json({
+                access_token: `sk-ant-oat01-fixture-renewed-${sent.length}-access`,
+                refresh_token: `sk-ant-ort01-fixture-renewed-${randomUUID()}`,
+                expires_in: 3600,
+            }),
+        );
+    });
+    const firstRun = first.modify(id, async () => undefined).catch((e: unknown) => e);
+    await swap;
+    const secondRun = second.modify(id, async () => undefined).catch((e: unknown) => e);
+    await Promise.all([firstRun, secondRun]);
+    // Each operation renewed the login of the directory it locked; no token went to two requests.
+    assert.equal(new Set(sent).size, sent.length);
+    assert.deepEqual([...sent].sort(), [otherLogin.refresh, stale.refresh].sort());
 });
