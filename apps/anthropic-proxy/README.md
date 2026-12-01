@@ -15,18 +15,18 @@ Operação completa (arquitetura, aviso de risco, login, sonda, ativação, volt
 
 ## Arquivos
 
-| Arquivo                 | Conteúdo                                                                                                       |
-| ----------------------- | -------------------------------------------------------------------------------------------------------------- |
-| `claudeCodeIdentity.ts` | Porte das transformações OAuth do Hermes Agent (MIT, atribuição no cabeçalho).                                 |
-| `responseRestore.ts`    | Volta dos nomes de ferramenta no SSE (por linha completa, imune a fronteiras de chunk) e no JSON.              |
-| `StoreLock.ts`          | Trava exclusiva de dono único (`flock` no diretório da credencial), liberada pelo kernel se o processo morrer. |
-| `CredentialFile.ts`     | Arquivo único `0600`, gravação atômica (temporário, fsync, rename, fsync do diretório), troca condicional.     |
-| `CredentialManager.ts`  | Refresh single-flight; registro `renewing` sem token antes do POST; persistência antes do uso; falha fechada.  |
-| `anthropicOAuth.ts`     | PKCE (`state` independente do verificador) e refresh, com o mesmo cliente OAuth do Pi 1.5.2.                   |
-| `hiddenInput.ts`        | Leitura do código colado sem eco.                                                                              |
-| `service.ts`            | `serve`: trava, carga da credencial e escuta.                                                                  |
-| `server.ts`             | HTTP, autenticação do cliente em tempo constante, allowlist de cabeçalhos, logs sem conteúdo.                  |
+| Arquivo                 | Conteúdo                                                                                                            |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `claudeCodeIdentity.ts` | Porte das transformações OAuth do Hermes Agent (MIT, atribuição no cabeçalho).                                      |
+| `responseRestore.ts`    | Volta dos nomes de ferramenta no SSE (por linha completa, imune a fronteiras de chunk) e no JSON.                   |
+| `StoreLock.ts`          | Trava exclusiva de dono único (`flock` no diretório da credencial), liberada pelo kernel se o processo morrer.      |
+| `CredentialFile.ts`     | Arquivo único `0600`, gravação atômica (temporário, fsync, rename, fsync do diretório), troca condicional.          |
+| `CredentialManager.ts`  | Refresh single-flight; registro `renewing` sem token antes do POST; persistência antes do uso; falha fechada.       |
+| `anthropicOAuth.ts`     | PKCE (`state` independente do verificador); refresh por `node:https`, sem repetição, corpo só após o handshake TLS. |
+| `hiddenInput.ts`        | Leitura do código colado sem eco.                                                                                   |
+| `service.ts`            | `serve`: trava, carga da credencial e escuta.                                                                       |
+| `server.ts`             | HTTP, autenticação do cliente em tempo constante, allowlist de cabeçalhos, logs sem conteúdo.                       |
 
 ## Testes
 
-Offline, com upstream e endpoint de token falsos: `pnpm --filter @voltdatalab/anthropic-proxy test:unit`. Tipos: `pnpm --filter @voltdatalab/anthropic-proxy lint:types`.
+Offline, com upstream falso e endpoint de token HTTPS local (certificado de teste em `src/fixtures/`, só para 127.0.0.1): `pnpm --filter @voltdatalab/anthropic-proxy test:unit`. Tipos: `pnpm --filter @voltdatalab/anthropic-proxy lint:types`.
