@@ -235,14 +235,17 @@ export class ServiceAnthropicCredentials implements CredentialStore {
     private async stage(record: StoredRecord): Promise<string> {
         const tmp = `${this.file}.${randomUUID()}.tmp`;
         const file = await open(tmp, "wx", 0o600);
+        // Any failure, including the close, removes the temporary file: it may hold a credential.
         try {
-            await file.writeFile(JSON.stringify(record));
-            await file.sync();
+            try {
+                await file.writeFile(JSON.stringify(record));
+                await file.sync();
+            } finally {
+                await file.close();
+            }
         } catch (error) {
             await unlink(tmp).catch(() => undefined);
             throw error;
-        } finally {
-            await file.close();
         }
         return tmp;
     }

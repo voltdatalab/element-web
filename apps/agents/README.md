@@ -131,6 +131,8 @@ Qualquer outro desfecho deixa `renewing`, e a API falha fechada com `model_crede
 
 Se a gravação do registro novo falhar depois de um 200, o token novo não é entregue e a API devolve `model_credential_renewal_unconfirmed`. Isso vale também quando só o fsync do diretório falha depois do rename. Antes de soltar a trava, a API repõe, por rename, um registro `renewing` já preparado e sincronizado, de modo que nenhum outro processo vê o `active` novo. Se até essa reposição falhar, o `active` novo pode ficar visível. Ele só traz o token novo, ainda não usado; o antigo nunca volta. A durabilidade depende de o volume honrar fsync. Após uma queda de energia, ou o registro `renewing` gravado antes do POST sobrevive, ou o POST não aconteceu.
 
+**Temporários.** Cada gravação prepara `oauth.json.<uuid>.tmp` (`0600`) no mesmo diretório e o remove em qualquer falha, inclusive ao fechar. Uma interrupção do processo (SIGKILL ou queda) entre a preparação e o rename pode deixar um desses arquivos órfão, e ele pode conter a credencial. Com a API e a CLI paradas (zero escritores), remova-os sem copiar nem exibir o conteúdo, por exemplo `find /data/anthropic-service -maxdepth 1 -type f -name 'oauth.json.*.tmp' -delete`. Nunca os renomeie para `oauth.json`.
+
 **Backups.** O registro único protege contra a perda de qualquer arquivo auxiliar, porque não há nenhum. Ele não protege contra a restauração de um backup. Restaurar um `oauth.json` antigo pode reativar um refresh token já consumido ou revogado. Depois de qualquer restauração, faça novo login pela substituição abaixo em vez de usar o arquivo restaurado.
 
 ### Recuperar `model_credential_renewal_unconfirmed`
@@ -156,6 +158,7 @@ Um login sem refresh token, gravado a partir de um 200 sem `refresh_token`, venc
 - `resumable` é atendido sozinho.
 - `result_recorded` é entregue pela recuperação, sem nova execução.
 - `executing` indica um turno em curso; espere.
+- `delivery_uncertain` indica um envio ao Matrix que pode ter ocorrido; ele nunca é reenviado automaticamente. Confira na sala se a resposta chegou e não force novo envio.
 - `execution_unconfirmed` e `execution_lost` nunca são repetidos às cegas: siga [Recuperação de turnos após interrupção](#recuperação-de-turnos-após-interrupção).
 
 Se as DMs continuarem sem abrir, o log mostra `Agent turn interrupted <código>`; aplique a recuperação desse código. `downgrade` e `factory-off` exigem fila drenada e não servem para esvaziá-la: não os use para destravar a fila.

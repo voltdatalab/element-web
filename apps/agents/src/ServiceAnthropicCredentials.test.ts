@@ -9,7 +9,7 @@ import { execFile, spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { realpathSync, readdirSync, readFileSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, open, readdir, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
@@ -922,4 +922,25 @@ void test("a 200 that returns the refresh token just sent never lets that token 
         posts: 0,
     });
     assert.deepEqual(sent, [stale.refresh]);
+});
+
+void test("a failed close of a staged record leaves no temporary file with the credential", async (t) => {
+    const { store, file } = await fixture(t);
+    const probe = await open(path.join(path.dirname(path.dirname(file)), "probe"), "w");
+    const handles = Object.getPrototypeOf(probe) as { writeFile: (data: string) => Promise<void> };
+    await probe.close();
+    // `close` is an own property of each handle: fail it, after really closing, on the handle that wrote the login.
+    const writeFile = handles.writeFile;
+    t.mock.method(handles, "writeFile", async function (this: { close: () => Promise<void> }, data: string) {
+        if (data.includes(stale.access)) {
+            const close = this.close;
+            this.close = async () => {
+                await close.call(this);
+                throw Object.assign(new Error("fixture-sensitive"), { code: "EIO" });
+            };
+        }
+        return writeFile.call(this, data);
+    });
+    await assert.rejects(store.installLogin(stale), { code: "EIO" });
+    assert.deepEqual(await readdir(path.dirname(file)), []);
 });
