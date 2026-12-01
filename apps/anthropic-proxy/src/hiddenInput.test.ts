@@ -65,10 +65,18 @@ void test("Ctrl-C, the abort signal and SIGHUP/SIGQUIT/SIGTERM end the read and 
     for (const name of ["SIGHUP", "SIGQUIT", "SIGTERM"] as const) {
         const tty = new FakeTty();
         const signals = new EventEmitter();
-        const read = readHiddenLine(tty, tty.output, "", AbortSignal.timeout(5000), signals);
+        // A signal that never aborts: only the termination signal may end this read.
+        const read = readHiddenLine(tty, tty.output, "", new AbortController().signal, signals);
         tty.emit("data", "half-typed");
         signals.emit(name);
-        await assert.rejects(read, { message: "input_aborted" }, name);
+        const outcome = await Promise.race([
+            read.then(
+                () => "resolved",
+                (error: Error) => error.message,
+            ),
+            new Promise((resolve) => setTimeout(() => resolve("still reading"), 500)),
+        ]);
+        assert.equal(outcome, "input_aborted", name);
         assert.equal(tty.raw, false, name);
         for (const other of ["SIGHUP", "SIGQUIT", "SIGTERM"]) assert.equal(signals.listenerCount(other), 0);
     }
