@@ -43,6 +43,9 @@ services:
             context: ../..
             dockerfile: apps/anthropic-proxy/Dockerfile
         restart: unless-stopped
+        # A refresh may wait 30 s for Anthropic plus the durable write; the default 10 s would SIGKILL it and
+        # leave the store in `renewing`, which forces a new login.
+        stop_grace_period: 45s
         environment:
             ANTHROPIC_PROXY_KEY: ${ANTHROPIC_PROXY_KEY:-}
             ANTHROPIC_PROXY_CLAUDE_CODE_VERSION: ${ANTHROPIC_PROXY_CLAUDE_CODE_VERSION:-}

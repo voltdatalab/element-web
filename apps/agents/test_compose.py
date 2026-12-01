@@ -103,6 +103,7 @@ class ComposeTests(unittest.TestCase):
         self.assertEqual(proxy['environment']['ANTHROPIC_PROXY_KEY'], key)
         self.assertEqual(agents['environment']['ANTHROPIC_PROXY_KEY'], key)
         self.assertNotIn('ports', proxy)
+        self.assertEqual(proxy['stop_grace_period'], '45s')
         self.assertEqual(set(proxy['networks']), {'anthropic-internal', 'anthropic-egress'})
         self.assertIn('anthropic-internal', agents['networks'])
         self.assertIn('default', agents['networks'])
