@@ -165,7 +165,13 @@ export async function refreshServiceAnthropic(
     signal: AbortSignal,
 ): Promise<OAuthCredential> {
     if (signal.aborted) throw new AnthropicRefreshNotSent();
-    const body = await refreshRequest(credential, signal);
+    let body: string;
+    try {
+        body = await refreshRequest(credential, signal);
+    } catch {
+        // Nothing is sent before the request is ready: any failure to start the worker or build it is unsent.
+        throw new AnthropicRefreshNotSent();
+    }
     let response: Response;
     try {
         response = await fetch(ANTHROPIC_TOKEN_URL, {

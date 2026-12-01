@@ -794,3 +794,22 @@ void test("only ENOENT reads as an empty store: a failed read never lets a login
         assert.equal(await readFile(file, "utf8"), record);
     }
 });
+
+void test("a request that could not be prepared was never sent: the login stays active and is retried", async (t) => {
+    const { env, file } = await fixture(t);
+    const codex = { directories: [path.dirname(env.PI_CODEX_OAUTH_FILE)], files: [env.PI_CODEX_ACCESS_FILE] };
+    // A credential the worker cannot receive makes `new Worker` throw before any request exists.
+    const broken = new ServiceAnthropicCredentials(file, codex, (credential, signal) =>
+        refreshServiceAnthropic({ ...credential, unclonable: () => undefined }, signal),
+    );
+    await broken.installLogin(stale);
+    const installed = onDisk(file);
+    const fetch = t.mock.method(globalThis, "fetch", () => Promise.resolve(tokenBody()));
+    const error = await broken.modify(id, async () => undefined).catch((e: unknown) => e);
+    assert.ok(error instanceof Error && error.message === "model_credential_refresh_failed");
+    assert.equal(fetch.mock.callCount(), 0);
+    assert.deepEqual(onDisk(file), installed);
+    // The next use sends the same, still unspent, token once.
+    assert.equal((await createInstallationModels(env).models.getAuth(id))?.auth.apiKey, rotated.access);
+    assert.equal(fetch.mock.callCount(), 1);
+});
