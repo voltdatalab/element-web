@@ -94,6 +94,21 @@ class ComposeTests(unittest.TestCase):
             with self.subTest(key=key):
                 self.assertEqual(environment[key], value)
 
+    def test_model_tiers_and_delegation_are_forwarded_and_off_by_default(self):
+        environment = configuration()['services']['agents']['environment']
+        for key in ('PI_MODEL_TIERS', 'ELEMENT_AGENTS_DELEGATION', 'ELEMENT_AGENTS_FACTORY_BINDINGS'):
+            with self.subTest(key=key):
+                self.assertEqual(environment[key], '')
+        explicit = {
+            'PI_MODEL_TIERS': '{"hard":"claude-sonnet-5-5","simple":"claude-sonnet-5-5"}',
+            'ELEMENT_AGENTS_DELEGATION': '1',
+            'ELEMENT_AGENTS_FACTORY_BINDINGS': '{"00000000-0000-4000-8000-000000000000":"principal"}',
+        }
+        environment = configuration(explicit)['services']['agents']['environment']
+        for key, value in explicit.items():
+            with self.subTest(key=key):
+                self.assertEqual(environment[key], value)
+
     def test_anthropic_proxy_runs_only_with_its_profile_on_an_internal_network_with_its_own_volume(self):
         self.assertNotIn('anthropic-proxy', configuration()['services'])
         key = 'compose-fixture-proxy-key-0123456789abcdef'
