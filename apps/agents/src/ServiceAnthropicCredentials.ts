@@ -213,13 +213,26 @@ export class ServiceAnthropicCredentials implements CredentialStore {
         const handle = await open(this.file, constants.O_RDONLY | constants.O_NOFOLLOW).catch(() => {
             throw invalid();
         });
+        let record: StoredRecord;
         try {
-            return parseRecord(JSON.parse(await handle.readFile("utf8")));
+            record = parseRecord(JSON.parse(await handle.readFile("utf8")));
         } catch {
+            await handle.close();
             throw invalid();
+        }
+        try {
+            // A writer killed between its rename and its directory sync leaves an `active` record that may not be
+            // durable. Confirm it under the lock before any use; until then it is not usable.
+            if (record.state === "active") {
+                await handle.sync();
+                await this.syncDirectory();
+            }
+        } catch {
+            throw persistFailed();
         } finally {
             await handle.close();
         }
+        return record;
     }
 
     private async syncDirectory(): Promise<void> {

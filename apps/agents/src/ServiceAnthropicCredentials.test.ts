@@ -821,17 +821,18 @@ void test("a failed directory sync after the new record's rename puts renewing b
     await store.installLogin(stale);
     const fetch = t.mock.method(globalThis, "fetch", () => Promise.resolve(tokenBody()));
     const sync = storeIo.syncDirectory;
-    // Syncs: after `renewing`, then after the new `active` record (failing), then after the rollback.
+    // Syncs: confirming the login on Pi's read and on the refresh, after `renewing`, after the new `active` record
+    // (failing), after the rollback.
     let syncs = 0;
     const io = t.mock.method(storeIo, "syncDirectory", async function (this: unknown) {
-        if (++syncs === 2) throw new Error("fixture-sensitive EIO");
+        if (++syncs === 4) throw new Error("fixture-sensitive EIO");
         return sync.call(this);
     });
     await assert.rejects(createInstallationModels(env).models.getAuth(id), (error) =>
         redacted(error, "model_credential_renewal_unconfirmed"),
     );
     io.mock.restore();
-    assert.equal(syncs, 3);
+    assert.equal(syncs, 5);
     assert.deepEqual(Object.keys(onDisk(file)!).sort(), ["from", "since", "state"]);
     assert.equal(onDisk(file)?.state, "renewing");
     assert.deepEqual(await otherProcess(env, "rotate"), { error: unconfirmedRead, posts: 0 });
@@ -943,4 +944,25 @@ void test("a failed close of a staged record leaves no temporary file with the c
     });
     await assert.rejects(store.installLogin(stale), { code: "EIO" });
     assert.deepEqual(await readdir(path.dirname(file)), []);
+});
+
+void test("an active record is used only after its durability is confirmed under the lock", async (t) => {
+    const { env, store, file } = await fixture(t);
+    await store.installLogin({ ...stale, expires: Date.now() + 3_600_000 });
+    // As after a writer killed between the rename and the directory sync: the record is there, not yet durable.
+    const sync = storeIo.syncDirectory;
+    const io = t.mock.method(storeIo, "syncDirectory", async () => {
+        throw Object.assign(new Error("fixture-sensitive"), { code: "EIO" });
+    });
+    await assert.rejects(store.read(id), { message: "model_credential_persist_failed" });
+    await assert.rejects(createInstallationModels(env).models.getAuth(id), /model_credential_persist_failed/);
+    io.mock.restore();
+    let syncs = 0;
+    t.mock.method(storeIo, "syncDirectory", async function (this: unknown) {
+        syncs++;
+        return sync.call(this);
+    });
+    assert.equal((await store.read(id))?.access, stale.access);
+    assert.equal(syncs, 1);
+    assert.equal(onDisk(file)?.state, "active");
 });
