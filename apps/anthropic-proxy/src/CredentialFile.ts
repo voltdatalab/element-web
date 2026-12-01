@@ -30,7 +30,16 @@ export interface LoginRequired {
     reason: LoginRequiredReason;
 }
 
-export type CredentialRecord = ActiveCredential | LoginRequired;
+/**
+ * A refresh is in flight, or was when the process stopped. Written durably before the refresh request is sent and
+ * holding no token: if the outcome is never recorded, the old refresh token is gone and only a new login helps.
+ */
+export interface Renewing {
+    version: 1;
+    state: "renewing";
+}
+
+export type CredentialRecord = ActiveCredential | LoginRequired | Renewing;
 
 /** Identity of the file as last read or written; a different stamp means another writer changed it. */
 export type Stamp = string;
@@ -50,6 +59,7 @@ export function decodeRecord(value: unknown): CredentialRecord {
         throw new CredentialFileError("credential_invalid");
     const record = value as Record<string, unknown>;
     if (record.version !== 1) throw new CredentialFileError("credential_invalid");
+    if (record.state === "renewing" && Object.keys(record).length === 2) return { version: 1, state: "renewing" };
     if (record.state === "login_required" && typeof record.reason === "string" && reasons.has(record.reason))
         return { version: 1, state: "login_required", reason: record.reason as LoginRequiredReason };
     if (
@@ -72,7 +82,8 @@ export function decodeRecord(value: unknown): CredentialRecord {
 
 /**
  * The proxy's single credential file. Reads refuse links and files readable by others; writes are atomic (a private
- * temporary file, fsync, rename, fsync of the directory) and only replace the file the caller last saw.
+ * temporary file, fsync, rename, fsync of the directory). The {@link StoreLock} makes the owner the only writer; the
+ * stamp check is a second guard against an unexpected writer, not the exclusion itself.
  */
 export class CredentialFile {
     public readonly path: string;
@@ -120,16 +131,16 @@ export class CredentialFile {
     }
 
     /**
-     * Atomically replace the file with `record`, only if it still has `expected` (null: it must not exist). Returns
-     * the new stamp. When this resolves, the record is durable.
+     * Atomically replace the file with `record`. `expected` is the stamp the caller last saw (null: the file must not
+     * exist; undefined: the owner no longer knows it after a failed write and replaces whatever is there). Returns the
+     * new stamp. When this resolves, the record is durable.
      */
-    public async write(record: CredentialRecord, expected: Stamp | null): Promise<Stamp> {
+    public async write(record: CredentialRecord, expected: Stamp | null | undefined): Promise<Stamp> {
         const directory = path.dirname(this.path);
-        await mkdir(directory, { recursive: true, mode: 0o700 });
-        if ((await this.stamp()) !== expected) throw new CredentialFileError("credential_changed");
         const temporary = path.join(directory, `.${path.basename(this.path)}.${randomUUID()}.tmp`);
         let created = false;
         try {
+            await mkdir(directory, { recursive: true, mode: 0o700 });
             const handle = await open(
                 temporary,
                 constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
@@ -142,6 +153,9 @@ export class CredentialFile {
             } finally {
                 await handle.close();
             }
+            // Checked last, right before the rename.
+            if (expected !== undefined && (await this.stamp()) !== expected)
+                throw new CredentialFileError("credential_changed");
             await rename(temporary, this.path);
             created = false;
             const dir = await open(directory, constants.O_RDONLY);

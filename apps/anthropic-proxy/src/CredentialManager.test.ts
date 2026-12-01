@@ -10,9 +10,9 @@ import assert from "node:assert/strict";
 import { chmodSync, readFileSync } from "node:fs";
 import path from "node:path";
 
+import type { RefreshOutcome } from "./anthropicOAuth.ts";
 import { CredentialFile, type CredentialRecord, type Stamp } from "./CredentialFile.ts";
 import { CredentialManager, type Refresh } from "./CredentialManager.ts";
-import type { RefreshOutcome } from "./piOAuth.ts";
 import { ACCESS, active, deferred, NEW_ACCESS, NEW_REFRESH, REFRESH, tempDir } from "./testSupport.ts";
 
 const expired = (): CredentialRecord => active({ expires: Date.now() - 1 });
@@ -33,8 +33,25 @@ async function setup(
 
 const refreshed = (): RefreshOutcome => ({
     kind: "ok",
-    credential: { type: "oauth", access: NEW_ACCESS, refresh: NEW_REFRESH, expires: Date.now() + 3_600_000 },
+    tokens: { access: NEW_ACCESS, refresh: NEW_REFRESH, expires: Date.now() + 3_600_000 },
 });
+
+const onDisk = (file: CredentialFile): string => readFileSync(file.path, "utf8");
+
+/** A fresh process on the same file: it must never send `REFRESH` (the possibly spent token). */
+async function restart(file: CredentialFile): Promise<{ manager: CredentialManager; sent: string[] }> {
+    const sent: string[] = [];
+    const manager = new CredentialManager({
+        file,
+        refresh: async (refresh) => {
+            sent.push(refresh);
+            return refreshed();
+        },
+    });
+    await manager.load();
+    await manager.accessToken().catch(() => undefined);
+    return { manager, sent };
+}
 
 void test("a valid token is used without refreshing", async (t) => {
     const { manager } = await setup(t, active(), () => assert.fail("no refresh expected"));
@@ -45,9 +62,9 @@ void test("a valid token is used without refreshing", async (t) => {
 void test("concurrent requests share one refresh and all receive the new token", async (t) => {
     const release = deferred();
     let calls = 0;
-    const { manager } = await setup(t, expired(), async (credential) => {
+    const { manager } = await setup(t, expired(), async (refresh) => {
         calls++;
-        assert.equal(credential.refresh, REFRESH);
+        assert.equal(refresh, REFRESH);
         await release.promise;
         return refreshed();
     });
@@ -59,12 +76,40 @@ void test("concurrent requests share one refresh and all receive the new token",
     assert.equal(calls, 1);
 });
 
+void test("the refresh token leaves the disk before the request is sent", async (t) => {
+    let seen = "";
+    const { manager, file } = await setup(t, expired(), async () => {
+        seen = onDisk(file);
+        return refreshed();
+    });
+    assert.equal(await manager.accessToken(), NEW_ACCESS);
+    assert.deepEqual(JSON.parse(seen), { version: 1, state: "renewing" });
+    assert.doesNotMatch(seen, /sk-ant/);
+});
+
+void test("a process that dies during the refresh POST leaves no usable refresh token behind", async (t) => {
+    const hang = deferred<RefreshOutcome>();
+    const posting = deferred();
+    const { manager, file } = await setup(t, expired(), () => {
+        posting.resolve();
+        return hang.promise;
+    });
+    const pending = manager.accessToken();
+    await posting.promise;
+    // The process is gone (simulated: a new one starts on the same file while the POST is in flight).
+    const { manager: next, sent } = await restart(file);
+    assert.deepEqual(sent, []);
+    assert.equal(next.status(), "login_required");
+    await assert.rejects(next.accessToken(), { message: "anthropic_proxy_login_required" });
+    hang.resolve({ kind: "unconfirmed" });
+    await assert.rejects(pending, { message: "anthropic_proxy_login_required" });
+});
+
 void test("the new token is durable before any request receives it", async (t) => {
-    const dir = tempDir(t);
     const writing = deferred();
     const proceed = deferred();
     class SlowFile extends CredentialFile {
-        public override async write(record: CredentialRecord, expected: Stamp | null): Promise<Stamp> {
+        public override async write(record: CredentialRecord, expected: Stamp | null | undefined): Promise<Stamp> {
             if (record.state === "active" && record.access === NEW_ACCESS) {
                 writing.resolve();
                 await proceed.promise;
@@ -72,13 +117,12 @@ void test("the new token is durable before any request receives it", async (t) =
             return super.write(record, expected);
         }
     }
-    const file = new SlowFile(path.join(dir, "credential.json"));
+    const file = new SlowFile(path.join(tempDir(t), "credential.json"));
     const { manager } = await setup(t, expired(), async () => refreshed(), file);
     let received = false;
     const token = manager.accessToken().then((value) => {
         received = true;
-        // At the moment a request gets the token, the file already holds it.
-        const saved = JSON.parse(readFileSync(file.path, "utf8"));
+        const saved = JSON.parse(onDisk(file));
         assert.equal(saved.access, NEW_ACCESS);
         assert.equal(saved.refresh, NEW_REFRESH);
         return value;
@@ -90,16 +134,16 @@ void test("the new token is durable before any request receives it", async (t) =
     assert.equal(await token, NEW_ACCESS);
 });
 
-void test("a token that cannot be persisted is never used and the old refresh token is not sent again", async (t) => {
-    let calls = 0;
+void test("a rotated token that cannot be written is served from memory, and a restart never resends the old one", async (t) => {
     class BrokenFile extends CredentialFile {
-        public override async write(record: CredentialRecord, expected: Stamp | null): Promise<Stamp> {
+        public override async write(record: CredentialRecord, expected: Stamp | null | undefined): Promise<Stamp> {
             if (record.state === "active" && record.access === NEW_ACCESS) throw new Error("credential_write_failed");
             return super.write(record, expected);
         }
     }
     const file = new BrokenFile(path.join(tempDir(t), "credential.json"));
-    const { manager } = await setup(
+    let calls = 0;
+    const { manager, events } = await setup(
         t,
         expired(),
         async () => {
@@ -108,17 +152,35 @@ void test("a token that cannot be persisted is never used and the old refresh to
         },
         file,
     );
-    await assert.rejects(manager.accessToken(), { message: "anthropic_proxy_persist_failed" });
-    await assert.rejects(manager.accessToken(), { message: "anthropic_proxy_persist_failed" });
+    assert.equal(await manager.accessToken(), NEW_ACCESS);
+    assert.equal(await manager.accessToken(), NEW_ACCESS);
     assert.equal(calls, 1);
+    assert.ok(events.includes("persist_failed"));
+    assert.doesNotMatch(onDisk(file), /sk-ant/);
+    const { manager: next, sent } = await restart(new CredentialFile(file.path));
+    assert.deepEqual(sent, []);
+    assert.equal(next.status(), "login_required");
+});
+
+void test("a failed renewing mark sends nothing", async (t) => {
+    class NoRenewing extends CredentialFile {
+        public override async write(record: CredentialRecord, expected: Stamp | null | undefined): Promise<Stamp> {
+            if (record.state === "renewing") throw new Error("credential_write_failed");
+            return super.write(record, expected);
+        }
+    }
+    const file = new NoRenewing(path.join(tempDir(t), "credential.json"));
+    const { manager } = await setup(t, expired(), () => assert.fail("nothing may be sent"), file);
+    await assert.rejects(manager.accessToken(), { message: "anthropic_proxy_persist_failed" });
+    await assert.rejects(manager.accessToken(), { message: "anthropic_proxy_persist_failed" });
     assert.equal(manager.status(), "persist_failed");
 });
 
-for (const [kind, reason] of [
-    ["rejected", "refresh_rejected"],
-    ["unconfirmed", "refresh_unconfirmed"],
+for (const [kind, reason, record] of [
+    ["rejected", "refresh_rejected", { version: 1, state: "login_required", reason: "refresh_rejected" }],
+    ["unconfirmed", "refresh_unconfirmed", { version: 1, state: "renewing" }],
 ] as const) {
-    void test(`a ${kind} refresh fails closed, removes the refresh token from disk and never retries`, async (t) => {
+    void test(`a ${kind} refresh fails closed, keeps no token on disk and is never retried, even after a restart`, async (t) => {
         let calls = 0;
         const { manager, file, events } = await setup(t, expired(), async () => {
             calls++;
@@ -131,68 +193,66 @@ for (const [kind, reason] of [
         }
         await assert.rejects(manager.accessToken(), { message: "anthropic_proxy_login_required" });
         assert.equal(calls, 1);
-        const text = readFileSync(file.path, "utf8");
-        assert.deepEqual(JSON.parse(text), { version: 1, state: "login_required", reason });
-        assert.doesNotMatch(text, /sk-ant/);
+        assert.deepEqual(JSON.parse(onDisk(file)), record);
         assert.equal(manager.status(), "login_required");
         assert.deepEqual(events, [`login_required_${reason}`]);
-        // A restart reads the spent record and still never refreshes.
-        const restarted = new CredentialManager({ file, refresh: () => assert.fail("no refresh after restart") });
-        await restarted.load();
-        await assert.rejects(restarted.accessToken(), { message: "anthropic_proxy_login_required" });
+        const { sent } = await restart(file);
+        assert.deepEqual(sent, []);
     });
 }
 
 void test("a refresh that throws is treated as unconfirmed", async (t) => {
     const { manager, file } = await setup(t, expired(), async () => {
-        throw new Error(`Pi error with body ${NEW_REFRESH}`);
+        throw new Error(`transport error with ${NEW_REFRESH}`);
     });
     await assert.rejects(manager.accessToken(), (error: Error) => {
         assert.equal(error.message, "anthropic_proxy_login_required");
         assert.doesNotMatch(String(error.stack), /sk-ant/);
         return true;
     });
-    assert.equal(JSON.parse(readFileSync(file.path, "utf8")).reason, "refresh_unconfirmed");
+    assert.deepEqual(JSON.parse(onDisk(file)), { version: 1, state: "renewing" });
+    assert.deepEqual((await restart(file)).sent, []);
 });
 
-void test("a refresh proven unsent keeps the login and is retried on the next request", async (t) => {
+void test("a refresh proven unsent restores the login and is retried on the next request", async (t) => {
     const outcomes: RefreshOutcome[] = [{ kind: "not_sent" }, refreshed()];
-    const { manager, file } = await setup(t, expired(), async () => outcomes.shift()!);
+    const sent: string[] = [];
+    const { manager, file } = await setup(t, expired(), async (refresh) => {
+        sent.push(refresh);
+        return outcomes.shift()!;
+    });
     await assert.rejects(manager.accessToken(), { message: "anthropic_proxy_refresh_unavailable" });
-    assert.equal(JSON.parse(readFileSync(file.path, "utf8")).refresh, REFRESH);
+    assert.equal(JSON.parse(onDisk(file)).refresh, REFRESH);
     assert.equal(await manager.accessToken(), NEW_ACCESS);
+    assert.deepEqual(sent, [REFRESH, REFRESH]);
 });
 
-void test("a login without refresh token ends at its expiry", async (t) => {
+void test("a login without refresh token ends at its expiry, and health says so before any request", async (t) => {
     const { manager, file } = await setup(t, active({ refresh: null, expires: Date.now() - 1 }), () =>
         assert.fail("nothing to refresh"),
     );
+    assert.equal(manager.status(), "login_required");
     await assert.rejects(manager.accessToken(), { message: "anthropic_proxy_login_required" });
-    assert.equal(JSON.parse(readFileSync(file.path, "utf8")).reason, "expired_without_refresh");
+    assert.equal(JSON.parse(onDisk(file)).reason, "expired_without_refresh");
+    const live = await setup(t, active({ refresh: null }), () => assert.fail("nothing to refresh"));
+    assert.equal(live.manager.status(), "ready");
 });
 
 void test("a refreshed login without a new refresh token is stored as access-only", async (t) => {
     const { manager, file } = await setup(t, expired(), async () => ({
         kind: "ok",
-        credential: { type: "oauth", access: NEW_ACCESS, refresh: "", expires: Date.now() + 60_000 },
+        tokens: { access: NEW_ACCESS, refresh: "", expires: Date.now() + 60_000 },
     }));
     assert.equal(await manager.accessToken(), NEW_ACCESS);
-    assert.equal(JSON.parse(readFileSync(file.path, "utf8")).refresh, null);
+    assert.equal(JSON.parse(onDisk(file)).refresh, null);
 });
 
-void test("a file changed by another writer is never overwritten", async (t) => {
-    const release = deferred();
-    const { manager, file } = await setup(t, expired(), async () => {
-        await release.promise;
-        return refreshed();
-    });
-    const token = manager.accessToken();
-    // An operator login while the proxy runs (the README forbids it; the proxy must still not clobber it).
+void test("a file changed by another writer is never overwritten and nothing is sent", async (t) => {
+    const { manager, file } = await setup(t, expired(), () => assert.fail("nothing may be sent"));
     const current = await file.read();
     await file.write(active({ access: "sk-ant-oat01-operator-login-EEEEEEEEEEEEEEEEEEEE" }), current!.stamp);
-    release.resolve();
-    await assert.rejects(token, { message: "anthropic_proxy_credential_changed" });
-    assert.match(readFileSync(file.path, "utf8"), /operator-login/);
+    await assert.rejects(manager.accessToken(), { message: "anthropic_proxy_credential_changed" });
+    assert.match(onDisk(file), /operator-login/);
     assert.equal(manager.status(), "credential_changed");
 });
 
@@ -215,8 +275,7 @@ void test("missing and unreadable files fail closed", async (t) => {
     const { manager } = await setup(t, undefined, () => assert.fail("no refresh"));
     assert.equal(manager.status(), "login_required");
     await assert.rejects(manager.accessToken(), { message: "anthropic_proxy_login_required" });
-    const dir = tempDir(t);
-    const broken = new CredentialFile(path.join(dir, "credential.json"));
+    const broken = new CredentialFile(path.join(tempDir(t), "credential.json"));
     await broken.write(active(), null);
     chmodSync(broken.path, 0o644);
     const unreadable = new CredentialManager({ file: broken, refresh: () => assert.fail("no refresh") });

@@ -59,6 +59,7 @@ void test("records decode strictly", () => {
         reason: "refresh_rejected",
     });
     assert.equal(decodeRecord({ ...active(), refresh: null }).state, "active");
+    assert.deepEqual(decodeRecord({ version: 1, state: "renewing" }), { version: 1, state: "renewing" });
     for (const bad of [
         null,
         [],
@@ -67,7 +68,7 @@ void test("records decode strictly", () => {
         { ...active(), refresh: "" },
         { ...active(), expires: 1.5 },
         { version: 1, state: "login_required", reason: "other" },
-        { version: 1, state: "renewing" },
+        { version: 1, state: "renewing", refresh: "sk-ant-ort01-x" },
     ])
         assert.throws(() => decodeRecord(bad), { message: "credential_invalid" });
 });

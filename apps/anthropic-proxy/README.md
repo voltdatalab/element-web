@@ -9,20 +9,23 @@ Operação completa (arquitetura, aviso de risco, login, sonda, ativação, volt
 | Comando                  | Uso                                                                                        |
 | ------------------------ | ------------------------------------------------------------------------------------------ |
 | `cli.ts serve` (padrão)  | Servidor HTTP: `POST /v1/messages` e `GET /health`.                                        |
-| `cli.ts login`           | Login PKCE (_copy code_) do Pi, num terminal privado e **com o servidor parado**.          |
+| `cli.ts login`           | Login PKCE (_copy code_), num terminal privado e **com o servidor parado** (trava).        |
 | `cli.ts login --replace` | Substitui um login que ainda funciona. Um login gasto (`login_required`) dispensa a flag.  |
 | `cli.ts probe`           | Uma requisição mínima com uma ferramenta pelo proxy; imprime `status=... extra_usage=...`. |
 
 ## Arquivos
 
-| Arquivo                 | Conteúdo                                                                                                   |
-| ----------------------- | ---------------------------------------------------------------------------------------------------------- |
-| `claudeCodeIdentity.ts` | Porte das transformações OAuth do Hermes Agent (MIT, atribuição no cabeçalho).                             |
-| `responseRestore.ts`    | Volta dos nomes de ferramenta no SSE (por linha completa, imune a fronteiras de chunk) e no JSON.          |
-| `CredentialFile.ts`     | Arquivo único `0600`, gravação atômica (temporário, fsync, rename, fsync do diretório), troca condicional. |
-| `CredentialManager.ts`  | Refresh single-flight em memória, persistência antes do uso, falha fechada.                                |
-| `piOAuth.ts`            | Login e refresh pelo módulo OAuth Anthropic do Pi 1.5.2, com classificação do resultado.                   |
-| `server.ts`             | HTTP, autenticação do cliente em tempo constante, allowlist de cabeçalhos, logs sem conteúdo.              |
+| Arquivo                 | Conteúdo                                                                                                       |
+| ----------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `claudeCodeIdentity.ts` | Porte das transformações OAuth do Hermes Agent (MIT, atribuição no cabeçalho).                                 |
+| `responseRestore.ts`    | Volta dos nomes de ferramenta no SSE (por linha completa, imune a fronteiras de chunk) e no JSON.              |
+| `StoreLock.ts`          | Trava exclusiva de dono único (`flock` no diretório da credencial), liberada pelo kernel se o processo morrer. |
+| `CredentialFile.ts`     | Arquivo único `0600`, gravação atômica (temporário, fsync, rename, fsync do diretório), troca condicional.     |
+| `CredentialManager.ts`  | Refresh single-flight; registro `renewing` sem token antes do POST; persistência antes do uso; falha fechada.  |
+| `anthropicOAuth.ts`     | PKCE (`state` independente do verificador) e refresh, com o mesmo cliente OAuth do Pi 1.5.2.                   |
+| `hiddenInput.ts`        | Leitura do código colado sem eco.                                                                              |
+| `service.ts`            | `serve`: trava, carga da credencial e escuta.                                                                  |
+| `server.ts`             | HTTP, autenticação do cliente em tempo constante, allowlist de cabeçalhos, logs sem conteúdo.                  |
 
 ## Testes
 

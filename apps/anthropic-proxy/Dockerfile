@@ -11,6 +11,8 @@ COPY apps/anthropic-proxy/src ./apps/anthropic-proxy/src
 # The credential volume: only the proxy's user can enter it.
 RUN mkdir /data && chown node:node /data && chmod 0700 /data
 USER node
+# The store lock is flock(2) through /usr/bin/flock on the credential directory.
+RUN cd /data && /usr/bin/flock -xn 3 3<.
 ENV ANTHROPIC_PROXY_CREDENTIAL_FILE=/data/credential.json HOST=0.0.0.0 PORT=8788
 EXPOSE 8788
 ENTRYPOINT ["node", "apps/anthropic-proxy/src/cli.ts"]

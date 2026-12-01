@@ -6,7 +6,6 @@ Please see LICENSE in the repository root for full details.
 */
 
 import { createHash, timingSafeEqual } from "node:crypto";
-import { once } from "node:events";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 
 import { applyClaudeCodeIdentity, IdentityError } from "./claudeCodeIdentity.ts";
@@ -88,9 +87,33 @@ async function readBody(request: IncomingMessage, limit: number): Promise<Buffer
     return Buffer.concat(chunks);
 }
 
-/** A model id safe to log; anything else is logged as `invalid`. */
-function loggableModel(model: unknown): string {
-    return typeof model === "string" && /^[A-Za-z0-9._:@-]{1,100}$/u.test(model) ? model : "invalid";
+/**
+ * A model id safe to log: only Anthropic-shaped ids, and never one carrying the shared key (a client could send the key
+ * as `model`). Anything else is logged as `other`.
+ */
+export function loggableModel(model: unknown, clientKey: string): string {
+    return typeof model === "string" &&
+        /^claude-[a-z0-9-]{1,64}(\[1m\])?$/u.test(model) &&
+        !model.includes(clientKey) &&
+        !clientKey.includes(model)
+        ? model
+        : "other";
+}
+
+/** Resolves true once `response` can take more data, false if the client went away first. */
+function drained(response: ServerResponse): Promise<boolean> {
+    if (response.destroyed || response.writableEnded) return Promise.resolve(false);
+    return new Promise((resolve) => {
+        const done = (value: boolean): void => {
+            response.off("drain", onDrain);
+            response.off("close", onClose);
+            resolve(value);
+        };
+        const onDrain = (): void => done(true);
+        const onClose = (): void => done(false);
+        response.once("drain", onDrain);
+        response.once("close", onClose);
+    });
 }
 
 function mergeBetas(client: string | undefined): string {
@@ -114,10 +137,20 @@ export function createProxyHandler(options: ProxyServerOptions): (req: IncomingM
     const maxBodyBytes = options.maxBodyBytes ?? 64 * 1024 * 1024;
     const { config, credentials } = options;
 
-    async function messages(request: IncomingMessage, response: ServerResponse, started: number): Promise<void> {
+    async function messages(
+        request: IncomingMessage,
+        response: ServerResponse,
+        started: number,
+        query: string,
+    ): Promise<void> {
         const entry: LogEntry = { event: "request" };
         const finish = (status: number, extra: LogEntry = {}): void =>
             log({ ...entry, status, latency_ms: now() - started, ...extra });
+        // A client that goes away cancels everything still to come, including the upstream request.
+        const abort = new AbortController();
+        response.on("close", () => {
+            if (!response.writableFinished) abort.abort();
+        });
 
         if (!clientKeyMatches(request.headers["x-api-key"], config.clientKey)) {
             // Drain without reading into memory, then answer without details.
@@ -142,7 +175,7 @@ export function createProxyHandler(options: ProxyServerOptions): (req: IncomingM
             return finish(400, { error_type: "invalid_json" });
         }
         const input = parsed as Record<string, unknown>;
-        entry.model = loggableModel(input.model);
+        entry.model = loggableModel(input.model, config.clientKey);
         entry.stream = input.stream === true;
 
         let transformed;
@@ -164,6 +197,8 @@ export function createProxyHandler(options: ProxyServerOptions): (req: IncomingM
             sendError(response, 503, "api_error", `anthropic_proxy_${code}`, { "x-should-retry": retry });
             return finish(503, { error_type: code });
         }
+        // The client may have left while the credential was refreshing: then nothing is sent upstream.
+        if (abort.signal.aborted) return finish(499, { error_type: "client_closed" });
 
         const headers: Record<string, string> = {};
         for (const name of FORWARDED_REQUEST_HEADERS) {
@@ -177,12 +212,6 @@ export function createProxyHandler(options: ProxyServerOptions): (req: IncomingM
         headers["user-agent"] = `claude-code/${config.claudeCodeVersion} (external, cli)`;
         headers["x-app"] = "cli";
 
-        const query =
-            new URL(request.url ?? "/", "http://proxy").searchParams.get("beta") === "true" ? "?beta=true" : "";
-        const abort = new AbortController();
-        response.on("close", () => {
-            if (!response.writableFinished) abort.abort();
-        });
         let upstream: Response;
         try {
             upstream = await options.upstream(`${upstreamUrl}/v1/messages${query}`, {
@@ -229,11 +258,15 @@ export function createProxyHandler(options: ProxyServerOptions): (req: IncomingM
                 for (;;) {
                     const { done, value } = await reader.read();
                     if (done) break;
-                    if (!response.write(value)) await once(response, "drain");
+                    if (!response.write(value) && !(await drained(response))) {
+                        await reader.cancel().catch(() => {});
+                        return finish(499, { error_type: "client_closed", ...usage });
+                    }
                 }
                 response.end();
             } catch {
                 response.destroy();
+                if (abort.signal.aborted) return finish(499, { error_type: "client_closed", ...usage });
                 return finish(upstream.status, { error_type: "stream_interrupted", ...usage });
             }
             return finish(upstream.status, { ...usage });
@@ -253,24 +286,40 @@ export function createProxyHandler(options: ProxyServerOptions): (req: IncomingM
         return finish(upstream.status, { ...usage });
     }
 
+    const failed = (response: ServerResponse, started: number): void => {
+        if (!response.headersSent) sendError(response, 500, "api_error", "proxy_error");
+        else response.destroy();
+        log({ event: "request", status: 500, error_type: "proxy_error", latency_ms: now() - started });
+    };
+
+    // Nothing here may throw out of the callback: an uncaught error would take the whole process down.
     return (request, response) => {
         const started = now();
-        const pathname = new URL(request.url ?? "/", "http://proxy").pathname;
-        if (request.method === "GET" && pathname === "/health") {
-            const status = credentials.status();
-            sendJson(response, status === "ready" ? 200 : 503, { status });
-            return;
+        try {
+            let url: URL;
+            try {
+                url = new URL(request.url ?? "/", "http://proxy");
+            } catch {
+                request.resume();
+                sendError(response, 400, "invalid_request_error", "invalid request target");
+                log({ event: "request", status: 400, error_type: "invalid_target", latency_ms: now() - started });
+                return;
+            }
+            if (request.method === "GET" && url.pathname === "/health") {
+                const status = credentials.status();
+                sendJson(response, status === "ready" ? 200 : 503, { status });
+                return;
+            }
+            if (request.method === "POST" && url.pathname === "/v1/messages") {
+                const query = url.searchParams.get("beta") === "true" ? "?beta=true" : "";
+                messages(request, response, started, query).catch(() => failed(response, started));
+                return;
+            }
+            request.resume();
+            sendError(response, 404, "not_found_error", "not found");
+        } catch {
+            failed(response, started);
         }
-        if (request.method === "POST" && pathname === "/v1/messages") {
-            messages(request, response, started).catch(() => {
-                if (!response.headersSent) sendError(response, 500, "api_error", "proxy_error");
-                else response.destroy();
-                log({ event: "request", status: 500, error_type: "proxy_error", latency_ms: now() - started });
-            });
-            return;
-        }
-        request.resume();
-        sendError(response, 404, "not_found_error", "not found");
     };
 }
 

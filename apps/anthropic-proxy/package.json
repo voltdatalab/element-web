@@ -11,10 +11,8 @@
         "test:unit": "node --test src/*.test.ts",
         "lint:types": "tsc --noEmit"
     },
-    "dependencies": {
-        "@earendil-works/pi-ai": "1.5.2"
-    },
     "devDependencies": {
+        "@earendil-works/pi-ai": "1.5.2",
         "@types/node": "catalog:",
         "typescript": "catalog:ts6"
     }

@@ -5,8 +5,8 @@ SPDX-License-Identifier: AGPL-3.0-only
 Please see LICENSE in the repository root for full details.
 */
 
+import type { RefreshOutcome } from "./anthropicOAuth.ts";
 import type { ActiveCredential, CredentialFile, LoginRequiredReason, Stamp } from "./CredentialFile.ts";
-import type { RefreshOutcome } from "./piOAuth.ts";
 
 /** Why no access token can be handed out. Fixed codes, safe to log and to return to the client. */
 export type CredentialFailure =
@@ -14,7 +14,7 @@ export type CredentialFailure =
     | "login_required"
     /** The refresh request provably never left the proxy (DNS, refused connection): retried on the next request. */
     | "refresh_unavailable"
-    /** A refreshed token could not be made durable; it is not used. Restart after fixing the volume. */
+    /** The file could not be marked `renewing`, so no refresh was sent. Fix the volume and restart. */
     | "persist_failed"
     /** Another writer changed the credential file while the proxy runs; restart the proxy to load it. */
     | "credential_changed"
@@ -31,28 +31,29 @@ export class CredentialUnavailable extends Error {
 }
 
 type State =
-    | { kind: "active"; credential: ActiveCredential; stamp: Stamp }
-    | { kind: "login_required"; reason: LoginRequiredReason | "missing"; stamp: Stamp | null }
+    /** `stamp` undefined: a write failed and what is on disk is unknown (never the spent refresh token). */
+    | { kind: "active"; credential: ActiveCredential; stamp: Stamp | undefined }
+    | { kind: "login_required"; reason: LoginRequiredReason | "missing" }
     | { kind: "failed"; code: Exclude<CredentialFailure, "login_required" | "refresh_unavailable"> };
 
-export type Refresh = (
-    credential: { access: string; refresh: string; expires: number },
-    signal: AbortSignal,
-) => Promise<RefreshOutcome>;
+/** Send one refresh request with `refresh`. */
+export type Refresh = (refresh: string, signal: AbortSignal) => Promise<RefreshOutcome>;
 
 export interface CredentialManagerOptions {
     file: CredentialFile;
     refresh: Refresh;
     now?: () => number;
-    /** Fixed events only (`refresh_ok`, `refresh_rejected`, ...); never tokens. */
+    /** Fixed events only (`refresh_ok`, `login_required_refresh_rejected`, ...); never tokens. */
     log?: (event: string) => void;
     refreshTimeoutMs?: number;
 }
 
 /**
- * The single owner of the subscription login inside the proxy process. Concurrent requests share one refresh; a new
- * token is written to disk before any request uses it; every refresh outcome other than success or a request proven
- * unsent fails closed and removes the old refresh token from the file, so it is never sent again.
+ * The single owner of the subscription login inside the proxy process (the {@link StoreLock} keeps every other
+ * process out). Concurrent requests share one refresh. Before the refresh request is sent, the file is durably
+ * replaced by a `renewing` record without any token, so after a crash, an ambiguous answer or a failed write the old
+ * refresh token is gone from disk and is never sent again. A new token is written before it is used; if that write
+ * fails, it is still served from memory while the process lives.
  */
 export class CredentialManager {
     private readonly file: CredentialFile;
@@ -71,23 +72,30 @@ export class CredentialManager {
         this.refreshTimeoutMs = options.refreshTimeoutMs ?? 30_000;
     }
 
-    /** Load the file once at startup. The proxy is its only writer from here on. */
+    /** Load the file once at startup, after taking the store lock. */
     public async load(): Promise<void> {
         try {
             const current = await this.file.read();
-            if (!current) this.state = { kind: "login_required", reason: "missing", stamp: null };
+            if (!current) this.state = { kind: "login_required", reason: "missing" };
             else if (current.record.state === "login_required")
-                this.state = { kind: "login_required", reason: current.record.reason, stamp: current.stamp };
-            else this.state = { kind: "active", credential: current.record, stamp: current.stamp };
+                this.state = { kind: "login_required", reason: current.record.reason };
+            else if (current.record.state === "renewing") {
+                // A refresh was sent, or about to be, and its outcome was never recorded.
+                this.log("renewing_found");
+                this.state = { kind: "login_required", reason: "refresh_unconfirmed" };
+            } else this.state = { kind: "active", credential: current.record, stamp: current.stamp };
         } catch {
             this.state = { kind: "failed", code: "credential_unreadable" };
         }
     }
 
-    /** `ready`, or the fixed reason requests are refused. */
+    /** `ready`, or the fixed reason requests are (or will be) refused. */
     public status(): "ready" | CredentialFailure {
-        if (this.state.kind === "active") return "ready";
-        return this.state.kind === "login_required" ? "login_required" : this.state.code;
+        const state = this.state;
+        if (state.kind === "login_required") return "login_required";
+        if (state.kind === "failed") return state.code;
+        if (state.credential.refresh === null && this.now() >= state.credential.expires) return "login_required";
+        return "ready";
     }
 
     /** An access token valid now, refreshing (once, shared) when the current one has expired. */
@@ -111,56 +119,72 @@ export class CredentialManager {
             this.state = { ...this.state, credential: { ...this.state.credential, expires: 0 } };
     }
 
-    /** Persist a spent login. Even if the write fails, this process never uses the old refresh token again. */
-    private async spend(reason: LoginRequiredReason, stamp: Stamp): Promise<never> {
+    /** Record a spent login on disk when possible; the process stops using it either way. */
+    private async spend(reason: LoginRequiredReason, stamp: Stamp | undefined): Promise<never> {
         this.log(`login_required_${reason}`);
-        try {
-            const written = await this.file.write({ version: 1, state: "login_required", reason }, stamp);
-            this.state = { kind: "login_required", reason, stamp: written };
-        } catch {
+        this.state = { kind: "login_required", reason };
+        await this.file.write({ version: 1, state: "login_required", reason }, stamp).catch(() => {
             this.log("persist_failed");
-            this.state = { kind: "login_required", reason, stamp: null };
-        }
+        });
         throw new CredentialUnavailable("login_required");
     }
 
     private async renew(state: Extract<State, { kind: "active" }>): Promise<string> {
-        const { credential, stamp } = state;
-        if (!credential.refresh) return this.spend("expired_without_refresh", stamp);
-        let outcome: RefreshOutcome;
+        const { credential } = state;
+        if (!credential.refresh) return this.spend("expired_without_refresh", state.stamp);
+
+        // 1. Remove the refresh token from disk before it can be sent.
+        let renewing: Stamp;
         try {
-            outcome = await this.refreshToken(
-                { access: credential.access, refresh: credential.refresh, expires: credential.expires },
-                AbortSignal.timeout(this.refreshTimeoutMs),
-            );
-        } catch {
-            outcome = { kind: "unconfirmed" };
-        }
-        if (outcome.kind === "not_sent") {
-            this.log("refresh_not_sent");
-            throw new CredentialUnavailable("refresh_unavailable");
-        }
-        if (outcome.kind === "rejected") return this.spend("refresh_rejected", stamp);
-        if (outcome.kind === "unconfirmed") return this.spend("refresh_unconfirmed", stamp);
-        const next: ActiveCredential = {
-            version: 1,
-            state: "active",
-            access: outcome.credential.access,
-            refresh: outcome.credential.refresh ? outcome.credential.refresh : null,
-            expires: outcome.credential.expires,
-        };
-        // Durable first: a token that is lost after use would leave the file holding a spent refresh token.
-        let written: Stamp;
-        try {
-            written = await this.file.write(next, stamp);
+            renewing = await this.file.write({ version: 1, state: "renewing" }, state.stamp);
         } catch (error) {
+            // Nothing was sent. Disk holds the old record or `renewing`; either way no spent token.
             const code = (error as Error).message === "credential_changed" ? "credential_changed" : "persist_failed";
             this.log(code);
             this.state = { kind: "failed", code };
             throw new CredentialUnavailable(code);
         }
-        this.state = { kind: "active", credential: next, stamp: written };
-        this.log("refresh_ok");
+
+        // 2. Send it. Anything thrown counts as possibly sent.
+        let outcome: RefreshOutcome;
+        try {
+            outcome = await this.refreshToken(credential.refresh, AbortSignal.timeout(this.refreshTimeoutMs));
+        } catch {
+            outcome = { kind: "unconfirmed" };
+        }
+
+        // 3. Record the outcome.
+        if (outcome.kind === "not_sent") {
+            // The only case where the old token may return to disk: it was provably never sent.
+            this.log("refresh_not_sent");
+            const stamp = await this.file.write(credential, renewing).catch(() => undefined);
+            this.state = { kind: "active", credential, stamp };
+            throw new CredentialUnavailable("refresh_unavailable");
+        }
+        if (outcome.kind === "rejected") return this.spend("refresh_rejected", renewing);
+        if (outcome.kind === "unconfirmed") {
+            // Leave `renewing` on disk: a restart reads it as a spent login.
+            this.log("login_required_refresh_unconfirmed");
+            this.state = { kind: "login_required", reason: "refresh_unconfirmed" };
+            throw new CredentialUnavailable("login_required");
+        }
+        const next: ActiveCredential = {
+            version: 1,
+            state: "active",
+            access: outcome.tokens.access,
+            refresh: outcome.tokens.refresh || null,
+            expires: outcome.tokens.expires,
+        };
+        let stamp: Stamp | undefined;
+        try {
+            stamp = await this.file.write(next, renewing);
+            this.log("refresh_ok");
+        } catch {
+            // Disk keeps `renewing` (or the new record): never the old token. Serve the new one from memory.
+            this.log("persist_failed");
+            stamp = undefined;
+        }
+        this.state = { kind: "active", credential: next, stamp };
         return next.access;
     }
 }

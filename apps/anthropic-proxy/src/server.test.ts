@@ -7,17 +7,17 @@ Please see LICENSE in the repository root for full details.
 
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import type { AddressInfo } from "node:net";
+import { connect, type AddressInfo } from "node:net";
 import path from "node:path";
 
 import { CLAUDE_CODE_SYSTEM_PREFIX } from "./claudeCodeIdentity.ts";
 import { loadConfig } from "./config.ts";
 import { CredentialFile, type CredentialRecord } from "./CredentialFile.ts";
 import { CredentialManager } from "./CredentialManager.ts";
-import type { RefreshOutcome } from "./piOAuth.ts";
+import type { RefreshOutcome } from "./anthropicOAuth.ts";
 import { runProbe } from "./probe.ts";
 import { clientKeyMatches, createProxyServer, type LogEntry } from "./server.ts";
-import { ACCESS, active, href, NEW_ACCESS, NEW_REFRESH, REFRESH, tempDir } from "./testSupport.ts";
+import { ACCESS, active, deferred, href, NEW_ACCESS, NEW_REFRESH, REFRESH, tempDir } from "./testSupport.ts";
 
 const KEY = "proxy-shared-key-0123456789abcdef0123";
 const PROMPT = "confidential prompt text that must never be logged";
@@ -31,8 +31,15 @@ interface Upstream {
 async function start(
     t: TestContext,
     reply: (request: Upstream) => Response | Promise<Response>,
-    options: { record?: CredentialRecord; refresh?: () => Promise<RefreshOutcome> } = {},
-): Promise<{ url: string; calls: Upstream[]; logs: LogEntry[]; credentials: CredentialManager; console: string[] }> {
+    options: { record?: CredentialRecord; refresh?: () => Promise<RefreshOutcome>; key?: string } = {},
+): Promise<{
+    url: string;
+    port: number;
+    calls: Upstream[];
+    logs: LogEntry[];
+    credentials: CredentialManager;
+    console: string[];
+}> {
     const file = new CredentialFile(path.join(tempDir(t), "credential.json"));
     if (options.record !== null) await file.write(options.record ?? active(), null);
     const credentials = new CredentialManager({
@@ -57,15 +64,17 @@ async function start(
     console.error = (...args: unknown[]) => consoleLines.push(args.join(" "));
     t.after(() => Object.assign(console, original));
     const server = createProxyServer({
-        config: loadConfig({ ANTHROPIC_PROXY_KEY: KEY }),
+        config: loadConfig({ ANTHROPIC_PROXY_KEY: options.key ?? KEY }),
         credentials,
         upstream,
         log: (entry) => logs.push(entry),
     });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     t.after(() => server.close());
+    const port = (server.address() as AddressInfo).port;
     return {
-        url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+        url: `http://127.0.0.1:${port}`,
+        port,
         calls,
         logs,
         credentials,
@@ -287,12 +296,7 @@ void test("an upstream 401 makes the next request refresh, once", async (t) => {
                 refreshes++;
                 return {
                     kind: "ok",
-                    credential: {
-                        type: "oauth",
-                        access: NEW_ACCESS,
-                        refresh: NEW_REFRESH,
-                        expires: Date.now() + 3_600_000,
-                    },
+                    tokens: { access: NEW_ACCESS, refresh: NEW_REFRESH, expires: Date.now() + 3_600_000 },
                 };
             },
         },
@@ -360,7 +364,13 @@ void test("logs hold numbers and fixed codes only, never tokens, keys or prompt 
         }),
     );
     await (await post(url, request({ model: `${PROMPT} model` }))).text();
-    assert.equal(logs[0].model, "invalid");
+    await (await post(url, request({ model: KEY }))).text();
+    await (await post(url, request({ model: "claude-sonnet-4-6[1m]" }))).text();
+    await (await post(url, request({ model: "claude-x\nforged" }))).text();
+    assert.deepEqual(
+        logs.map((entry) => entry.model),
+        ["other", "other", "claude-sonnet-4-6[1m]", "other"],
+    );
     for (const entry of logs)
         for (const value of Object.values(entry)) assert.ok(["string", "number", "boolean"].includes(typeof value));
     assertNoSecrets([...logs.map((entry) => JSON.stringify(entry)), ...lines]);
@@ -394,5 +404,163 @@ void test("the probe reports success and the extra-usage refusal through the run
             extraUsage: false,
             errorType: "authentication_error",
         },
+    );
+});
+
+void test("a shared key shaped like a model id is still never logged as the model", async (t) => {
+    const key = "claude-opus-5-5-0123456789abcdef0123456789";
+    const {
+        url,
+        logs,
+        console: lines,
+    } = await start(t, () => Response.json({ type: "message", content: [] }), { key });
+    for (const model of [key, key.slice(0, 40), "claude-opus-5-5"]) {
+        const response = await post(url, request({ model }), { "x-api-key": key });
+        assert.equal(response.status, 200);
+        await response.text();
+    }
+    // Even a real model id is hidden when it is part of the key: no fragment of the key reaches the log.
+    assert.deepEqual(
+        logs.map((entry) => entry.model),
+        ["other", "other", "other"],
+    );
+    for (const text of [...logs.map((entry) => JSON.stringify(entry)), ...lines]) assert.ok(!text.includes(key));
+});
+
+/** Send raw bytes to the server and return the raw reply. */
+function raw(port: number, payload: string): Promise<string> {
+    return new Promise((resolve, reject) => {
+        const socket = connect(port, "127.0.0.1", () => socket.end(payload));
+        let reply = "";
+        socket.on("data", (chunk: Buffer) => (reply += chunk.toString()));
+        socket.on("end", () => resolve(reply));
+        socket.on("error", reject);
+    });
+}
+
+void test("a request target the HTTP parser accepts but URL rejects gets a 400 and the server keeps serving", async (t) => {
+    const { url, port, calls, logs } = await start(t, () => assert.fail("no upstream call"));
+    for (const target of ["http://[::1", "http://exa mple/", "//"]) {
+        const reply = await raw(
+            port,
+            `POST ${target} HTTP/1.1\r\nHost: x\r\nx-api-key: ${KEY}\r\nConnection: close\r\n\r\n`,
+        );
+        assert.match(reply, /^HTTP\/1\.1 (400|404) /u, target);
+    }
+    assert.ok(logs.some((entry) => entry.error_type === "invalid_target"));
+    assert.equal((await fetch(`${url}/health`)).status, 200);
+    assert.equal(calls.length, 0);
+});
+
+void test("a client that leaves while the credential refreshes causes no upstream request", async (t) => {
+    const release = deferred();
+    const { url, calls, logs } = await start(t, () => Response.json({ type: "message", content: [] }), {
+        record: active({ expires: Date.now() - 1 }),
+        refresh: async () => {
+            await release.promise;
+            return {
+                kind: "ok",
+                tokens: { access: NEW_ACCESS, refresh: NEW_REFRESH, expires: Date.now() + 3_600_000 },
+            };
+        },
+    });
+    const leave = new AbortController();
+    const pending = post(url, request(), { "x-api-key": KEY }).catch(() => undefined);
+    void pending;
+    const aborted = fetch(`${url}/v1/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-api-key": KEY },
+        body: JSON.stringify(request()),
+        signal: leave.signal,
+    }).catch(() => undefined);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    leave.abort();
+    await aborted;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    release.resolve();
+    await pending;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    // Only the request whose client stayed reached Anthropic.
+    assert.equal(calls.length, 1);
+    assert.equal(logs.filter((entry) => entry.error_type === "client_closed").length, 1);
+});
+
+void test("a client that stops reading and leaves mid-stream ends the handler and cancels the upstream stream", async (t) => {
+    let cancelled = false;
+    const chunk = new TextEncoder().encode(
+        `event: ping\ndata: ${JSON.stringify({ type: "ping", pad: "x".repeat(64 * 1024) })}\n\n`,
+    );
+    const { url, logs } = await start(
+        t,
+        () =>
+            new Response(
+                new ReadableStream({
+                    pull(controller) {
+                        controller.enqueue(chunk);
+                    },
+                    cancel() {
+                        cancelled = true;
+                    },
+                }),
+                { headers: { "content-type": "text/event-stream" } },
+            ),
+    );
+    const leave = new AbortController();
+    const response = await fetch(`${url}/v1/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-api-key": KEY },
+        body: JSON.stringify(request({ stream: true })),
+        signal: leave.signal,
+    });
+    const reader = response.body!.getReader();
+    await reader.read();
+    // Stop reading long enough for the proxy to block on backpressure, then leave.
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    leave.abort();
+    const deadline = Date.now() + 5000;
+    while (!logs.some((entry) => entry.error_type === "client_closed") && Date.now() < deadline)
+        await new Promise((resolve) => setTimeout(resolve, 20));
+    const entry = logs.find((item) => item.error_type === "client_closed");
+    assert.ok(entry, "the handler must finish and log the disconnect");
+    assert.equal(entry.status, 499);
+    assert.equal(cancelled, true);
+});
+
+void test("tool_choice naming a server tool keeps its name; tool search results come back under client names", async (t) => {
+    const { url, calls } = await start(t, () =>
+        Response.json({
+            type: "message",
+            content: [
+                {
+                    type: "tool_search_tool_result",
+                    tool_use_id: "srvtoolu_1",
+                    content: {
+                        type: "tool_search_tool_search_result",
+                        tool_references: [
+                            { type: "tool_reference", tool_name: "mcp__read_file" },
+                            { type: "tool_reference", tool_name: "mcp__context_notes" },
+                        ],
+                    },
+                },
+            ],
+        }),
+    );
+    const body = (await (
+        await post(
+            url,
+            request({
+                tools: [
+                    { name: "read_file", input_schema: { type: "object" }, defer_loading: true },
+                    { name: "memory", input_schema: { type: "object" }, defer_loading: true },
+                    { type: "tool_search_tool_regex_20251119", name: "tool_search_tool_regex" },
+                ],
+                tool_choice: { type: "tool", name: "tool_search_tool_regex" },
+            }),
+        )
+    ).json()) as { content: { content: { tool_references: { tool_name: string }[] } }[] };
+    assert.deepEqual(calls[0].body.tool_choice, { type: "tool", name: "tool_search_tool_regex" });
+    assert.deepEqual(
+        body.content[0].content.tool_references.map((reference) => reference.tool_name),
+        ["read_file", "memory"],
     );
 });

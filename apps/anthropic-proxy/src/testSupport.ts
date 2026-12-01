@@ -5,7 +5,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 Please see LICENSE in the repository root for full details.
 */
 
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { TestContext } from "node:test";
@@ -48,4 +48,12 @@ export function deferred<T = void>(): { promise: Promise<T>; resolve: (value: T)
 /** The URL of a fetch call, whatever form the caller used. */
 export function href(input: string | URL | Request): string {
     return typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+}
+
+/** `/usr/bin/flock` exists (Linux, and the proxy image); the store lock needs it. */
+export const hasFlock = existsSync("/usr/bin/flock");
+
+/** A lock that is always free, for tests that are not about locking. */
+export async function freeLock(): Promise<{ release(): Promise<void> }> {
+    return { release: async () => {} };
 }

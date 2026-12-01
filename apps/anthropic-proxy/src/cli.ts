@@ -5,19 +5,17 @@ SPDX-License-Identifier: AGPL-3.0-only
 Please see LICENSE in the repository root for full details.
 */
 
-import { createInterface } from "node:readline/promises";
+import path from "node:path";
 import { isatty } from "node:tty";
 
 import { ConfigError, loadConfig } from "./config.ts";
 import { CredentialFile } from "./CredentialFile.ts";
-import { CredentialManager } from "./CredentialManager.ts";
+import { readHiddenLine } from "./hiddenInput.ts";
 import { loginMessage, runLogin } from "./login.ts";
-import { refreshWithPi } from "./piOAuth.ts";
 import { probeReport, runProbe } from "./probe.ts";
-import { createProxyServer, type LogEntry } from "./server.ts";
-
-// Captured before any OAuth flow can replace the global fetch.
-const nativeFetch = globalThis.fetch.bind(globalThis);
+import type { LogEntry } from "./server.ts";
+import { startProxy } from "./service.ts";
+import { StoreLock, StoreLockError } from "./StoreLock.ts";
 
 function log(entry: LogEntry): void {
     console.log(JSON.stringify({ time: new Date().toISOString(), ...entry }));
@@ -25,21 +23,8 @@ function log(entry: LogEntry): void {
 
 async function serve(env: NodeJS.ProcessEnv): Promise<void> {
     const config = loadConfig(env);
-    const credentials = new CredentialManager({
-        file: new CredentialFile(config.credentialFile),
-        refresh: (credential, signal) => refreshWithPi(credential, nativeFetch, signal),
-        log: (code) => log({ event: "credential", code }),
-    });
-    await credentials.load();
-    const server = createProxyServer({ config, credentials, upstream: nativeFetch, log });
-    server.listen(config.port, config.host, () =>
-        log({ event: "listening", port: config.port, credential: credentials.status() }),
-    );
-    for (const signal of ["SIGTERM", "SIGINT"] as const)
-        process.once(signal, () => {
-            server.close();
-            server.closeIdleConnections();
-        });
+    const running = await startProxy(config, { upstream: fetch, tokenTransport: fetch, log });
+    for (const signal of ["SIGTERM", "SIGINT"] as const) process.once(signal, () => void running.close());
 }
 
 async function login(env: NodeJS.ProcessEnv, args: string[]): Promise<void> {
@@ -49,22 +34,21 @@ async function login(env: NodeJS.ProcessEnv, args: string[]): Promise<void> {
         return;
     }
     const config = loadConfig(env, false);
-    const terminal = createInterface({ input: process.stdin, output: process.stdout, terminal: true });
     try {
         await runLogin({
             file: new CredentialFile(config.credentialFile),
+            lock: () => StoreLock.acquire(path.dirname(config.credentialFile)),
             replace: args.includes("--replace"),
             privateTty: [0, 1, 2].every(isatty),
             write: (text) => process.stdout.write(text),
-            readCode: (signal) => terminal.question("Cole o código exibido pela Anthropic: ", { signal }),
-            transport: nativeFetch,
+            readCode: (signal) =>
+                readHiddenLine(process.stdin, process.stdout, "Cole o código exibido pela Anthropic: ", signal),
+            transport: fetch,
         });
         console.log("Login Anthropic instalado. Inicie o proxy e rode a sonda (probe).");
     } catch (error) {
         console.error(loginMessage(error));
         process.exitCode = 1;
-    } finally {
-        terminal.close();
     }
 }
 
@@ -75,7 +59,7 @@ async function probe(env: NodeJS.ProcessEnv): Promise<void> {
             url: env.ANTHROPIC_PROXY_PROBE_URL || `http://127.0.0.1:${config.port}`,
             key: config.clientKey,
             model: env.ANTHROPIC_PROXY_PROBE_MODEL || "claude-sonnet-4-6",
-            transport: nativeFetch,
+            transport: fetch,
         });
         console.log(probeReport(result));
         if (result.status !== 200) process.exitCode = 1;
@@ -92,7 +76,9 @@ async function main(argv: string[]): Promise<void> {
         if (command === "login") return await login(process.env, args);
         if (command === "probe" && args.length === 0) return await probe(process.env);
     } catch (error) {
-        console.error(error instanceof ConfigError ? `Configuração inválida: ${error.message}` : "Falha ao iniciar.");
+        if (error instanceof ConfigError) console.error(`Configuração inválida: ${error.message}`);
+        else if (error instanceof StoreLockError) console.error(`Falha ao iniciar: ${error.message}`);
+        else console.error("Falha ao iniciar.");
         process.exitCode = 1;
         return;
     }
