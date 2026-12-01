@@ -6,6 +6,7 @@ Please see LICENSE in the repository root for full details.
 */
 
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
@@ -24,6 +25,8 @@ import type { AgentMatrixClient } from "./AgentMatrixClient.ts";
 import { usageCounts } from "./conversationUsage.ts";
 import { FactoryChildren } from "./FactoryChildren.ts";
 import { loadFactory } from "./FactoryManifest.ts";
+import { delegationId } from "./delegation.ts";
+import type { Delegation } from "./delegationTypes.ts";
 import { AgentManager } from "./matrix.ts";
 import { assertTierModels, ModelTiersError, readModelTiers, tierModel } from "./modelTiers.ts";
 import { childConversationFileName, createInstallationModels, PiConversation } from "./pi.ts";
@@ -559,4 +562,320 @@ void test("startup: Anthropic delegation and tiers are accepted, bad tiers and p
     assert.equal(refused.listened, false);
     assert.match(refused.stderr, /delegation_provider_drain_required/);
     assert.equal(start({ ELEMENT_AGENTS_DELEGATION: "0", ELEMENT_AGENTS_FACTORY_BINDINGS: "" }).listened, false);
+});
+
+/** A DM turn reserved under `piFile` (or, with `legacy`, from before turns recorded their file). */
+function turn(store: AgentStore, agent: string, event: string, piFile: string, legacy = false): void {
+    store.database
+        .prepare("INSERT INTO messages(agent_id,event_id,body,delivered) VALUES (?,?,?,?)")
+        .run(agent, event, "request", legacy ? -2 : 0);
+    if (!legacy) assert.ok(store.beginExecution(event, piFile));
+}
+
+/** The claim the `delegate` tool makes for parent task `taskId` of turn `event`. */
+function claim(
+    store: AgentStore,
+    agent: string,
+    event: string,
+    taskId: string,
+    args = ARGS,
+): ReturnType<AgentStore["claimDelegation"]> {
+    const json = JSON.stringify(args);
+    return store.claimDelegation({
+        agentId: agent,
+        id: delegationId(agent, taskId, store.turnPiFile(agent, event)),
+        requestEventId: event,
+        taskId,
+        factoryId: "principal",
+        factoryHash: "hash",
+        role: "analista",
+        station: "executar",
+        modelTier: "hard",
+        argumentsJson: json,
+        argsSha256: createHash("sha256").update(json).digest("hex"),
+        needsOwner: false,
+        preview: "",
+        inputsChars: 0,
+        evidenceChars: 0,
+        maxChildrenPerRequest: 4,
+        maxParallelChildren: 2,
+    });
+}
+
+void test("the same task number in the other provider's Pi file is a new delegation; a replay in the same file is not", async (t) => {
+    for (const [first, second] of [
+        ["pi.sqlite", "pi-anthropic.sqlite"],
+        ["pi-anthropic.sqlite", "pi.sqlite"],
+        ["legacy", "pi-anthropic.sqlite"],
+    ] as const) {
+        const dir = mkdtempSync(path.join(tmpdir(), "delegation-ids-"));
+        t.after(() => rmSync(dir, { recursive: true, force: true }));
+        const store = new AgentStore(path.join(dir, "agents.sqlite"));
+        try {
+            const agent = store.create("@owner:test", "key", "Agent", "").id;
+            turn(store, agent, "$first", "pi.sqlite", first === "legacy");
+            if (first === "pi-anthropic.sqlite") {
+                store.database.prepare("DELETE FROM turn_pi_files WHERE event_id='$first'").run();
+                store.database.prepare("INSERT INTO turn_pi_files VALUES (?,?,?)").run(agent, "$first", first);
+            }
+            const earlier = claim(store, agent, "$first", "12");
+            assert.equal(earlier.kind, "run", first);
+            const id = earlier.kind === "run" ? earlier.delegation.id : "";
+            // Codex and legacy rows keep the original `<agent>:<task>` ID.
+            if (first !== "pi-anthropic.sqlite")
+                assert.equal(id, createHash("sha256").update(`${agent}:12`).digest("hex").slice(0, 8));
+            assert.ok(store.finishDelegation(agent, id, "done"));
+            // Replays of task 12 of the same turn find the same, finished row and open nothing.
+            assert.deepEqual(claim(store, agent, "$first", "12"), { kind: "refused", code: "delegation_conflict" });
+            assert.equal(store.delegations(agent).length, 1);
+            // The other provider's file also numbers a task 12, with different arguments: a new delegation.
+            turn(store, agent, "$second", second);
+            const later = claim(store, agent, "$second", "12", { ...ARGS, objective: "OTHER_BRIEF" });
+            assert.equal(later.kind, "run", `${first} -> ${second}`);
+            assert.notEqual(later.kind === "run" && later.delegation.id, id);
+            // And its own replay returns its own row, running, without a second one.
+            const replay = claim(store, agent, "$second", "12", { ...ARGS, objective: "OTHER_BRIEF" });
+            assert.equal(replay.kind === "run" && replay.delegation.id, later.kind === "run" && later.delegation.id);
+            assert.equal(store.delegations(agent).length, 2);
+        } finally {
+            store.close();
+        }
+    }
+});
+
+void test("Anthropic delegation runs after a finished Codex delegation with the same parent task number", async (t) => {
+    // Discover the task number the Anthropic parent uses for its `delegate` call in a fresh file.
+    const first = await runAnthropicDelegation(t);
+    assert.equal(first.state, "done");
+    // Same agent, same task number, a finished Codex delegation already in the store: the Anthropic call still runs.
+    const second = await runAnthropicDelegation(t, (store, agent) => {
+        const json = JSON.stringify(ARGS);
+        store.database
+            .prepare("INSERT INTO messages(agent_id,event_id,body,delivered) VALUES (?,?,?,1)")
+            .run(agent, "$codex", "earlier");
+        store.database
+            .prepare(
+                `INSERT INTO delegations (agent_id,id,request_event_id,first_task_id,task_id,factory_id,factory_hash,role,station,
+                model_tier,args_sha256,needs_owner,state,preview,inputs_chars,evidence_chars) VALUES (?,?,?,?,?,?,?,?,?,?,?,0,'done','',0,0)`,
+            )
+            .run(
+                agent,
+                createHash("sha256").update(`${agent}:${first.first_task_id}`).digest("hex").slice(0, 8),
+                "$codex",
+                first.first_task_id,
+                first.first_task_id,
+                "principal",
+                "hash",
+                "analista",
+                "executar",
+                "hard",
+                createHash("sha256").update(json).digest("hex"),
+            );
+    });
+    assert.equal(second.state, "done");
+    assert.equal(second.first_task_id, first.first_task_id);
+});
+
+/** One Anthropic DM turn that delegates, end to end through the fake proxy; returns its delegation row. */
+async function runAnthropicDelegation(
+    t: TestContext,
+    seed?: (store: AgentStore, agent: string) => void,
+): Promise<Delegation> {
+    const { url } = await fakeProxy(t);
+    const dir = mkdtempSync(path.join(tmpdir(), "anthropic-run-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const previous = process.env;
+    process.env = proxyEnv(url);
+    const store = new AgentStore(path.join(dir, "agents.sqlite"));
+    try {
+        const created = store.create("@owner:test", "key", "Agent", "");
+        store.token(created.id, "fixture");
+        store.room(created.id, "!dm:test");
+        const agent = store.get(created.id)!;
+        seed?.(store, agent.id);
+        const factory = await loadFactory(path.join(import.meta.dirname, "factories"), "principal");
+        const { client, sent } = matrixStub(agent.owner, `@clawdia_${agent.id.replaceAll("-", "")}:test`);
+        class Manager extends AgentManager {
+            protected override machine() {
+                return undefined;
+            }
+            protected override createClient(): AgentMatrixClient {
+                return client as unknown as AgentMatrixClient;
+            }
+        }
+        const manager = new Manager(
+            {
+                model: PARENT_MODEL,
+                modelTiers: { hard: CHILD_MODEL },
+                homeserver: "https://invalid.test",
+                serverName: "test",
+                adminToken: "",
+                stateDir: dir,
+                delegation: new Map([[agent.id, factory]]),
+            },
+            store,
+        );
+        try {
+            const bot = await manager.recover(agent);
+            await manager.drain(agent, bot);
+            client.emit("room.message", agent.room_id, {
+                event_id: "$turn",
+                sender: agent.owner,
+                content: { msgtype: "m.text", body: "PARENT_PRIVATE" },
+            });
+            await manager.drain(agent, bot);
+            assert.deepEqual(sent, ["pai"]);
+        } finally {
+            await manager.close();
+        }
+        const row = store.delegations(agent.id).find((item) => item.request_event_id === "$turn");
+        assert.ok(row, "the Anthropic turn reserved its own delegation");
+        return { ...row };
+    } finally {
+        store.close();
+        process.env = previous;
+    }
+}
+
+void test("factory-off refuses a dispatched child whose delegation is missing, with or without a child file", async (t) => {
+    for (const withFile of [false, true]) {
+        const dir = mkdtempSync(path.join(tmpdir(), "factory-orphan-"));
+        t.after(() => rmSync(dir, { recursive: true, force: true }));
+        const store = new AgentStore(path.join(dir, "agents.sqlite"));
+        const agent = store.create("@owner:test", "key", "Agent", "");
+        store.database.prepare("INSERT INTO child_work VALUES (?,?,?,'dispatch')").run(agent.id, "ffffffff", "{}");
+        store.close();
+        const folder = path.join(dir, agent.id);
+        mkdirSync(folder, { recursive: true, mode: 0o700 });
+        if (withFile) await idlePi(path.join(folder, "child-ffffffff.sqlite"));
+        await assert.rejects(downgradeTurns(dir, true), /orphan_child_work/);
+        await assert.rejects(downgradeTurns(dir), /orphan_child_work/);
+    }
+});
+
+void test("a provider switch with delegation is refused while any factory delivery is pending", async (t) => {
+    const cases: [string, (store: AgentStore, agent: string) => void][] = [
+        [
+            "approved answer not delivered",
+            (store, agent) => {
+                reserve(store, agent, "a1a1a1a1", "pi.sqlite", "done", "h");
+                store.database
+                    .prepare("INSERT INTO messages(agent_id,event_id,body,answer,delivered) VALUES (?,?,?,?,0)")
+                    .run(agent, "$approval", "!clawdia aprovar a1a1a1a1", "child answer");
+                store.database
+                    .prepare("UPDATE delegations SET approval_event_id='$approval' WHERE id='a1a1a1a1'")
+                    .run();
+            },
+        ],
+        [
+            "warning not delivered",
+            (store, agent) =>
+                void store.database
+                    .prepare(
+                        "INSERT INTO owner_notices (agent_id,event_id,delegation_id,kind) VALUES (?,?,'','warning')",
+                    )
+                    .run(agent, "$intruder"),
+        ],
+        [
+            "notice in uncertain delivery",
+            (store, agent) => {
+                reserve(store, agent, "b2b2b2b2", "pi.sqlite", "done", "h");
+                store.database
+                    .prepare("INSERT INTO owner_notices VALUES (?,?,?,'approved',-3)")
+                    .run(agent, "$request-b2b2b2b2", "b2b2b2b2");
+            },
+        ],
+        [
+            "child awaiting the owner",
+            (store, agent) => reserve(store, agent, "c3c3c3c3", "pi.sqlite", "awaiting_owner", "h", "reserved"),
+        ],
+    ];
+    for (const [name, pending] of cases) {
+        const dir = mkdtempSync(path.join(tmpdir(), "factory-switch-pending-"));
+        t.after(() => rmSync(dir, { recursive: true, force: true }));
+        const store = new AgentStore(path.join(dir, "agents.sqlite"));
+        try {
+            const agent = store.create("@owner:test", "key", "Agent", "").id;
+            // The factory last ran under Codex.
+            store.assertDelegationProvider("pi.sqlite");
+            pending(store, agent);
+            // Same provider: pending work is normal and the service starts.
+            store.assertDelegationProvider("pi.sqlite");
+            assert.throws(
+                () => store.assertDelegationProvider("pi-anthropic.sqlite"),
+                {
+                    message: "delegation_provider_drain_required",
+                },
+                name,
+            );
+            // Refused: the recorded provider is still Codex.
+            assert.equal(store.database.prepare("SELECT file FROM factory_provider").get()?.file, "pi.sqlite", name);
+        } finally {
+            store.close();
+        }
+    }
+    // Fully drained: the switch is accepted and recorded, in both directions.
+    const dir = mkdtempSync(path.join(tmpdir(), "factory-switch-clean-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const store = new AgentStore(path.join(dir, "agents.sqlite"));
+    try {
+        const agent = store.create("@owner:test", "key", "Agent", "").id;
+        reserve(store, agent, "d4d4d4d4", "pi.sqlite", "done", "h");
+        store.assertDelegationProvider("pi.sqlite");
+        store.assertDelegationProvider("pi-anthropic.sqlite");
+        assert.equal(store.database.prepare("SELECT file FROM factory_provider").get()?.file, "pi-anthropic.sqlite");
+        store.assertDelegationProvider("pi.sqlite");
+    } finally {
+        store.close();
+    }
+});
+
+void test("startup checks PI_MODEL against the catalog for Anthropic and Codex; plain OpenAI is unchanged", async (t) => {
+    const dir = mkdtempSync(path.join(tmpdir(), "model-start-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const stub =
+        "import { Server } from 'node:http'; Server.prototype.listen=function(port,host){console.log('LISTEN',port,host);throw Error('offline_stop')};";
+    const start = (env: NodeJS.ProcessEnv): { listened: boolean; stderr: string } => {
+        const run = spawnSync(
+            process.execPath,
+            [
+                "--import",
+                "data:text/javascript," + encodeURIComponent(stub),
+                path.join(import.meta.dirname, "server.ts"),
+            ],
+            {
+                encoding: "utf8",
+                env: {
+                    PATH: process.env.PATH,
+                    TMPDIR: tmpdir(),
+                    HOME: dir,
+                    ELEMENT_AGENTS_STATE_DIR: path.join(dir, "state"),
+                    ELEMENT_AGENTS_ALLOWED_USERS: "@owner:test",
+                    MATRIX_ADMIN_TOKEN: "fixture",
+                    MATRIX_SERVER_NAME: "test",
+                    MATRIX_HOMESERVER: "https://invalid.test",
+                    ...env,
+                },
+            },
+        );
+        return { listened: run.stdout.includes("LISTEN"), stderr: run.stderr };
+    };
+    const anthropic = {
+        PI_PROVIDER: "anthropic",
+        PI_ANTHROPIC_AUTH: "proxy",
+        ANTHROPIC_PROXY_URL: "http://p:8788",
+        ANTHROPIC_PROXY_KEY: PROXY_KEY,
+    };
+    assert.equal(start({ ...anthropic, PI_MODEL: PARENT_MODEL }).listened, true);
+    const badAnthropic = start({ ...anthropic, PI_MODEL: "claude-nonexistent-9" });
+    assert.equal(badAnthropic.listened, false);
+    assert.match(badAnthropic.stderr, /model_not_supported/);
+    // Production's Codex model is in Pi's Codex catalog, so Codex production still starts.
+    const codex = { PI_PROVIDER: "openai-codex", PI_CODEX_OAUTH_FILE: path.join(dir, "codex", "oauth.json") };
+    assert.equal(start({ ...codex, PI_MODEL: "gpt-6.1-sol" }).listened, true);
+    const badCodex = start({ ...codex, PI_MODEL: "gpt-nonexistent" });
+    assert.equal(badCodex.listened, false);
+    assert.match(badCodex.stderr, /model_not_supported/);
+    // Plain OpenAI keeps checking only when a conversation opens (its :5 contract runs a synthetic model).
+    assert.equal(start({ PI_PROVIDER: "openai", OPENAI_API_KEY: "fixture", PI_MODEL: "synthetic" }).listened, true);
 });
