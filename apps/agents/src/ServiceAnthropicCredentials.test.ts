@@ -898,3 +898,28 @@ void test("a deadline that expires while the worker ends sends nothing and keeps
     assert.equal(fetch.mock.callCount(), 0);
     assert.deepEqual(onDisk(file), installed);
 });
+
+void test("a 200 that returns the refresh token just sent never lets that token be sent again", async (t) => {
+    const { env, store, file } = await fixture(t);
+    await store.installLogin(stale);
+    const sent: string[] = [];
+    t.mock.method(globalThis, "fetch", (_url: string, init: RequestInit) => {
+        sent.push(JSON.parse(init.body as string).refresh_token);
+        return Promise.resolve(
+            Response.json({ access_token: rotated.access, refresh_token: stale.refresh, expires_in: 3600 }),
+        );
+    });
+    assert.equal((await createInstallationModels(env).models.getAuth(id))?.auth.apiKey, rotated.access);
+    const record = onDisk(file)!;
+    assert.equal("refresh" in record, false);
+    // Advance past expiry for every process at once: the record's own clock says it is due.
+    await writeFile(file, JSON.stringify({ ...record, expires: 1 }));
+    for (let i = 0; i < 2; i++)
+        await assert.rejects(createInstallationModels(env).models.getAuth(id), /model_credential_login_required/);
+    const other = await otherProcess(env, "rotate");
+    assert.deepEqual(other, {
+        error: "Credential store modify failed for anthropic: model_credential_login_required",
+        posts: 0,
+    });
+    assert.deepEqual(sent, [stale.refresh]);
+});

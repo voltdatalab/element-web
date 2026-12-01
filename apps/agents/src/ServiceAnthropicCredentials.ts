@@ -348,7 +348,11 @@ export class ServiceAnthropicCredentials implements CredentialStore {
                 }
                 throw new Error(revoked ? "anthropic_oauth_revoked" : "model_credential_refresh_failed");
             }
-            const renewed = activeRecord(next);
+            const received = activeRecord(next);
+            // A 200 that hands back the very refresh token just sent proves nothing about it: keep only the access
+            // token, as for a response without `refresh_token`, so that value is never sent again.
+            const { refresh: returned, ...withoutRefresh } = received;
+            const renewed: Active = returned === record.refresh ? withoutRefresh : received;
             // Stage the rollback first: if the new record's directory sync fails after its rename, put `renewing`
             // back before the lock is released, so no process sees an `active` record that may not be durable.
             let rollback: string | undefined;
