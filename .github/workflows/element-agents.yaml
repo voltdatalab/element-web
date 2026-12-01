@@ -41,6 +41,15 @@ jobs:
             - name: Test agents, shared rooms and machine tools
               run: pnpm --filter @voltdatalab/element-agents test:unit
 
+            - name: Install Anthropic proxy dependencies from the lockfile
+              run: pnpm --filter @voltdatalab/anthropic-proxy install --frozen-lockfile --ignore-scripts
+
+            - name: Check Anthropic proxy types
+              run: pnpm --filter @voltdatalab/anthropic-proxy lint:types
+
+            - name: Test the Anthropic proxy offline
+              run: pnpm --filter @voltdatalab/anthropic-proxy test:unit
+
     scoped-memory:
         name: scoped-memory
         runs-on: ubuntu-24.04
