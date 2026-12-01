@@ -869,3 +869,32 @@ void test("a volume directory swapped while waiting for the lock is refused afte
     assert.ok((await stat(path.join(moved, "anthropic-service", "oauth.json"))).isFile());
     assert.equal(path.dirname(path.dirname(file)), volume);
 });
+
+void test("a deadline that expires while the worker ends sends nothing and keeps the login active", async (t) => {
+    const { env, file } = await fixture(t);
+    const codex = { directories: [path.dirname(env.PI_CODEX_OAUTH_FILE)], files: [env.PI_CODEX_ACCESS_FILE] };
+    const deadline = new AbortController();
+    const store = new ServiceAnthropicCredentials(file, codex, (credential) =>
+        refreshServiceAnthropic(credential, deadline.signal),
+    );
+    await store.installLogin(stale);
+    const installed = onDisk(file);
+    const terminate = Worker.prototype.terminate;
+    const terminated = t.mock.method(Worker.prototype, "terminate", async function (this: Worker) {
+        deadline.abort();
+        return terminate.call(this);
+    });
+    // Like the real fetch, an aborted signal sends nothing.
+    const sent: string[] = [];
+    const fetch = t.mock.method(globalThis, "fetch", (_url: string, init: RequestInit) => {
+        init.signal?.throwIfAborted();
+        sent.push(JSON.parse(init.body as string).refresh_token);
+        return Promise.resolve(tokenBody());
+    });
+    const error = await store.modify(id, async () => undefined).catch((e: unknown) => e);
+    terminated.mock.restore();
+    assert.ok(error instanceof Error && error.message === "model_credential_refresh_failed");
+    assert.deepEqual(sent, []);
+    assert.equal(fetch.mock.callCount(), 0);
+    assert.deepEqual(onDisk(file), installed);
+});

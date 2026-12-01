@@ -172,6 +172,8 @@ export async function refreshServiceAnthropic(
         // Nothing is sent before the request is ready: any failure to start the worker or build it is unsent.
         throw new AnthropicRefreshNotSent();
     }
+    // The deadline may expire while the worker ends: an aborted fetch would send nothing, so say so here.
+    if (signal.aborted) throw new AnthropicRefreshNotSent();
     let response: Response;
     try {
         response = await fetch(ANTHROPIC_TOKEN_URL, {
