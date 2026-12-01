@@ -170,8 +170,12 @@ export class ServiceAnthropicCredentials implements CredentialStore {
         const volume = await open(this.volume, directoryFlags);
         try {
             // The descriptor must be the directory the checked path names, not one swapped in meanwhile.
-            const [held, named] = [await volume.stat(), await lstat(this.volume)];
-            if (held.dev !== named.dev || held.ino !== named.ino) throw pathInvalid();
+            const same = async (): Promise<void> => {
+                const [held, named] = [await volume.stat(), await lstat(this.volume)];
+                if (held.dev !== named.dev || held.ino !== named.ino) throw pathInvalid();
+                assertNoLinks(this.file);
+            };
+            await same();
             // flock(1) locks the inherited open file description; the kernel releases it even on process death.
             await new Promise<void>((done, reject) => {
                 const lock = spawn("/usr/bin/flock", ["-x", "-w", "30", "3"], {
@@ -183,6 +187,8 @@ export class ServiceAnthropicCredentials implements CredentialStore {
                 lock.once("close", (code) => (code === 0 ? done() : reject(new Error("model_credential_lock_failed"))));
             });
             options?.signal?.throwIfAborted();
+            // Again after waiting for the lock, before anything is read or written.
+            await same();
             return await action();
         } finally {
             await volume.close();

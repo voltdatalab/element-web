@@ -393,13 +393,14 @@ void test("the worker that builds the request has ended before the POST, which a
 });
 
 /** Pid of a `flock` process started by `parent`, once it exists: the parent is trying to take the lock. */
-async function lockAttempt(parent: number): Promise<number> {
+async function lockAttempt(parent: number, except?: number): Promise<number> {
     for (let i = 0; i < 200; i++) {
         for (const entry of await readdir("/proc").catch(() => [])) {
             if (!/^\d+$/u.test(entry)) continue;
             const stat = await readFile(`/proc/${entry}/stat`, "utf8").catch(() => "");
             const [, comm, rest] = /^\d+ \((.*)\) (.*)$/su.exec(stat) ?? [];
-            if (comm === "flock" && Number(rest?.split(" ")[1]) === parent) return Number(entry);
+            if (comm === "flock" && Number(rest?.split(" ")[1]) === parent && Number(entry) !== except)
+                return Number(entry);
         }
         await new Promise((done) => setTimeout(done, 25));
     }
@@ -835,4 +836,28 @@ void test("a failed directory sync after the new record's rename puts renewing b
     assert.equal(onDisk(file)?.state, "renewing");
     assert.deepEqual(await otherProcess(env, "rotate"), { error: unconfirmedRead, posts: 0 });
     assert.equal(fetch.mock.callCount(), 1);
+});
+
+void test("a volume directory swapped while waiting for the lock is refused after the lock is taken", async (t) => {
+    const { volume, store, file } = await fixture(t);
+    await store.installLogin({ ...stale, expires: Date.now() + 3_600_000 });
+    // Hold the lock from another process until the store is waiting for it.
+    const holder = spawn("/usr/bin/flock", ["-x", volume, "sleep", "30"], { stdio: "ignore" });
+    t.after(() => holder.kill("SIGKILL"));
+    for (let i = 0; spawnSync("/usr/bin/flock", ["-xn", volume, "true"]).status !== 1; i++) {
+        assert.ok(i < 200, "holder_never_locked");
+        await new Promise((done) => setTimeout(done, 25));
+    }
+    const reading = store.read(id).catch((e: unknown) => e);
+    await lockAttempt(process.pid, holder.pid);
+    // Swap the volume for an empty directory at the same path, then release the lock.
+    const moved = `${volume}-moved`;
+    t.after(() => rm(moved, { recursive: true, force: true }));
+    await rename(volume, moved);
+    await mkdir(volume, { mode: 0o700 });
+    holder.kill("SIGKILL");
+    const result = await reading;
+    assert.ok(result instanceof Error && result.message === "model_credential_path_invalid");
+    assert.ok((await stat(path.join(moved, "anthropic-service", "oauth.json"))).isFile());
+    assert.equal(path.dirname(path.dirname(file)), volume);
 });
