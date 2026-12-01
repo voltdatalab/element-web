@@ -9,7 +9,8 @@ import { DatabaseSync } from "node:sqlite";
 import { lstatSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { pulseInterval, turnSample } from "./TurnActivity.ts";
-import { finalPiAnswer } from "./pi.ts";
+import { childConversationFileName, conversationFileNames, finalPiAnswer, recordedConversationFile } from "./pi.ts";
+import { roomRevisionFolder, roomTurnPrompt } from "./roomTurnFiles.ts";
 import { lstat, readdir } from "node:fs/promises";
 import path from "node:path";
 import { lock } from "proper-lockfile";
@@ -28,6 +29,17 @@ async function checkPi(file: string): Promise<void> {
             pi.prepare("SELECT 1 FROM submissions WHERE status NOT IN ('done','unanswered') LIMIT 1").get()
         )
             throw new Error("pi_execution_quarantined");
+    } finally {
+        pi.close();
+    }
+}
+
+/** A Pi file that recorded a factory root baseline (the parent was configured for the factory in it). */
+function hasFactoryRoot(file: string): boolean {
+    if (!lstatSync(file, { throwIfNoEntry: false })?.isFile()) return false;
+    const pi = new DatabaseSync(file, { readOnly: true });
+    try {
+        return !!pi.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='factory_root_baselines'").get();
     } finally {
         pi.close();
     }
@@ -119,6 +131,13 @@ export async function downgradeTurns(folder: string, factoryOnly = false): Promi
             )
                 throw new Error("factory_dm_unresolved");
             const parents: string[] = [];
+            // Each delegation ran under the provider family of the parent turn that reserved it.
+            const recorded = !!db
+                .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='turn_pi_files'")
+                .get();
+            const parentFile = recorded
+                ? "coalesce((SELECT file FROM turn_pi_files p WHERE p.agent_id=d.agent_id AND p.event_id=d.request_event_id),'pi.sqlite')"
+                : "'pi.sqlite'";
             for (const { id } of db.prepare("SELECT id FROM agents").all()) {
                 if (typeof id !== "string" || !/^[a-z0-9-]+$/i.test(id)) throw new Error("invalid_agent_directory");
                 const agent = path.join(folder, id);
@@ -126,13 +145,14 @@ export async function downgradeTurns(folder: string, factoryOnly = false): Promi
                     if (e.code !== "ENOENT") throw e;
                 });
                 if (folderStat && !folderStat.isDirectory()) throw new Error("invalid_agent_directory");
-                if (
-                    factorySchema &&
-                    db.prepare("SELECT 1 FROM delegations WHERE agent_id=? LIMIT 1").get(id) &&
-                    !(await lstat(path.join(agent, "pi.sqlite"))).isFile()
-                )
-                    throw new Error("invalid_parent_path");
-                await checkPi(path.join(agent, "pi.sqlite"));
+                if (factorySchema)
+                    for (const { file } of db
+                        .prepare(`SELECT DISTINCT ${parentFile} AS file FROM delegations d WHERE d.agent_id=?`)
+                        .all(id))
+                        if (!(await lstat(recordedConversationFile(agent, String(file)))).isFile())
+                            throw new Error("invalid_parent_path");
+                // Every provider's file must be idle: a turn may have run in either one.
+                for (const name of conversationFileNames) await checkPi(path.join(agent, name));
                 if (
                     factorySchema &&
                     folderStat &&
@@ -146,19 +166,36 @@ export async function downgradeTurns(folder: string, factoryOnly = false): Promi
                     }))
                 )
                     parents.push(path.join(agent, "pi.sqlite"));
+                // An Anthropic parent was configured for the factory in its own file: restore that root too.
+                const anthropicParent = path.join(agent, "pi-anthropic.sqlite");
+                if (
+                    factorySchema &&
+                    folderStat &&
+                    db
+                        .prepare(
+                            "SELECT 1 FROM factory_parents WHERE agent=? AND agent NOT IN (SELECT agent FROM factory_released)",
+                        )
+                        .get(id) &&
+                    hasFactoryRoot(anthropicParent)
+                )
+                    parents.push(anthropicParent);
                 const files = await readdir(agent, { withFileTypes: true }).catch((e: NodeJS.ErrnoException) => {
                     if (e.code !== "ENOENT") throw e;
                     return [];
                 });
                 if (factorySchema)
                     for (const work of db
-                        .prepare("SELECT id FROM child_work WHERE agent=? AND phase='dispatch'")
+                        .prepare(
+                            `SELECT w.id,d.id AS delegation,${parentFile} AS file FROM child_work w LEFT JOIN delegations d ON d.agent_id=w.agent AND d.id=w.id WHERE w.agent=? AND w.phase='dispatch'`,
+                        )
                         .all(id)) {
-                        if (!files.some((f) => f.name === `child-${work.id}.sqlite` && f.isFile()))
-                            throw new Error("missing_child_file");
+                        // A dispatch without its delegation has no provable provider or file: never drain past it.
+                        if (work.delegation === null) throw new Error("orphan_child_work");
+                        const name = childConversationFileName(String(work.id), String(work.file));
+                        if (!files.some((f) => f.name === name && f.isFile())) throw new Error("missing_child_file");
                     }
                 for (const child of files.filter((f) => f.name.startsWith("child-"))) {
-                    if (!/^child-[a-f0-9]{8}\.sqlite(?:-wal|-shm)?$/.test(child.name) || !child.isFile())
+                    if (!/^child-[a-f0-9]{8}(?:-anthropic)?\.sqlite(?:-wal|-shm)?$/.test(child.name) || !child.isFile())
                         throw new Error("invalid_child_path");
                     const base = child.name.replace(/-(wal|shm)$/u, "");
                     if (!files.some((f) => f.name === base && f.isFile())) throw new Error("invalid_child_path");
@@ -173,7 +210,8 @@ export async function downgradeTurns(folder: string, factoryOnly = false): Promi
                     if (!room.isDirectory()) throw new Error("invalid_room_directory");
                     for (const revision of await readdir(path.join(rooms, room.name), { withFileTypes: true })) {
                         if (!revision.isDirectory()) throw new Error("invalid_revision_directory");
-                        await checkPi(path.join(rooms, room.name, revision.name, "pi.sqlite"));
+                        for (const name of conversationFileNames)
+                            await checkPi(path.join(rooms, room.name, revision.name, name));
                     }
                 }
             }
@@ -251,18 +289,48 @@ function readCounts(
             .get();
         // A fence is not a heartbeat. The writer's per-event executing map is process-local,
         // and a joined child or a stale Pi task does not prove that the parent is executing.
-        db.function("has_dm_result", (agent, event, body) => {
+        // The reservation names the Pi file that ran the turn; rows from before that record used pi.sqlite.
+        const recorded = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='turn_pi_files'").get();
+        db.function("has_dm_result", (agent, event, body, file) => {
             if (
                 typeof agent !== "string" ||
                 !/^[a-z0-9-]+$/iu.test(agent) ||
                 typeof event !== "string" ||
-                typeof body !== "string"
+                typeof body !== "string" ||
+                typeof file !== "string" ||
+                !(conversationFileNames as readonly string[]).includes(file)
             )
                 return 0;
             const directory = path.join(folder, agent);
             if (!lstatSync(directory, { throwIfNoEntry: false })?.isDirectory()) return 0;
-            return Number(finalPiAnswer(path.join(directory, "pi.sqlite"), event, body) !== undefined);
+            return Number(finalPiAnswer(recordedConversationFile(directory, file), event, body) !== undefined);
         });
+        // A room turn's receipt lives in its revision's recorded file, with the same prompt the room submitted.
+        db.function("has_room_result", (agent, event, room, revision, sender, body, file) => {
+            if (
+                typeof agent !== "string" ||
+                !/^[a-z0-9-]+$/iu.test(agent) ||
+                typeof event !== "string" ||
+                typeof room !== "string" ||
+                typeof revision !== "number" ||
+                !Number.isSafeInteger(revision) ||
+                typeof sender !== "string" ||
+                typeof body !== "string" ||
+                typeof file !== "string" ||
+                !(conversationFileNames as readonly string[]).includes(file)
+            )
+                return 0;
+            const directory = roomRevisionFolder(path.join(folder, agent, "rooms"), room, revision);
+            if (!lstatSync(directory, { throwIfNoEntry: false })?.isDirectory()) return 0;
+            const prompt = roomTurnPrompt({ sender, body });
+            return Number(finalPiAnswer(recordedConversationFile(directory, file), event, prompt) !== undefined);
+        });
+        const roomFile = recorded
+            ? "coalesce((SELECT file FROM turn_pi_files p WHERE p.agent_id=t.agent_id AND p.event_id=t.event_id),'pi.sqlite')"
+            : "'pi.sqlite'";
+        const piFile = recorded
+            ? "coalesce((SELECT file FROM turn_pi_files p WHERE p.agent_id=m.agent_id AND p.event_id=m.event_id),'pi.sqlite')"
+            : "'pi.sqlite'";
         db.function("is_executing", (agent, event) =>
             Number(typeof agent === "string" && typeof event === "string" && !!observed?.(agent, event)),
         );
@@ -274,15 +342,18 @@ function readCounts(
             .prepare(`WITH dm AS MATERIALIZED (
                 SELECT agent_id,event_id,CASE
                     WHEN ${failedApproval} THEN 'execution_lost'
-                    WHEN has_dm_result(agent_id,event_id,body) THEN 'result_recorded'
+                    WHEN has_dm_result(agent_id,event_id,body,${piFile}) THEN 'result_recorded'
                     WHEN is_executing(agent_id,event_id) THEN 'executing'
                     ELSE 'execution_unconfirmed' END AS classification FROM messages m WHERE delivered=-2
             ), counts AS (
                 SELECT scope,classification,total FROM turn_recovery_counts WHERE classification!='execution_lost'
                 UNION ALL SELECT 'dm','execution_lost',count(*) FROM messages WHERE delivered=-4
                 UNION ALL SELECT 'dm',classification,count(*) FROM dm GROUP BY classification
-                UNION ALL SELECT 'room',CASE state WHEN 'executing' THEN 'execution_unconfirmed' ELSE 'execution_lost' END,count(*)
-                    FROM room_turns WHERE state IN ('executing','legacy_lost','execution_lost') GROUP BY state
+                UNION ALL SELECT 'room',classification,count(*) FROM (SELECT CASE
+                    WHEN t.state IN ('executing','execution_lost') AND t.answer IS NULL
+                        AND has_room_result(t.agent_id,t.event_id,t.room_id,t.revision,t.sender,t.body,${roomFile}) THEN 'result_recorded'
+                    WHEN t.state='executing' THEN 'execution_unconfirmed' ELSE 'execution_lost' END AS classification
+                    FROM room_turns t WHERE t.state IN ('executing','legacy_lost','execution_lost')) GROUP BY classification
                 UNION ALL SELECT 'artifact',CASE dm.classification WHEN 'executing' THEN 'execution_unconfirmed' ELSE coalesce(dm.classification,'execution_lost') END,count(*) FROM artifacts f
                     LEFT JOIN messages m ON m.agent_id=f.agent_id AND m.event_id=f.event_id
                     LEFT JOIN dm ON dm.agent_id=f.agent_id AND dm.event_id=f.event_id

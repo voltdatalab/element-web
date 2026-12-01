@@ -1136,6 +1136,7 @@ void test("round 3 F2: a cancel that lands after the claim stops the call before
         claimDelegation: (request) => store.claimDelegation(request),
         delegation: (agentId, id) => store.delegation(agentId, id),
         finishDelegation: (agentId, id, state) => store.finishDelegation(agentId, id, state),
+        turnPiFile: (agentId, eventId) => store.turnPiFile(agentId, eventId),
         // The owner's cancel arrives right after the child is created, before its brief is submitted.
         delegationChild: (agentId, id, conversationId) => {
             store.delegationChild(agentId, id, conversationId);

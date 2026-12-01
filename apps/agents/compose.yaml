@@ -21,14 +21,51 @@ services:
             ELEMENT_AGENTS_ALLOWED_USERS: ${ELEMENT_AGENTS_ALLOWED_USERS-${CLAWDIA_ALLOWED_USERS:-}}
             OPENAI_API_KEY: ${OPENAI_API_KEY:-}
             PI_MODEL: ${PI_MODEL:-}
+            PI_MODEL_TIERS: ${PI_MODEL_TIERS:-}
+            ELEMENT_AGENTS_DELEGATION: ${ELEMENT_AGENTS_DELEGATION:-}
+            ELEMENT_AGENTS_FACTORY_BINDINGS: ${ELEMENT_AGENTS_FACTORY_BINDINGS:-}
             PI_PROVIDER: ${PI_PROVIDER:-openai}
             PI_CODEX_ACCESS_FILE: ${PI_CODEX_ACCESS_FILE:-}
+            PI_ANTHROPIC_AUTH: ${PI_ANTHROPIC_AUTH:-api_key}
+            ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+            ANTHROPIC_PROXY_URL: ${ANTHROPIC_PROXY_URL:-http://anthropic-proxy:8788}
+            ANTHROPIC_PROXY_KEY: ${ANTHROPIC_PROXY_KEY:-}
         volumes:
             - agents-data:/data
         ports:
             - "127.0.0.1:18787:8787"
+        networks:
+            - default
+            - anthropic-internal
         depends_on:
             - synapse
+    # Sole owner of the Anthropic subscription login. Starts only with `--profile anthropic`; publishes no port.
+    anthropic-proxy:
+        profiles: [anthropic]
+        build:
+            context: ../..
+            dockerfile: apps/anthropic-proxy/Dockerfile
+        restart: unless-stopped
+        # A refresh may wait 30 s for Anthropic plus the durable write; the default 10 s would SIGKILL it and
+        # leave the store in `renewing`, which forces a new login.
+        stop_grace_period: 45s
+        environment:
+            ANTHROPIC_PROXY_KEY: ${ANTHROPIC_PROXY_KEY:-}
+            ANTHROPIC_PROXY_CLAUDE_CODE_VERSION: ${ANTHROPIC_PROXY_CLAUDE_CODE_VERSION:-}
+            ANTHROPIC_PROXY_SYSTEM_REPLACEMENTS: ${ANTHROPIC_PROXY_SYSTEM_REPLACEMENTS:-}
+            ANTHROPIC_PROXY_TOOL_ALIASES: ${ANTHROPIC_PROXY_TOOL_ALIASES:-}
+            ANTHROPIC_PROXY_PROSE_ALIASES: ${ANTHROPIC_PROXY_PROSE_ALIASES:-}
+        volumes:
+            - anthropic-proxy-data:/data
+        networks:
+            - anthropic-internal
+            - anthropic-egress
+networks:
+    # Only the agents API and the proxy; no route out.
+    anthropic-internal:
+        internal: true
+    # The proxy's own way out to Anthropic.
+    anthropic-egress: {}
 volumes:
     synapse-data:
         name: ${ELEMENT_AGENTS_SYNAPSE_VOLUME:-${COMPOSE_PROJECT_NAME:-element-agents}_synapse-data}
@@ -36,3 +73,6 @@ volumes:
     agents-data:
         name: ${ELEMENT_AGENTS_STATE_VOLUME:-${COMPOSE_PROJECT_NAME:-element-agents}_agents-data}
         external: ${ELEMENT_AGENTS_EXTERNAL_VOLUMES:-false}
+    # The proxy's credential only; never shared with the agents volume.
+    anthropic-proxy-data:
+        name: ${ELEMENT_AGENTS_ANTHROPIC_PROXY_VOLUME:-${COMPOSE_PROJECT_NAME:-element-agents}_anthropic-proxy-data}

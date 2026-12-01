@@ -75,6 +75,10 @@ export class AgentStore {
             CREATE TABLE IF NOT EXISTS room_ignored_events (
                 agent_id TEXT NOT NULL, event_id TEXT NOT NULL, PRIMARY KEY(agent_id,event_id)
             );
+            CREATE TABLE IF NOT EXISTS turn_pi_files (
+                agent_id TEXT NOT NULL, event_id TEXT NOT NULL,
+                file TEXT NOT NULL CHECK(file IN ('pi.sqlite','pi-anthropic.sqlite')), PRIMARY KEY(agent_id,event_id)
+            );
             CREATE TABLE IF NOT EXISTS room_turns (
                 agent_id TEXT NOT NULL, event_id TEXT NOT NULL, room_id TEXT NOT NULL,
                 revision INTEGER NOT NULL, sender TEXT NOT NULL, body TEXT NOT NULL, answer TEXT,
@@ -96,6 +100,10 @@ export class AgentStore {
             CREATE TABLE IF NOT EXISTS factory_dm_class(agent_id TEXT NOT NULL,event_id TEXT NOT NULL,kind TEXT NOT NULL CHECK(kind IN ('command','other')),PRIMARY KEY(agent_id,event_id));
             CREATE TABLE IF NOT EXISTS factory_released (agent TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS factory_parents (agent TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS factory_provider (
+                id INTEGER PRIMARY KEY CHECK(id=1),
+                file TEXT NOT NULL CHECK(file IN ('pi.sqlite','pi-anthropic.sqlite'))
+            );
             CREATE TABLE IF NOT EXISTS child_work (
                 agent TEXT NOT NULL, id TEXT NOT NULL, args TEXT NOT NULL, phase TEXT NOT NULL, PRIMARY KEY(agent,id)
             );
@@ -173,6 +181,61 @@ export class AgentStore {
         }
     }
 
+    /**
+     * The Pi file of the parent turn that reserved a delegation (its provider family). Rows from before that record,
+     * or from Codex, use `pi.sqlite`.
+     */
+    public delegationParentFile(agentId: string, id: string): string {
+        const row = this.database
+            .prepare(
+                `SELECT coalesce(p.file,'pi.sqlite') AS file FROM delegations d LEFT JOIN turn_pi_files p
+                ON p.agent_id=d.agent_id AND p.event_id=d.request_event_id WHERE d.agent_id=? AND d.id=?`,
+            )
+            .get(agentId, id);
+        if (typeof row?.file !== "string") throw new Error("child_not_authorized");
+        return row.file;
+    }
+
+    /** The Pi file that ran a reserved DM turn; turns from before that record ran in `pi.sqlite`. */
+    public turnPiFile(agentId: string, eventId: string): string {
+        const row = this.database
+            .prepare("SELECT file FROM turn_pi_files WHERE agent_id=? AND event_id=?")
+            .get(agentId, eventId);
+        return typeof row?.file === "string" ? row.file : "pi.sqlite";
+    }
+
+    /**
+     * Start delegation under the provider of `file` only if no factory work of another provider is left: no child
+     * awaiting the owner, approved or running, no owner notice not delivered (including `-3`, delivery uncertain) and
+     * no approval answer not delivered whose origin is another provider. Each item's origin is the Pi file of its
+     * delegation's parent turn; a delegation without that record comes from a binary that only knew Codex. A notice
+     * with no delegation (an unauthorized-decision warning) has no origin of its own: it takes the provider the
+     * factory last started under, or Codex before any record. Pending work of the starting provider never blocks.
+     * Then this provider is recorded.
+     */
+    public assertDelegationProvider(file: string): void {
+        this.transaction(() => {
+            const recorded = this.database.prepare("SELECT file FROM factory_provider WHERE id=1").get()?.file;
+            const unknown = typeof recorded === "string" ? recorded : "pi.sqlite";
+            const origin = `coalesce((SELECT file FROM turn_pi_files p WHERE p.agent_id=d.agent_id AND p.event_id=d.request_event_id),'pi.sqlite')`;
+            const foreign = this.database
+                .prepare(
+                    `SELECT 1 FROM (
+                        SELECT ${origin} AS file FROM delegations d WHERE d.state IN ('awaiting_owner','approved','running')
+                        UNION ALL SELECT CASE WHEN d.id IS NULL THEN ? ELSE ${origin} END FROM owner_notices n
+                            LEFT JOIN delegations d ON d.agent_id=n.agent_id AND d.id=n.delegation_id WHERE n.delivered!=1
+                        UNION ALL SELECT ${origin} FROM messages m JOIN delegations d
+                            ON d.agent_id=m.agent_id AND d.approval_event_id=m.event_id WHERE m.delivered!=1
+                    ) WHERE file!=? LIMIT 1`,
+                )
+                .get(unknown, file);
+            if (foreign) throw new Error("delegation_provider_drain_required");
+            this.database
+                .prepare("INSERT INTO factory_provider VALUES (1,?) ON CONFLICT(id) DO UPDATE SET file=excluded.file")
+                .run(file);
+        });
+    }
+
     public bindFactory(agent: string): void {
         this.transaction(() => {
             this.database
@@ -242,10 +305,13 @@ export class AgentStore {
             .run(eventId, agent.id, body);
     }
 
-    public interruptedMessages(agentId: string): { event_id: string; body: string }[] {
+    /** Reserved DM turns without a result, with the Pi file that ran them (`pi.sqlite` before files were recorded). */
+    public interruptedMessages(agentId: string): { event_id: string; body: string; pi_file: string }[] {
         return this.database
-            .prepare("SELECT event_id,body FROM messages WHERE agent_id=? AND delivered=-2 AND answer IS NULL")
-            .all(agentId) as { event_id: string; body: string }[];
+            .prepare(`SELECT m.event_id,m.body,coalesce(p.file,'pi.sqlite') AS pi_file FROM messages m
+                LEFT JOIN turn_pi_files p ON p.agent_id=m.agent_id AND p.event_id=m.event_id
+                WHERE m.agent_id=? AND m.delivered=-2 AND m.answer IS NULL`)
+            .all(agentId) as { event_id: string; body: string; pi_file: string }[];
     }
 
     public pending(
@@ -263,13 +329,25 @@ export class AgentStore {
         }[];
     }
 
-    /** Claim before any model or tool can run; only this caller can finish the turn. */
-    public beginExecution(eventId: string): boolean {
-        return (
+    /**
+     * Claim before any model or tool can run; only this caller can finish the turn. The claim records which Pi file
+     * runs it, so recovery reads that file even after a provider switch.
+     */
+    public beginExecution(eventId: string, piFile = "pi.sqlite"): boolean {
+        return this.savepoint(() => {
+            if (
+                this.database
+                    .prepare("UPDATE messages SET delivered=-2 WHERE event_id=? AND delivered=0 AND answer IS NULL")
+                    .run(eventId).changes !== 1
+            )
+                return false;
             this.database
-                .prepare("UPDATE messages SET delivered=-2 WHERE event_id=? AND delivered=0 AND answer IS NULL")
-                .run(eventId).changes === 1
-        );
+                .prepare(
+                    "INSERT OR REPLACE INTO turn_pi_files SELECT agent_id,event_id,? FROM messages WHERE event_id=?",
+                )
+                .run(piFile, eventId);
+            return true;
+        });
     }
 
     /** A lost receipt must never cause another Matrix request, even in the same process. */
@@ -524,19 +602,29 @@ export class AgentStore {
     public roomTurns(grant: RoomGrant, state: "pending" | "execution_lost" = "pending"): RoomTurn[] {
         return this.database
             .prepare(
-                "SELECT * FROM room_turns WHERE agent_id=? AND room_id=? AND revision=? AND state=? ORDER BY answer IS NULL, rowid",
+                `SELECT t.*,coalesce(p.file,'pi.sqlite') AS pi_file FROM room_turns t
+                LEFT JOIN turn_pi_files p ON p.agent_id=t.agent_id AND p.event_id=t.event_id
+                WHERE t.agent_id=? AND t.room_id=? AND t.revision=? AND t.state=? ORDER BY t.answer IS NULL, t.rowid`,
             )
             .all(grant.agent_id, grant.room_id, grant.revision, state) as unknown as RoomTurn[];
     }
 
-    public beginRoomExecution(turn: RoomTurn): boolean {
-        return (
+    /** As in the DM, the claim records which Pi file of the revision runs the turn. */
+    public beginRoomExecution(turn: RoomTurn, piFile = "pi.sqlite"): boolean {
+        return this.savepoint(() => {
+            if (
+                this.database
+                    .prepare(
+                        "UPDATE room_turns SET state='executing' WHERE agent_id=? AND event_id=? AND state='pending' AND answer IS NULL",
+                    )
+                    .run(turn.agent_id, turn.event_id).changes !== 1
+            )
+                return false;
             this.database
-                .prepare(
-                    "UPDATE room_turns SET state='executing' WHERE agent_id=? AND event_id=? AND state='pending' AND answer IS NULL",
-                )
-                .run(turn.agent_id, turn.event_id).changes === 1
-        );
+                .prepare("INSERT OR REPLACE INTO turn_pi_files VALUES (?,?,?)")
+                .run(turn.agent_id, turn.event_id, piFile);
+            return true;
+        });
     }
 
     public roomAnswer(turn: RoomTurn, answer: string): void {
@@ -577,9 +665,15 @@ export class AgentStore {
     public claimDelegation(request: DelegationRequest): DelegationClaim {
         return this.transaction(() => {
             const select = "SELECT * FROM delegations WHERE agent_id=? AND ";
+            // Task IDs are numbered per Pi file: only a row whose parent turn ran in this turn's file is the same call.
+            const piFile = this.turnPiFile(request.agentId, request.requestEventId);
             let own = this.database
-                .prepare(select + "(task_id=? OR (first_task_id=? AND task_id IS NULL)) ORDER BY rowid LIMIT 1")
-                .get(request.agentId, request.taskId, request.taskId) as unknown as Delegation | undefined;
+                .prepare(
+                    `SELECT d.* FROM delegations d WHERE d.agent_id=? AND (d.task_id=? OR (d.first_task_id=? AND d.task_id IS NULL))
+                    AND coalesce((SELECT file FROM turn_pi_files p WHERE p.agent_id=d.agent_id AND p.event_id=d.request_event_id),'pi.sqlite')=?
+                    ORDER BY d.rowid LIMIT 1`,
+                )
+                .get(request.agentId, request.taskId, request.taskId, piFile) as unknown as Delegation | undefined;
             // A turn started by an approval may only resume the delegation it approves; it opens no new quota.
             const approved = own
                 ? undefined
@@ -868,6 +962,19 @@ export class AgentStore {
                 .run(eventId, agentId, reply.body, reply.answer);
             return previous === undefined ? { outcome } : { outcome, previous };
         });
+    }
+
+    /** Atomic on its own and inside a caller's transaction, unlike BEGIN. */
+    private savepoint<T>(work: () => T): T {
+        this.database.exec("SAVEPOINT claim");
+        try {
+            const result = work();
+            this.database.exec("RELEASE claim");
+            return result;
+        } catch (error) {
+            this.database.exec("ROLLBACK TO claim; RELEASE claim");
+            throw error;
+        }
     }
 
     private transaction<T>(work: () => T): T {

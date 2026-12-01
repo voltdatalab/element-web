@@ -15,8 +15,16 @@ import { FirecrackerMachine } from "./FirecrackerMachine.ts";
 import { FactoryChildren } from "./FactoryChildren.ts";
 import { beginTurnActivity } from "./TurnActivity.ts";
 import { ConversationUsage } from "./conversationUsage.ts";
-import { finalPiAnswer, PiConversation } from "./pi.ts";
+import {
+    conversationFile,
+    conversationFileName,
+    credentialFailureCode,
+    finalPiAnswer,
+    PiConversation,
+    recordedConversationFile,
+} from "./pi.ts";
 import { AgentMatrixClient } from "./AgentMatrixClient.ts";
+import { tierModel, type ModelTiers } from "./modelTiers.ts";
 import { RoomSharing } from "./RoomSharing.ts";
 import type { SharedMessage } from "./roomSharingTypes.ts";
 import {
@@ -38,6 +46,8 @@ export interface AgentConfig {
     model: string;
     /** Present only while delegation is on: each orchestrator agent id and the factory loaded for it at startup. */
     delegation?: ReadonlyMap<string, ResolvedFactory>;
+    /** Child model per factory tier (`PI_MODEL_TIERS`); the parent always uses `model`. */
+    modelTiers?: ModelTiers;
 }
 
 /** Provision and run the private Matrix device and Pi conversation of each agent. */
@@ -59,6 +69,7 @@ export class AgentManager {
 
     public constructor(config: AgentConfig, store: AgentStore) {
         store.assertFactoryBindings(config.delegation);
+        if (config.delegation) store.assertDelegationProvider(conversationFileName());
         this.config = config;
         this.store = store;
         this.retry = setInterval(() => {
@@ -215,7 +226,7 @@ export class AgentManager {
                       agent.id,
                       folder,
                       factory,
-                      this.config.model,
+                      (tier: string) => tierModel(this.config.modelTiers, tier, this.config.model),
                       async () => !this.closing && (await this.privateAudience(agent, bot)),
                   )
                 : undefined;
@@ -223,9 +234,14 @@ export class AgentManager {
                 this.store.bindFactory(agent.id);
                 this.children.set(agent.id, children);
             }
-            const file = path.join(folder, "pi.sqlite");
+            const file = conversationFile(folder);
             for (const message of this.store.interruptedMessages(agent.id)) {
-                const answer = finalPiAnswer(file, message.event_id, message.body);
+                // Read the file that ran the turn, even if the provider changed since.
+                const answer = finalPiAnswer(
+                    recordedConversationFile(folder, message.pi_file),
+                    message.event_id,
+                    message.body,
+                );
                 if (answer !== undefined) this.store.answer(message.event_id, answer);
             }
             if (children) await children.recover();
@@ -504,7 +520,7 @@ export class AgentManager {
                         this.conversations.delete(agent.id);
                         return;
                     }
-                    if (!this.store.beginExecution(message.event_id)) continue;
+                    if (!this.store.beginExecution(message.event_id, conversationFileName())) continue;
                     this.executing.set(agent.id, message.event_id);
                     const endActivity = beginTurnActivity(this.config.stateDir, agent.id, message.event_id);
                     try {
@@ -570,9 +586,12 @@ export class AgentManager {
                 );
                 this.store.delivered(message.event_id);
             }
-        } catch {
+        } catch (error) {
             // The durable fence decides eligibility; never log the request, event ID or provider error.
-            console.error("Agent turn interrupted");
+            // A fixed configuration or credential code tells the operator to act.
+            const code = credentialFailureCode(error);
+            if (code) console.error("Agent turn interrupted", code);
+            else console.error("Agent turn interrupted");
         }
     }
 

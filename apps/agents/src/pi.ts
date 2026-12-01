@@ -7,9 +7,11 @@ Please see LICENSE in the repository root for full details.
 
 import type { ConversationUsage } from "./conversationUsage.ts";
 import { lstatSync } from "node:fs";
+import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels, type Models, type ModelsDeferredFetchOptions } from "@earendil-works/pi-ai/models";
+import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-codex";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import { AssistantEntry, createRegistry, Harness, type Registry } from "@earendil-works/pi-durable";
@@ -22,6 +24,126 @@ import type { MachineArtifact } from "./MachineArtifact.ts";
 import { ServiceCodexCredentials } from "./ServiceCodexCredentials.ts";
 import { refreshServiceCodex } from "./codexRefresh.ts";
 
+/** The OAuth marker Pi 1.5.2 looks for anywhere in a key before applying its own Claude Code imitation. */
+const subscriptionMarker = "sk-ant-oat";
+
+/**
+ * The internal Anthropic proxy: an `http(s)` origin without credentials, path, query or fragment. The proxy owns the
+ * subscription login; this service only knows its address and shared key.
+ */
+function proxyUrl(value: string | undefined): string {
+    let url: URL;
+    try {
+        url = new URL(value ?? "");
+    } catch {
+        throw new Error("anthropic_proxy_url_invalid");
+    }
+    if (
+        (url.protocol !== "http:" && url.protocol !== "https:") ||
+        url.username ||
+        url.password ||
+        url.search ||
+        url.hash ||
+        url.pathname !== "/"
+    )
+        throw new Error("anthropic_proxy_url_invalid");
+    return url.origin;
+}
+
+/**
+ * The shared key of the internal proxy. It travels as Pi's API key, so it must never look like a subscription token:
+ * Pi would then add its own Claude Code imitation on top of the proxy's.
+ */
+function proxyKey(value: string | undefined): string {
+    if (typeof value !== "string" || !/^[\x21-\x7e]{32,256}$/u.test(value) || value.includes(subscriptionMarker))
+        throw new Error("anthropic_proxy_key_invalid");
+    return value;
+}
+
+/**
+ * Anthropic with exactly one installation credential. `PI_ANTHROPIC_AUTH=proxy` sends every request to the internal
+ * subscription proxy with its shared key; otherwise only the API key. Neither reads a bearer, subscription token or
+ * federation from the environment.
+ */
+function anthropicModels(env: NodeJS.ProcessEnv): ReturnType<typeof createModels> {
+    // Compose passes unset variables as empty strings.
+    const auth = env.PI_ANTHROPIC_AUTH || "api_key";
+    if (auth === "proxy") {
+        const baseUrl = proxyUrl(env.ANTHROPIC_PROXY_URL);
+        const apiKey = proxyKey(env.ANTHROPIC_PROXY_KEY);
+        const models = createModels({
+            authContext: { env: () => Promise.resolve(undefined), fileExists: () => Promise.resolve(false) },
+        });
+        const anthropic = anthropicProvider();
+        // Only the API key method remains, and it resolves only to the proxy. Without the OAuth method Pi can never
+        // log in or refresh a subscription token here.
+        models.setProvider({
+            ...anthropic,
+            auth: {
+                apiKey: {
+                    ...anthropic.auth.apiKey!,
+                    resolve: async ({ signal }) => {
+                        signal.throwIfAborted();
+                        return { auth: { apiKey, baseUrl }, source: "anthropic proxy" };
+                    },
+                },
+            },
+        });
+        return models;
+    }
+    if (auth !== "api_key") throw new Error("model_provider_not_supported");
+    const key = env.ANTHROPIC_API_KEY;
+    // Pi 1.5.2 treats the OAuth marker anywhere in a key as a subscription credential.
+    if (typeof key !== "string" || !/^sk-ant-api[0-9]+-[A-Za-z0-9_-]+$/.test(key) || key.includes(subscriptionMarker)) {
+        throw new Error("ANTHROPIC_API_KEY must be an Anthropic API key");
+    }
+    const models = createModels({
+        authContext: {
+            env: (name) => Promise.resolve(name === "ANTHROPIC_API_KEY" ? key : undefined),
+            fileExists: () => Promise.resolve(false),
+        },
+    });
+    models.setProvider(anthropicProvider());
+    return models;
+}
+
+/**
+ * Pi file of a DM or room revision for the configured provider. Anthropic starts and keeps its own history; the
+ * OpenAI and Codex file is unchanged, so switching back resumes it as it was before the switch.
+ */
+export function conversationFile(folder: string, env: NodeJS.ProcessEnv = process.env): string {
+    return path.join(folder, conversationFileName(env));
+}
+
+/** Every Pi file a DM or room revision can have, one per provider family. */
+export const conversationFileNames = ["pi.sqlite", "pi-anthropic.sqlite"] as const;
+
+/** Name of the configured provider's Pi file, recorded with each reserved turn. */
+export function conversationFileName(env: NodeJS.ProcessEnv = process.env): (typeof conversationFileNames)[number] {
+    return env.PI_PROVIDER === "anthropic" ? "pi-anthropic.sqlite" : "pi.sqlite";
+}
+
+/** The Pi file a reserved turn recorded; an unknown name never falls back to another file. */
+export function recordedConversationFile(folder: string, name: string): string {
+    if (!(conversationFileNames as readonly string[]).includes(name)) throw new Error("unsafe_pi_path");
+    return path.join(folder, name);
+}
+
+/**
+ * The Pi file of a delegated child, in the provider family of the parent turn that reserved it (`parentFile`, as
+ * recorded for that turn). The OpenAI/Codex name is unchanged; an Anthropic child gets its own name, so a child
+ * started under one provider is never opened by the other.
+ */
+export function childConversationFileName(id: string, parentFile: string): string {
+    if (!/^[a-f0-9]{8}$/u.test(id)) throw new Error("invalid_child_id");
+    if (parentFile === "pi.sqlite") return `child-${id}.sqlite`;
+    if (parentFile === "pi-anthropic.sqlite") return `child-${id}-anthropic.sqlite`;
+    throw new Error("unsafe_pi_path");
+}
+
+/** Providers whose parent and child resolve the same service credential without sharing mutable state. */
+export const delegationProviders: readonly string[] = ["openai-codex", "anthropic"];
+
 /** Resolve only the installation's explicitly selected provider and private credentials. */
 export function createInstallationModels(
     env: NodeJS.ProcessEnv = process.env,
@@ -31,6 +153,7 @@ export function createInstallationModels(
     provider: string;
 } {
     const provider = env.PI_PROVIDER ?? "openai";
+    if (provider === "anthropic") return { models: anthropicModels(env), provider };
     if (provider !== "openai" && provider !== "openai-codex") throw new Error("model_provider_not_supported");
     if (provider === "openai" && !env.OPENAI_API_KEY) throw new Error("model_not_configured");
     const models = createModels({
@@ -47,6 +170,21 @@ export function createInstallationModels(
         models.setProvider(openaiProvider());
     }
     return { models, provider };
+}
+
+const credentialFailures = new Set([
+    "model_not_configured",
+    "model_credential_invalid",
+    "model_credential_refresh_failed",
+    "anthropic_proxy_url_invalid",
+    "anthropic_proxy_key_invalid",
+]);
+
+/** The fixed configuration or credential code of a failed turn, for the operator log. Never returns provider text. */
+export function credentialFailureCode(error: unknown): string | undefined {
+    if (!(error instanceof Error)) return undefined;
+    const code = error.message.split(": ").at(-1);
+    return code && credentialFailures.has(code) ? code : undefined;
 }
 
 /** Enforce access at provider dispatch, including compaction and deferred recovery.
@@ -216,7 +354,8 @@ export class PiConversation {
     ): Promise<PiConversation> {
         await authorize?.();
         const { models, provider } = installation(undefined, !!(delegation || childTurns));
-        if ((delegation || childTurns) && provider !== "openai-codex")
+        // Codex needs its own OAuth store (checked by the resolver); Anthropic resolves the proxy or API key from env.
+        if ((delegation || childTurns) && !delegationProviders.includes(provider))
             throw new Error("delegation_requires_service_codex");
         if (!models.getModel(provider, modelId)) throw new Error("model_not_supported");
         const registry = createRegistry();
@@ -251,6 +390,9 @@ export class PiConversation {
                     maxTurns: childTurns ?? (workspace ? 8 : 4),
                 },
             });
+            // root() applies its options only to a new conversation. Never run Anthropic over another provider's history.
+            if (provider === "anthropic" && (await root.agent(BACKGROUND_CONTEXT)).model?.provider !== provider)
+                throw new Error("model_mismatch_existing_conversation");
             if (delegation) {
                 // root(options) leaves existing :5 configuration untouched. Capture that exact persisted value
                 // once per activation, before configure() can replace anything (including the model).

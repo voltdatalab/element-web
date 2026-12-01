@@ -31,7 +31,10 @@ export interface DelegationBinding {
     readonly agentId: string;
     /** The factory loaded at startup; every delegation records its hash. */
     readonly factory: ResolvedFactory;
-    readonly store: Pick<AgentStore, "claimDelegation" | "delegation" | "delegationChild" | "finishDelegation">;
+    readonly store: Pick<
+        AgentStore,
+        "claimDelegation" | "delegation" | "delegationChild" | "finishDelegation" | "turnPiFile"
+    >;
 }
 
 /** Validated `delegate` arguments, the only content a child receives. */
@@ -178,6 +181,16 @@ export function checkDelegation(factory: ResolvedFactory, raw: unknown, depth: n
     return { ok: true, args, role, station, needsOwner: station.needs === "owner" || role.create_needs === "owner" };
 }
 
+/**
+ * The delegation ID of a `delegate` call: its parent task in the Pi file that ran the turn. Each Pi file numbers its
+ * tasks on its own, so the Anthropic file is part of the hash; the OpenAI/Codex file keeps the original
+ * `<agent>:<task>` form, so every existing ID and replay still matches.
+ */
+export function delegationId(agentId: string, taskId: string, piFile: string): string {
+    const origin = piFile === "pi.sqlite" ? `${agentId}:${taskId}` : `${agentId}:${piFile}:${taskId}`;
+    return createHash("sha256").update(origin).digest("hex").slice(0, 8);
+}
+
 /** The `delegate` tool, authorized by the service against the bound factory. */
 export function createDelegationExtension(binding: DelegationBinding): ReturnType<typeof defineExtension> {
     const { agentId, factory, store } = binding;
@@ -204,7 +217,7 @@ export function createDelegationExtension(binding: DelegationBinding): ReturnTyp
             if (!requestEventId) return refused("turn_unknown");
             const claim = store.claimDelegation({
                 agentId,
-                id: createHash("sha256").update(`${agentId}:${api.taskId}`).digest("hex").slice(0, 8),
+                id: delegationId(agentId, String(api.taskId), store.turnPiFile(agentId, requestEventId)),
                 requestEventId,
                 taskId: String(api.taskId),
                 factoryId: factory.factory,
