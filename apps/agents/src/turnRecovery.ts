@@ -186,9 +186,11 @@ export async function downgradeTurns(folder: string, factoryOnly = false): Promi
                 if (factorySchema)
                     for (const work of db
                         .prepare(
-                            `SELECT w.id,${parentFile} AS file FROM child_work w JOIN delegations d ON d.agent_id=w.agent AND d.id=w.id WHERE w.agent=? AND w.phase='dispatch'`,
+                            `SELECT w.id,d.id AS delegation,${parentFile} AS file FROM child_work w LEFT JOIN delegations d ON d.agent_id=w.agent AND d.id=w.id WHERE w.agent=? AND w.phase='dispatch'`,
                         )
                         .all(id)) {
+                        // A dispatch without its delegation has no provable provider or file: never drain past it.
+                        if (work.delegation === null) throw new Error("orphan_child_work");
                         const name = childConversationFileName(String(work.id), String(work.file));
                         if (!files.some((f) => f.name === name && f.isFile())) throw new Error("missing_child_file");
                     }

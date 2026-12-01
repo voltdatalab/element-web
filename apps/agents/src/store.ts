@@ -100,6 +100,10 @@ export class AgentStore {
             CREATE TABLE IF NOT EXISTS factory_dm_class(agent_id TEXT NOT NULL,event_id TEXT NOT NULL,kind TEXT NOT NULL CHECK(kind IN ('command','other')),PRIMARY KEY(agent_id,event_id));
             CREATE TABLE IF NOT EXISTS factory_released (agent TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS factory_parents (agent TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS factory_provider (
+                id INTEGER PRIMARY KEY CHECK(id=1),
+                file TEXT NOT NULL CHECK(file IN ('pi.sqlite','pi-anthropic.sqlite'))
+            );
             CREATE TABLE IF NOT EXISTS child_work (
                 agent TEXT NOT NULL, id TEXT NOT NULL, args TEXT NOT NULL, phase TEXT NOT NULL, PRIMARY KEY(agent,id)
             );
@@ -201,18 +205,41 @@ export class AgentStore {
     }
 
     /**
-     * Refuse to start delegation under a provider other than the one each pending child was reserved under: such a
-     * child would run, or be resumed, in another provider. Drain the factory with the old provider first.
+     * Start delegation under the provider of `file` only if no factory work of another provider is left. The store
+     * records the provider the factory last started under; when that changes (or, before that record, when a pending
+     * child was reserved under another provider), nothing of the factory may be pending: no child awaiting the owner,
+     * approved or running, no owner notice of any kind not delivered (including `-3`, delivery uncertain), and no
+     * approval answer not delivered. Then the new provider is recorded.
      */
     public assertDelegationProvider(file: string): void {
-        const row = this.database
+        this.transaction(() => {
+            const recorded = this.database.prepare("SELECT file FROM factory_provider WHERE id=1").get()?.file;
+            const foreignPending = this.database
+                .prepare(
+                    `SELECT 1 FROM delegations d LEFT JOIN turn_pi_files p ON p.agent_id=d.agent_id AND p.event_id=d.request_event_id
+                    WHERE (d.state IN ('awaiting_owner','approved','running') OR EXISTS (SELECT 1 FROM owner_notices n
+                    WHERE n.agent_id=d.agent_id AND n.delegation_id=d.id AND n.delivered!=1)) AND coalesce(p.file,'pi.sqlite')!=? LIMIT 1`,
+                )
+                .get(file);
+            const switched = (recorded !== undefined && recorded !== file) || !!foreignPending;
+            if (switched && this.factoryPending()) throw new Error("delegation_provider_drain_required");
+            this.database
+                .prepare("INSERT INTO factory_provider VALUES (1,?) ON CONFLICT(id) DO UPDATE SET file=excluded.file")
+                .run(file);
+        });
+    }
+
+    /** Any factory work not finished or not delivered, whatever its provider. */
+    private factoryPending(): boolean {
+        return !!this.database
             .prepare(
-                `SELECT 1 FROM delegations d LEFT JOIN turn_pi_files p ON p.agent_id=d.agent_id AND p.event_id=d.request_event_id
-                WHERE (d.state IN ('awaiting_owner','approved','running') OR EXISTS (SELECT 1 FROM owner_notices n
-                WHERE n.agent_id=d.agent_id AND n.delegation_id=d.id AND n.delivered!=1)) AND coalesce(p.file,'pi.sqlite')!=? LIMIT 1`,
+                `SELECT 1 FROM delegations WHERE state IN ('awaiting_owner','approved','running')
+                UNION ALL SELECT 1 FROM owner_notices WHERE delivered!=1
+                UNION ALL SELECT 1 FROM messages m WHERE m.delivered!=1 AND EXISTS (SELECT 1 FROM delegations d
+                    WHERE d.agent_id=m.agent_id AND d.approval_event_id=m.event_id)
+                LIMIT 1`,
             )
-            .get(file);
-        if (row) throw new Error("delegation_provider_drain_required");
+            .get();
     }
 
     public bindFactory(agent: string): void {
