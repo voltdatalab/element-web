@@ -101,7 +101,7 @@ api.anthropic.com
 ```
 
 - O proxy expõe só `POST /v1/messages` (com e sem streaming) e `GET /health`, sem porta publicada. Ele compara a chave do cliente em tempo constante; qualquer outra chave recebe 401 sem detalhes.
-- Login (PKCE, fluxo _copy code_) e refresh usam o módulo OAuth Anthropic do próprio Pi 1.5.2, sem reescrita.
+- Login (PKCE S256, fluxo _copy code_) e refresh são do próprio proxy, com o mesmo cliente OAuth do Pi 1.5.2 (`client_id`, escopos, endpoints e redirect conferidos contra `auth/oauth/anthropic.js` nos testes). Diferente do Pi, o `state` da URL é aleatório e independente do verificador PKCE, que nunca sai do processo a não ser na troca do código.
 - A imitação nativa do Pi não basta: o classificador de cobrança da Anthropic responde 400 «Third-party apps now draw from extra usage» a requisições com nomes de ferramenta e prosa de terceiros. O proxy aplica as transformações do Hermes Agent (MIT, `agent/anthropic_adapter.py`, tag `v0.23.5`): bloco de sistema `You are Claude Code, Anthropic's official CLI for Claude.` primeiro; troca configurável de nomes de produto no sistema; nomes de ferramenta como `mcp__<nome>` (sem duplicar o prefixo, `mcp_x` vira `mcp__x`) com aliases e a regra anti-colisão do Hermes, em `tools[]`, `tool_choice` e nos `tool_use` do histórico; cabeçalhos `Authorization: Bearer`, `anthropic-beta` com `claude-code-20250219,oauth-2025-04-20` somados aos do cliente, `user-agent: claude-code/<versão> (external, cli)` e `x-app: cli`. Do cliente só passam `anthropic-version`, `anthropic-beta`, `content-type` e `accept`. Na resposta, o proxy devolve os nomes originais das ferramentas (SSE e JSON).
 - No modo `proxy`, o Pi da API manda a requisição comum de chave de API para `ANTHROPIC_PROXY_URL`; só o proxy aplica a identidade. Por isso a chave do proxy não pode conter `sk-ant-oat`: o Pi a trataria como token de assinatura e aplicaria a imitação dele por cima (`anthropic_proxy_key_invalid`).
 - Logs do proxy: uma linha JSON por requisição com status, modelo, latência, tokens de uso e código de erro. Nunca tokens, chave, cabeçalhos ou corpo.
@@ -120,7 +120,7 @@ api.anthropic.com
 
 O prompt real do Element Agents hoje não cita o serviço nem o Pi: é `Your name is <nome>. <descrição> ...` e as ferramentas `write_file`, `read_file` e `restart_machine` (conferido em `pi.test.ts`). As trocas padrão protegem descrições escritas pelo dono; ajuste a lista se a sonda acusar o 400.
 
-**Refresh e falha fechada.** O proxy lê o arquivo uma vez ao iniciar. Requisições simultâneas com o token vencido compartilham um único refresh. O token novo é gravado (arquivo temporário `0600`, fsync, rename, fsync do diretório) **antes** de qualquer requisição usá-lo. Se a gravação falhar, o token novo não é usado (`persist_failed`). `invalid_grant`, 401 ou 403 no refresh, e qualquer resultado ambíguo depois do envio (prazo esgotado, conexão cortada, 429, 5xx, resposta ilegível), trocam o arquivo por um registro `login_required` sem token: o refresh antigo nunca é reenviado e só um novo login resolve. Só um pedido comprovadamente não enviado (nome não resolvido ou conexão recusada) mantém o login e é tentado de novo na próxima requisição (`refresh_unavailable`). Um 401 da Anthropic com o token atual força um refresh na requisição seguinte.
+**Refresh e falha fechada.** O proxy lê o arquivo uma vez ao iniciar. Requisições simultâneas com o token vencido compartilham um único refresh. **Antes de enviar o refresh**, o proxy troca o arquivo (temporário `0600`, fsync, rename, fsync do diretório) por um registro `renewing` sem nenhum token: o refresh token só fica na memória durante o pedido. Com 200 válido, o login novo é gravado antes de ser usado; se essa gravação falhar, o proxy serve o token novo da memória enquanto viver (log `persist_failed`), e o disco fica com `renewing`, nunca com o token antigo. Só um pedido comprovadamente não enviado (nome não resolvido ou conexão recusada) devolve o login anterior ao disco e é tentado de novo na próxima requisição (`refresh_unavailable`). `invalid_grant`, 401 ou 403 gravam `login_required`. Qualquer outro desfecho (prazo esgotado, conexão cortada, 429, 5xx, resposta ilegível) e a queda do processo durante o pedido deixam `renewing`, que o proxy lê ao iniciar como login gasto. Em todos esses casos o refresh antigo nunca é reenviado e só um novo login resolve. Um 401 da Anthropic com o token atual força um refresh na requisição seguinte.
 
 **Logar (com o proxy parado).** Em `apps/agents`, num terminal privado, sem gravação, com as mesmas restrições do login Codex (sem console compartilhado, executor de agente, CI, `tee`, redirecionamentos, debug HTTP ou telemetria):
 
@@ -130,9 +130,9 @@ docker compose --profile anthropic run --rm anthropic-proxy login
 docker compose --profile anthropic up -d anthropic-proxy
 ```
 
-A CLI imprime um aviso e a URL `https://claude.ai/oauth/authorize?...`. **A URL é um segredo até o código ser trocado**: o Pi envia o verificador PKCE como `state`. Abra-a pessoalmente e entre com a conta destinada a esta instalação. Cole no mesmo terminal a linha `código#state` que a Anthropic mostra; a CLI só aceita o `state` desta tentativa. Não envie URL, código ou captura por chat. Sucesso imprime `Login Anthropic instalado.`
+A CLI imprime um aviso e a URL `https://claude.ai/oauth/authorize?...`. A URL não é segredo (o verificador PKCE não está nela) e pode aparecer no log do Docker. Abra-a pessoalmente e entre com a conta destinada a esta instalação. **O código que a Anthropic mostra é segredo**: cole a linha `código#state` no mesmo terminal; ela é lida sem eco e não aparece na tela nem no log. A CLI só aceita o `state` desta tentativa. Não envie o código nem capturas por chat. Sucesso imprime `Login Anthropic instalado.`
 
-**Dois escritores nunca.** O servidor é o único escritor enquanto roda; o login só roda com ele parado (receita acima), e o servidor passa a usar a credencial nova ao iniciar. Como defesa, cada gravação confere que o arquivo ainda é o que aquele processo leu: o login aborta sem gravar se o arquivo mudou durante a tentativa, e o servidor nunca sobrescreve um arquivo trocado por fora (falha fechado com `credential_changed` até ser reiniciado).
+**Dois escritores nunca.** O diretório da credencial tem uma trava exclusiva de dono único: `flock(2)` no diretório, tomada por `/usr/bin/flock` num descritor que o processo mantém aberto. `serve` a mantém durante toda a vida do processo e `login` durante toda a tentativa. Quem não consegue a trava recusa na hora: o proxy não inicia (`store_locked`) e o login responde «O proxy (ou outro login) está usando a credencial». O kernel libera a trava quando o descritor fecha, inclusive se o processo morrer, e ela vale entre containers que montam o mesmo volume no mesmo host. Como segunda defesa, cada gravação confere, logo antes do rename, que o arquivo ainda é o que aquele processo leu.
 
 **Sonda.** Depois do login, com o proxy rodando:
 
@@ -146,13 +146,13 @@ Ela faz uma requisição mínima com uma ferramenta pelo proxy e imprime `status
 
 **Erros em operação.** O proxy responde 503 com a mensagem `anthropic_proxy_<código>` e `x-should-retry: false` (exceto `refresh_unavailable`). `GET /health` mostra o mesmo código. Diferente do store embutido anterior, a API não segura a fila: o turno que encontra o erro termina com a mensagem fixa «Agent response failed…», e o dono reenvia depois da correção.
 
-| Código                  | Significado e ação                                                                                                         |
-| ----------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| `login_required`        | Sem login, ou login gasto (`refresh_rejected`, `refresh_unconfirmed`, `expired_without_refresh` no arquivo). Faça o login. |
-| `refresh_unavailable`   | O refresh comprovadamente não saiu (DNS, conexão recusada). O login foi mantido; a próxima requisição tenta de novo.       |
-| `persist_failed`        | O token novo não pôde ser gravado e não foi usado. Verifique o volume e reinicie; se persistir, faça novo login.           |
-| `credential_changed`    | O arquivo mudou com o proxy rodando. Reinicie o proxy (e não faça login com ele no ar).                                    |
-| `credential_unreadable` | Arquivo corrompido, link, ou legível por outros. Substitua o login abaixo.                                                 |
+| Código                  | Significado e ação                                                                                                                      |
+| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `login_required`        | Sem login, login gasto (`refresh_rejected`, `expired_without_refresh`) ou `renewing` deixado por um refresh sem desfecho. Faça o login. |
+| `refresh_unavailable`   | O refresh comprovadamente não saiu (DNS, conexão recusada). O login foi mantido; a próxima requisição tenta de novo.                    |
+| `persist_failed`        | O arquivo não pôde ser marcado `renewing`, então nenhum refresh foi enviado. Verifique o volume e reinicie o proxy.                     |
+| `credential_changed`    | O arquivo mudou por fora da trava. Reinicie o proxy.                                                                                    |
+| `credential_unreadable` | Arquivo corrompido, link, ou legível por outros. Pare o proxy e rode `login --replace`.                                                 |
 
 Um 400 «extra usage» da Anthropic passa ao cliente com o status e o tipo originais, e o log do proxy marca `extra_usage: true`.
 
@@ -168,7 +168,7 @@ Um 400 «extra usage» da Anthropic passa ao cliente com o status e o tipo origi
 
 ### Substituir o login Anthropic instalado
 
-A recusa «Credencial já instalada» preserva o login atual. Só faça a troca com autorização explícita para substituir essa credencial. Num login gasto (`login_required`), basta logar sem `--replace`.
+A recusa «Credencial já instalada» preserva o login atual. Só faça a troca com autorização explícita para substituir essa credencial. Num login gasto (`login_required` ou `renewing`), basta logar sem `--replace`. Com o proxy rodando, o login recusa por causa da trava: pare-o antes.
 
 1. Pare o proxy: `docker compose --profile anthropic stop anthropic-proxy`. A API pode continuar no ar; os turnos Anthropic recebem a mensagem fixa de falha enquanto isso.
 2. Rode `docker compose --profile anthropic run --rm anthropic-proxy login --replace` no terminal privado e conclua o login como acima. O refresh token anterior só é abandonado, não revogado.
