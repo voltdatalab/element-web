@@ -24,14 +24,42 @@ services:
             PI_PROVIDER: ${PI_PROVIDER:-openai}
             PI_CODEX_ACCESS_FILE: ${PI_CODEX_ACCESS_FILE:-}
             PI_ANTHROPIC_AUTH: ${PI_ANTHROPIC_AUTH:-api_key}
-            PI_ANTHROPIC_OAUTH_FILE: ${PI_ANTHROPIC_OAUTH_FILE:-/data/anthropic-service/oauth.json}
             ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+            ANTHROPIC_PROXY_URL: ${ANTHROPIC_PROXY_URL:-http://anthropic-proxy:8788}
+            ANTHROPIC_PROXY_KEY: ${ANTHROPIC_PROXY_KEY:-}
         volumes:
             - agents-data:/data
         ports:
             - "127.0.0.1:18787:8787"
+        networks:
+            - default
+            - anthropic-internal
         depends_on:
             - synapse
+    # Sole owner of the Anthropic subscription login. Starts only with `--profile anthropic`; publishes no port.
+    anthropic-proxy:
+        profiles: [anthropic]
+        build:
+            context: ../..
+            dockerfile: apps/anthropic-proxy/Dockerfile
+        restart: unless-stopped
+        environment:
+            ANTHROPIC_PROXY_KEY: ${ANTHROPIC_PROXY_KEY:-}
+            ANTHROPIC_PROXY_CLAUDE_CODE_VERSION: ${ANTHROPIC_PROXY_CLAUDE_CODE_VERSION:-}
+            ANTHROPIC_PROXY_SYSTEM_REPLACEMENTS: ${ANTHROPIC_PROXY_SYSTEM_REPLACEMENTS:-}
+            ANTHROPIC_PROXY_TOOL_ALIASES: ${ANTHROPIC_PROXY_TOOL_ALIASES:-}
+            ANTHROPIC_PROXY_PROSE_ALIASES: ${ANTHROPIC_PROXY_PROSE_ALIASES:-}
+        volumes:
+            - anthropic-proxy-data:/data
+        networks:
+            - anthropic-internal
+            - anthropic-egress
+networks:
+    # Only the agents API and the proxy; no route out.
+    anthropic-internal:
+        internal: true
+    # The proxy's own way out to Anthropic.
+    anthropic-egress: {}
 volumes:
     synapse-data:
         name: ${ELEMENT_AGENTS_SYNAPSE_VOLUME:-${COMPOSE_PROJECT_NAME:-element-agents}_synapse-data}
@@ -39,3 +67,6 @@ volumes:
     agents-data:
         name: ${ELEMENT_AGENTS_STATE_VOLUME:-${COMPOSE_PROJECT_NAME:-element-agents}_agents-data}
         external: ${ELEMENT_AGENTS_EXTERNAL_VOLUMES:-false}
+    # The proxy's credential only; never shared with the agents volume.
+    anthropic-proxy-data:
+        name: ${ELEMENT_AGENTS_ANTHROPIC_PROXY_VOLUME:-${COMPOSE_PROJECT_NAME:-element-agents}_anthropic-proxy-data}

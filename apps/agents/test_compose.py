@@ -79,18 +79,39 @@ class ComposeTests(unittest.TestCase):
     def test_anthropic_settings_are_forwarded_with_the_service_defaults(self):
         environment = configuration()['services']['agents']['environment']
         self.assertEqual(environment['PI_ANTHROPIC_AUTH'], 'api_key')
-        self.assertEqual(environment['PI_ANTHROPIC_OAUTH_FILE'], '/data/anthropic-service/oauth.json')
         self.assertEqual(environment['ANTHROPIC_API_KEY'], '')
+        self.assertEqual(environment['ANTHROPIC_PROXY_URL'], 'http://anthropic-proxy:8788')
+        self.assertEqual(environment['ANTHROPIC_PROXY_KEY'], '')
+        self.assertNotIn('PI_ANTHROPIC_OAUTH_FILE', environment)
         explicit = {
-            'PI_ANTHROPIC_AUTH': 'oauth',
-            'PI_ANTHROPIC_OAUTH_FILE': '/data/anthropic-lab/oauth.json',
+            'PI_ANTHROPIC_AUTH': 'proxy',
             'ANTHROPIC_API_KEY': 'sk-ant-api03-compose-fixture',
+            'ANTHROPIC_PROXY_URL': 'http://anthropic-proxy-lab:8788',
+            'ANTHROPIC_PROXY_KEY': 'compose-fixture-proxy-key-0123456789abcdef',
         }
         environment = configuration(explicit)['services']['agents']['environment']
         for key, value in explicit.items():
             with self.subTest(key=key):
                 self.assertEqual(environment[key], value)
 
+    def test_anthropic_proxy_runs_only_with_its_profile_on_an_internal_network_with_its_own_volume(self):
+        self.assertNotIn('anthropic-proxy', configuration()['services'])
+        key = 'compose-fixture-proxy-key-0123456789abcdef'
+        config = configuration({'ANTHROPIC_PROXY_KEY': key}, ['--profile', 'anthropic'])
+        proxy = config['services']['anthropic-proxy']
+        agents = config['services']['agents']
+        self.assertEqual(proxy['environment']['ANTHROPIC_PROXY_KEY'], key)
+        self.assertEqual(agents['environment']['ANTHROPIC_PROXY_KEY'], key)
+        self.assertNotIn('ports', proxy)
+        self.assertEqual(set(proxy['networks']), {'anthropic-internal', 'anthropic-egress'})
+        self.assertIn('anthropic-internal', agents['networks'])
+        self.assertIn('default', agents['networks'])
+        self.assertNotIn('anthropic-internal', config['services']['synapse'].get('networks', {}))
+        self.assertTrue(config['networks']['anthropic-internal']['internal'])
+        [mount] = proxy['volumes']
+        self.assertEqual((mount['source'], mount['target']), ('anthropic-proxy-data', '/data'))
+        self.assertEqual(config['volumes']['anthropic-proxy-data']['name'], 'element-agents_anthropic-proxy-data')
+        self.assertNotIn('anthropic-proxy-data', [m['source'] for m in agents['volumes'] if m['type'] == 'volume'])
 
 if __name__ == '__main__':
     unittest.main()
