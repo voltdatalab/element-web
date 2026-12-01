@@ -879,3 +879,65 @@ void test("startup checks PI_MODEL against the catalog for Anthropic and Codex; 
     // Plain OpenAI keeps checking only when a conversation opens (its :5 contract runs a synthetic model).
     assert.equal(start({ PI_PROVIDER: "openai", OPENAI_API_KEY: "fixture", PI_MODEL: "synthetic" }).listened, true);
 });
+
+void test("the provider guard looks at each pending item's own origin, not only at the recorded provider", async (t) => {
+    const open = (): { store: AgentStore; agent: string } => {
+        const dir = mkdtempSync(path.join(tmpdir(), "factory-origin-"));
+        t.after(() => rmSync(dir, { recursive: true, force: true }));
+        const store = new AgentStore(path.join(dir, "agents.sqlite"));
+        return { store, agent: store.create("@owner:test", "key", "Agent", "").id };
+    };
+    const refused = { message: "delegation_provider_drain_required" };
+
+    // Rollback: the candidate ran Anthropic, :7 then left a Codex child pending (no turn file recorded by :7).
+    {
+        const { store, agent } = open();
+        try {
+            store.assertDelegationProvider("pi-anthropic.sqlite");
+            reserve(store, agent, "e5e5e5e5", "pi.sqlite", "awaiting_owner", "h", "reserved");
+            store.database.prepare("DELETE FROM turn_pi_files").run();
+            store.assertDelegationProvider("pi.sqlite");
+            assert.throws(() => store.assertDelegationProvider("pi-anthropic.sqlite"), refused);
+        } finally {
+            store.close();
+        }
+    }
+    // An Anthropic child still pending blocks a Codex boot, whatever the recorded provider says.
+    {
+        const { store, agent } = open();
+        try {
+            store.assertDelegationProvider("pi.sqlite");
+            reserve(store, agent, "f6f6f6f6", "pi-anthropic.sqlite", "approved", "h", "reserved");
+            assert.throws(() => store.assertDelegationProvider("pi.sqlite"), refused);
+            store.assertDelegationProvider("pi-anthropic.sqlite");
+        } finally {
+            store.close();
+        }
+    }
+    // First switch, no record yet: an approved Codex answer in uncertain delivery (-3) and a loose warning both count.
+    for (const seed of [
+        (store: AgentStore, agent: string) => {
+            reserve(store, agent, "a7a7a7a7", "pi.sqlite", "done", "h");
+            store.database
+                .prepare("INSERT INTO messages(agent_id,event_id,body,answer,delivered) VALUES (?,?,?,?,-3)")
+                .run(agent, "$approval", "!clawdia aprovar a7a7a7a7", "child answer");
+            store.database.prepare("UPDATE delegations SET approval_event_id='$approval' WHERE id='a7a7a7a7'").run();
+        },
+        (store: AgentStore, agent: string) =>
+            void store.database
+                .prepare("INSERT INTO owner_notices (agent_id,event_id,delegation_id,kind) VALUES (?,?,'','warning')")
+                .run(agent, "$intruder"),
+    ]) {
+        const { store, agent } = open();
+        try {
+            seed(store, agent);
+            assert.equal(store.database.prepare("SELECT 1 FROM factory_provider").get(), undefined);
+            assert.throws(() => store.assertDelegationProvider("pi-anthropic.sqlite"), refused);
+            assert.equal(store.database.prepare("SELECT 1 FROM factory_provider").get(), undefined);
+            // The same pending work under the provider it came from is normal operation.
+            store.assertDelegationProvider("pi.sqlite");
+        } finally {
+            store.close();
+        }
+    }
+});

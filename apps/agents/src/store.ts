@@ -205,41 +205,35 @@ export class AgentStore {
     }
 
     /**
-     * Start delegation under the provider of `file` only if no factory work of another provider is left. The store
-     * records the provider the factory last started under; when that changes (or, before that record, when a pending
-     * child was reserved under another provider), nothing of the factory may be pending: no child awaiting the owner,
-     * approved or running, no owner notice of any kind not delivered (including `-3`, delivery uncertain), and no
-     * approval answer not delivered. Then the new provider is recorded.
+     * Start delegation under the provider of `file` only if no factory work of another provider is left: no child
+     * awaiting the owner, approved or running, no owner notice not delivered (including `-3`, delivery uncertain) and
+     * no approval answer not delivered whose origin is another provider. Each item's origin is the Pi file of its
+     * delegation's parent turn; a delegation without that record comes from a binary that only knew Codex. A notice
+     * with no delegation (an unauthorized-decision warning) has no origin of its own: it takes the provider the
+     * factory last started under, or Codex before any record. Pending work of the starting provider never blocks.
+     * Then this provider is recorded.
      */
     public assertDelegationProvider(file: string): void {
         this.transaction(() => {
             const recorded = this.database.prepare("SELECT file FROM factory_provider WHERE id=1").get()?.file;
-            const foreignPending = this.database
+            const unknown = typeof recorded === "string" ? recorded : "pi.sqlite";
+            const origin = `coalesce((SELECT file FROM turn_pi_files p WHERE p.agent_id=d.agent_id AND p.event_id=d.request_event_id),'pi.sqlite')`;
+            const foreign = this.database
                 .prepare(
-                    `SELECT 1 FROM delegations d LEFT JOIN turn_pi_files p ON p.agent_id=d.agent_id AND p.event_id=d.request_event_id
-                    WHERE (d.state IN ('awaiting_owner','approved','running') OR EXISTS (SELECT 1 FROM owner_notices n
-                    WHERE n.agent_id=d.agent_id AND n.delegation_id=d.id AND n.delivered!=1)) AND coalesce(p.file,'pi.sqlite')!=? LIMIT 1`,
+                    `SELECT 1 FROM (
+                        SELECT ${origin} AS file FROM delegations d WHERE d.state IN ('awaiting_owner','approved','running')
+                        UNION ALL SELECT CASE WHEN d.id IS NULL THEN ? ELSE ${origin} END FROM owner_notices n
+                            LEFT JOIN delegations d ON d.agent_id=n.agent_id AND d.id=n.delegation_id WHERE n.delivered!=1
+                        UNION ALL SELECT ${origin} FROM messages m JOIN delegations d
+                            ON d.agent_id=m.agent_id AND d.approval_event_id=m.event_id WHERE m.delivered!=1
+                    ) WHERE file!=? LIMIT 1`,
                 )
-                .get(file);
-            const switched = (recorded !== undefined && recorded !== file) || !!foreignPending;
-            if (switched && this.factoryPending()) throw new Error("delegation_provider_drain_required");
+                .get(unknown, file);
+            if (foreign) throw new Error("delegation_provider_drain_required");
             this.database
                 .prepare("INSERT INTO factory_provider VALUES (1,?) ON CONFLICT(id) DO UPDATE SET file=excluded.file")
                 .run(file);
         });
-    }
-
-    /** Any factory work not finished or not delivered, whatever its provider. */
-    private factoryPending(): boolean {
-        return !!this.database
-            .prepare(
-                `SELECT 1 FROM delegations WHERE state IN ('awaiting_owner','approved','running')
-                UNION ALL SELECT 1 FROM owner_notices WHERE delivered!=1
-                UNION ALL SELECT 1 FROM messages m WHERE m.delivered!=1 AND EXISTS (SELECT 1 FROM delegations d
-                    WHERE d.agent_id=m.agent_id AND d.approval_event_id=m.event_id)
-                LIMIT 1`,
-            )
-            .get();
     }
 
     public bindFactory(agent: string): void {
