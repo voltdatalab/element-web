@@ -134,9 +134,13 @@ export async function main(): Promise<void> {
     const { allowed, stateDir } = agentEnvironment();
     if (!homeserver || !serverName || !adminToken || !model || !allowed.size) throw new Error("service_not_configured");
     const { models, provider } = createInstallationModels();
-    // Child models per factory tier are checked against the provider's catalog before anything starts.
+    // The service model and each tier's child model are checked against the provider's catalog before anything
+    // starts. Plain `openai` keeps its previous behavior (checked only when a conversation opens): its startup contract
+    // and integration fixture run synthetic models.
+    const known = (id: string): boolean => !!models.getModel(provider, id);
+    if (delegationProviders.includes(provider)) assertTierModels({ orchestrator: model }, known);
     const modelTiers = readModelTiers();
-    assertTierModels(modelTiers, (id) => !!models.getModel(provider, id));
+    assertTierModels(modelTiers, known);
     // Factories load once, from the service's own files, before any agent starts.
     const delegation = readDelegationConfig();
     if (delegation.enabled && !delegationProviders.includes(provider))
