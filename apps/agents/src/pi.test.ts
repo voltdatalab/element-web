@@ -21,7 +21,13 @@ import { createMachineTools } from "./machineTools.ts";
 import type { FirecrackerMachine } from "./FirecrackerMachine.ts";
 import type { MachineArtifact } from "./MachineArtifact.ts";
 import { CodexAccessCredentials } from "./CodexAccessCredentials.ts";
-import { PiConversation, conversationFile, createInstallationModels, guardRoomModels } from "./pi.ts";
+import {
+    PiConversation,
+    conversationFile,
+    createInstallationModels,
+    credentialFailureCode,
+    guardRoomModels,
+} from "./pi.ts";
 
 void test("real Pi storage deduplicates the Matrix event across reopening", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "clawdia-pi-"));
@@ -232,6 +238,23 @@ void test("Anthropic proxy mode rejects a subscription-looking key and unsafe ad
         assert.throws(() => createInstallationModels(proxyEnvironment("http://p:1", { PI_ANTHROPIC_AUTH: auth })), {
             message: "model_provider_not_supported",
         });
+});
+
+void test("proxy configuration failures reach the operator log as fixed codes only", () => {
+    for (const env of [
+        proxyEnvironment("http://p:1", { ANTHROPIC_PROXY_KEY: "sk-ant-oat01-0123456789abcdef0123456789abcdef" }),
+        proxyEnvironment("ftp://p"),
+    ]) {
+        let failure: unknown;
+        try {
+            createInstallationModels(env);
+        } catch (error) {
+            failure = error;
+        }
+        assert.match(String(credentialFailureCode(failure)), /^anthropic_proxy_(key|url)_invalid$/);
+    }
+    assert.equal(credentialFailureCode(new Error("503 anthropic_proxy_login_required sk-ant-oat01-x")), undefined);
+    assert.equal(credentialFailureCode("anthropic_proxy_key_invalid"), undefined);
 });
 
 /** One complete streamed Messages response with only text. */
