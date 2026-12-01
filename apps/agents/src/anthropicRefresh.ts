@@ -80,11 +80,9 @@ export async function classifyTokenFailure(response: Response): Promise<Anthropi
 }
 
 /**
- * The closed list of refresh responses that end without a new credential. The body was read in full and is a JSON
- * object whose `error` (a string, or an object's `type`) is an RFC 6749 error code:
- * - 400 with `invalid_grant`: the refresh token is dead;
- * - 401 or 403 with any such code: the endpoint refused without rotating the token.
- * Everything else is unconfirmed.
+ * The only refresh response that ends without a new credential: 400 whose body, read in full, is a JSON object with
+ * `error` (a string, or an object's `type`) equal to `invalid_grant`. The refresh token is dead. No 401 or 403 proves
+ * that the token was not consumed, so those, like everything else, are unconfirmed.
  */
 export function definitiveRefusal(status: number, body: unknown): AnthropicOAuthRejected | undefined {
     if (!body || typeof body !== "object" || Array.isArray(body) || !("error" in body)) return undefined;
@@ -96,10 +94,7 @@ export function definitiveRefusal(status: number, body: unknown): AnthropicOAuth
               ? error.type
               : undefined;
     if (typeof code !== "string" || !/^[A-Za-z0-9_.-]{1,64}$/u.test(code)) return undefined;
-    if (status === 400 && code === "invalid_grant") return new AnthropicOAuthRejected("revoked");
-    if (status === 401) return new AnthropicOAuthRejected("unauthorized");
-    if (status === 403) return new AnthropicOAuthRejected("forbidden");
-    return undefined;
+    return status === 400 && code === "invalid_grant" ? new AnthropicOAuthRejected("revoked") : undefined;
 }
 
 /**

@@ -186,26 +186,6 @@ const outcomes: Array<[string, () => Promise<Response>, Outcome, string]> = [
         "removed",
         "anthropic_oauth_revoked",
     ],
-    [
-        "401 with an error type",
-        async () =>
-            Response.json({ error: { type: "authentication_error", message: "fixture-sensitive" } }, { status: 401 }),
-        "restored",
-        "anthropic_oauth_unauthorized",
-    ],
-    [
-        "401 with an error code",
-        async () => Response.json({ error: "invalid_client", ...sensitive }, { status: 401 }),
-        "restored",
-        "anthropic_oauth_unauthorized",
-    ],
-    [
-        "403 with an error type",
-        async () =>
-            Response.json({ error: { type: "permission_error", message: "fixture-sensitive" } }, { status: 403 }),
-        "restored",
-        "anthropic_oauth_forbidden",
-    ],
     ["connection refused", () => fetchError(coded("ECONNREFUSED")), "restored", "model_credential_refresh_failed"],
     ["name not resolved", () => fetchError(coded("ENOTFOUND")), "restored", "model_credential_refresh_failed"],
     [
@@ -217,6 +197,33 @@ const outcomes: Array<[string, () => Promise<Response>, Outcome, string]> = [
     // Everything else may have spent the token.
     ...(
         [
+            // No 401 or 403, even with a well-formed code, proves the token was not consumed.
+            ["401 invalid_grant", async () => Response.json({ error: "invalid_grant", ...sensitive }, { status: 401 })],
+            ["403 invalid_grant", async () => Response.json({ error: { type: "invalid_grant" } }, { status: 403 })],
+            [
+                "401 with an error type",
+                async () =>
+                    Response.json(
+                        { error: { type: "authentication_error", message: "fixture-sensitive" } },
+                        {
+                            status: 401,
+                        },
+                    ),
+            ],
+            [
+                "401 with an error code",
+                async () => Response.json({ error: "invalid_client", ...sensitive }, { status: 401 }),
+            ],
+            [
+                "403 with an error type",
+                async () =>
+                    Response.json(
+                        { error: { type: "permission_error", message: "fixture-sensitive" } },
+                        {
+                            status: 403,
+                        },
+                    ),
+            ],
             ["connection reset", () => fetchError(coded("ECONNRESET"))],
             ["one address reset", () => fetchError(new AggregateError([coded("ECONNREFUSED"), coded("ECONNRESET")]))],
             ["fetch failed without a cause", () => Promise.reject(new TypeError("fetch failed"))],
@@ -628,12 +635,12 @@ void test("a refresh refused while a DM is open fails the turn and logs only a f
         }
         // The next open reports the refusal as a fixed code for the operator log.
         const error = await PiConversation.open(pi, "Test", "", "claude-sonnet-4-6").catch((e: unknown) => e);
-        assert.equal(credentialFailureCode(error), "anthropic_oauth_forbidden");
+        assert.equal(credentialFailureCode(error), "model_credential_renewal_unconfirmed");
         assert.ok(!inspect(error, { depth: 12 }).includes("fixture-sensitive"));
     } finally {
         process.env = previous;
     }
-    assert.equal((await store.read(id))?.refresh, stale.refresh);
+    await assert.rejects(store.read(id), { message: "model_credential_renewal_unconfirmed" });
     for (const [message, code] of [
         ["Credential store modify failed for anthropic: anthropic_oauth_revoked", "anthropic_oauth_revoked"],
         [
@@ -657,7 +664,8 @@ void test("the store redacts refresh errors and keeps only the classified reason
             "model_credential_renewal_unconfirmed",
             "renewing",
         ],
-        [new AnthropicOAuthRejected("forbidden"), "anthropic_oauth_forbidden", "active"],
+        [new AnthropicOAuthRejected("forbidden"), "model_credential_renewal_unconfirmed", "renewing"],
+        [new AnthropicOAuthRejected("revoked"), "anthropic_oauth_revoked", undefined],
         [new AnthropicRefreshNotSent(), "model_credential_refresh_failed", "active"],
     ] as const) {
         await rm(path.dirname(file), { recursive: true, force: true });
@@ -670,6 +678,30 @@ void test("the store redacts refresh errors and keeps only the classified reason
         const text = inspect(error, { depth: 12 });
         assert.ok(!["fixture-sensitive", rotated.refresh, stale.refresh].some((secret) => text.includes(secret)));
         assert.equal(onDisk(file)?.state, state);
+    }
+});
+
+void test("one refresh token is never posted twice, whatever the endpoint answers", async (t) => {
+    for (const response of [
+        () => Response.json({ error: "invalid_grant" }, { status: 401 }),
+        () => Response.json({ error: { type: "invalid_grant" } }, { status: 403 }),
+        () => Response.json({ error: { type: "authentication_error" } }, { status: 401 }),
+        () => Response.json({ error: "rate_limit_error" }, { status: 429 }),
+    ]) {
+        const { env, store } = await fixture(t);
+        await store.installLogin(stale);
+        const sent: string[] = [];
+        const fetch = t.mock.method(globalThis, "fetch", (_url: string, init: RequestInit) => {
+            sent.push(JSON.parse(init.body as string).refresh_token);
+            return Promise.resolve(response());
+        });
+        for (let i = 0; i < 3; i++)
+            await createInstallationModels(env)
+                .models.getAuth(id)
+                .catch(() => undefined);
+        assert.deepEqual((await otherProcess(env, "rotate")).posts, 0);
+        fetch.mock.restore();
+        assert.deepEqual(sent, [stale.refresh]);
     }
 });
 
@@ -686,7 +718,17 @@ void test("the refresh boundary returns only fixed errors", async (t) => {
                     { error: { type: "permission_error", message: `fixture-sensitive ${rotated.refresh}` } },
                     { status: 403 },
                 ),
-            "anthropic_oauth_forbidden",
+            "anthropic_oauth_refresh_unconfirmed",
+        ],
+        [
+            () =>
+                Response.json(
+                    { error: "invalid_grant", error_description: `fixture-sensitive ${rotated.refresh}` },
+                    {
+                        status: 400,
+                    },
+                ),
+            "anthropic_oauth_revoked",
         ],
     ] as const) {
         const fetch = t.mock.method(globalThis, "fetch", () => Promise.resolve(response()));

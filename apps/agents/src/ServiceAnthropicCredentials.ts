@@ -307,18 +307,16 @@ export class ServiceAnthropicCredentials implements CredentialStore {
             try {
                 next = await this.refresh(current, AbortSignal.timeout(15_000));
             } catch (error) {
-                // Only a proven unsent request or a definitive refusal leaves `renewing`.
-                if (!(error instanceof AnthropicRefreshNotSent) && !(error instanceof AnthropicOAuthRejected))
-                    throw unconfirmed();
+                // Only a proven unsent request restores the login; a dead token (400 `invalid_grant`) removes it.
+                const revoked = error instanceof AnthropicOAuthRejected && error.reason === "revoked";
+                if (!revoked && !(error instanceof AnthropicRefreshNotSent)) throw unconfirmed();
                 try {
-                    if (error instanceof AnthropicOAuthRejected && error.reason === "revoked") await this.remove();
+                    if (revoked) await this.remove();
                     else await this.write(record);
                 } catch {
                     throw persistFailed();
                 }
-                throw new Error(
-                    error instanceof AnthropicOAuthRejected ? error.message : "model_credential_refresh_failed",
-                );
+                throw new Error(revoked ? "anthropic_oauth_revoked" : "model_credential_refresh_failed");
             }
             const renewed = activeRecord(next);
             try {
