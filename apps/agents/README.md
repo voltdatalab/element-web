@@ -116,7 +116,7 @@ A CLI apresenta uma URL `https://claude.ai/oauth/authorize?...`. Abra-a pessoalm
 | `model_credential_refresh_failed`      | O pedido comprovadamente não saiu (nome não resolvido ou conexão recusada antes do envio). A credencial foi mantida.         |
 | `model_credential_persist_failed`      | Falha de gravação no volume. Nenhum token não gravado é usado; veja «Renovação» abaixo.                                      |
 | `model_credential_renewal_unconfirmed` | O registro ficou em `renewing`: o token antigo pode ter sido consumido. Siga a recuperação abaixo.                           |
-| `model_credential_login_required`      | O login vigente não tem refresh token e venceu. Faça novo login pela substituição abaixo.                                    |
+| `model_credential_login_required`      | O login vigente não tem refresh token e venceu. Siga «Login vencido» abaixo, que preserva a fila.                            |
 | `model_credential_invalid`             | Registro corrompido, com dono ou modo incorreto, ou link. Use a substituição abaixo.                                         |
 
 **Renovação.** O registro tem um de dois estados. `active` guarda o login. `renewing` guarda só a impressão SHA-256 do refresh token que está sendo gasto e o instante, sem nenhum token. A API decide e faz cada renovação sob a trava. O worker do Pi só monta o pedido nativo e termina antes do envio; a API envia o POST, lê a resposta inteira e a decodifica de forma estrita. Antes do POST, troca o registro `active` por `renewing` (arquivo temporário, fsync, rename e fsync do diretório); se essa gravação falhar, não há POST. Durante o pedido, o refresh token existe só na memória. Um registro `renewing` nunca é credencial utilizável, em nenhum processo nem após reinício.
@@ -141,6 +141,24 @@ Nesse estado as DMs Anthropic não abrem e as mensagens ficam pendentes na fila;
 2. Faça o passo 2 da substituição abaixo, movendo o registro `oauth.json` (em `renewing`) para o backup.
 3. Faça o login, conforme o passo 3 da substituição, num container auxiliar da mesma imagem, com a API parada.
 4. Restaure **uma** réplica. Ela retoma a drenagem da fila preservada com a nova credencial. Turnos que estavam em execução seguem as regras de recuperação: só são concluídos com recibo comprovado e nunca são repetidos às cegas. Confira `node apps/agents/src/turnRecovery.ts status /data` e uma resposta numa DM autorizada. Descarte o backup com autorização.
+
+### Login vencido (`model_credential_login_required`)
+
+Um login sem refresh token, gravado a partir de um 200 sem `refresh_token`, venceu. As DMs Anthropic não abrem e as mensagens ficam pendentes; a fila não drena sozinha nem com reinícios. Não espere a fila esvaziar, não apague mensagens, filas ou bancos e não edite o registro.
+
+1. Faça o passo 1 da recuperação acima: suspenda novas solicitações, escale a API a zero e confirme zero escritores, com fila e bancos intactos.
+2. Mova o registro `oauth.json` vencido para o backup, como no passo 2 da substituição abaixo.
+3. Faça o login num container auxiliar da mesma imagem, com a API parada (passo 3 da substituição).
+4. Restaure **uma** réplica. Ela drena a fila preservada com o login novo.
+
+**Quando a fila não drena** depois de qualquer uma dessas recuperações, rode `node apps/agents/src/turnRecovery.ts status /data` e leia a classificação:
+
+- `resumable` é atendido sozinho.
+- `result_recorded` é entregue pela recuperação, sem nova execução.
+- `executing` indica um turno em curso; espere.
+- `execution_unconfirmed` e `execution_lost` nunca são repetidos às cegas: siga [Recuperação de turnos após interrupção](#recuperação-de-turnos-após-interrupção).
+
+Se as DMs continuarem sem abrir, o log mostra `Agent turn interrupted <código>`; aplique a recuperação desse código. `downgrade` e `factory-off` exigem fila drenada e não servem para esvaziá-la: não os use para destravar a fila.
 
 **Contexto na troca de provedor.** Cada DM e cada revisão de sala compartilhada tem um arquivo Pi por provedor no mesmo diretório: `pi.sqlite` para OpenAI/Codex e `pi-anthropic.sqlite` para Anthropic. Na primeira troca para Anthropic, **cada DM recomeça com contexto vazio**: o modelo não vê o histórico Codex. Nome, descrição e ferramentas continuam; o histórico Matrix permanece na sala. Ao voltar para `openai-codex`, cada DM retoma o histórico Codex de antes da troca, sem os turnos atendidos pela Anthropic. Uma nova troca para Anthropic retoma o histórico Anthropic anterior, que não fica vazio de novo. Uma DM Anthropic nunca reabre uma raiz de outro provedor (`model_mismatch_existing_conversation`). Faça a troca com as filas vazias, como no passo 1 da substituição Codex. Um turno iniciado em um provedor e não concluído não é repetido no outro. Cada turno reservado registra em `agents.sqlite` o arquivo Pi que o executa. A recuperação após reinício e `turnRecovery.ts status` leem esse arquivo, mesmo que o provedor tenha mudado. A drenagem de `downgrade` e `factory-off` exige os dois arquivos ociosos em todas as DMs e revisões de sala.
 
