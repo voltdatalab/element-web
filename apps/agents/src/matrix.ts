@@ -271,6 +271,8 @@ export class AgentManager {
                 },
             });
             this.statuses.set(agent.id, statuses);
+            // Receipts are classified now, after recovery and before any new turn can run.
+            statuses.capture();
             const machine = this.machine(agent);
             if (machine && !recoveryOnly && !this.store.machineProvisioned(agent.id))
                 await this.prepareMachine(agent.id, machine);
@@ -432,7 +434,7 @@ export class AgentManager {
                 },
             );
             await bot.start();
-            // After turn and child recovery: statuses left working are settled from their receipts.
+            // The classifications captured before the device started, each confirmed again by its receipt.
             statuses.reconcile();
             if (!machine || this.store.machineProvisioned(agent.id)) this.store.status(agent.id, "ready");
             void this.drain(agent, bot);

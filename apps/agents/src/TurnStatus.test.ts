@@ -286,12 +286,14 @@ void test("status: orphaned statuses are settled from the durable receipt; uncer
     // Without a private DM nothing changes.
     const closed = sink({ audience: async () => false });
     const offline = new StatusBoard(agent.id, store, closed);
+    offline.capture();
     offline.reconcile();
     await offline.idle();
     assert.deepEqual(closed.sent, []);
     assert.equal(store.workingStatuses(agent.id).length, cases.length);
     const matrix = sink();
     const board = new StatusBoard(agent.id, store, matrix);
+    board.capture();
     board.reconcile();
     await board.idle();
     const edits = new Map(
@@ -462,6 +464,7 @@ void test("status: nothing is encrypted while a reply of the DM is pending; a de
     store.beginExecution("$turn");
     store.answer("$turn", "resposta");
     store.statusSent(agent.id, "$turn", "turn", "$status");
+    board.capture();
     board.reconcile();
     await board.idle();
     const observer = board.begin("$other", "turn");
@@ -501,4 +504,40 @@ void test("DM restart: a key request held by the status never holds the pending 
     } finally {
         release();
     }
+});
+
+void test("status: an approval resumed by this process is never settled from a stale startup reading", async (t) => {
+    const { store, agent } = storeFixture(t);
+    store.database
+        .prepare(
+            "INSERT INTO messages (event_id,agent_id,body,answer,delivered) VALUES ('$approval',?,'aprovado',NULL,0)",
+        )
+        .run(agent.id);
+    store.database
+        .prepare(
+            `INSERT INTO delegations (agent_id,id,request_event_id,first_task_id,task_id,factory_id,factory_hash,role,
+            station,model_tier,args_sha256,needs_owner,state,approval_event_id,preview,inputs_chars,evidence_chars,refusal)
+            VALUES (?,'aaaa0001','$origin','1','$approval','principal','h','analista','entregar','hard','a',1,'running','$approval','',0,0,NULL)`,
+        )
+        .run(agent.id);
+    store.database.prepare("INSERT INTO child_work VALUES (?,'aaaa0001','{}','reserved')").run(agent.id);
+    store.statusSent(agent.id, "$approval", "approval", "$status");
+    const matrix = sink();
+    const board = new StatusBoard(agent.id, store, matrix);
+    // Classified before the device starts: the approval will resume, so nothing to edit.
+    board.capture();
+    // The local turn dispatches the child before a delayed reconciliation runs.
+    store.database.prepare("UPDATE child_work SET phase='dispatch'").run();
+    board.reconcile();
+    await board.idle();
+    assert.deepEqual(matrix.sent, []);
+    assert.equal(store.turnStatus(agent.id, "$approval")?.state, "working");
+    // The same holds for a status the startup reading would edit but this process now runs.
+    store.database.prepare("UPDATE child_work SET phase='reserved'").run();
+    store.database.prepare("UPDATE delegations SET state='failed',refusal='execution_lost'").run();
+    board.capture();
+    board.begin("$approval", "approval").stop();
+    board.reconcile();
+    await board.idle();
+    assert.deepEqual(matrix.sent, []);
 });

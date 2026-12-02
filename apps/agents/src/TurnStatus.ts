@@ -294,6 +294,10 @@ const settleAttempts = 600;
 export class StatusBoard {
     private chain: Promise<void> = Promise.resolve();
     private readonly retries = new Map<string, number>();
+    /** Turns observed by this process: their own flow settles them, never the startup reconciliation. */
+    private readonly owned = new Set<string>();
+    /** Classification of each status left working, captured before any new turn could run. */
+    private captured = new Map<string, { text: string; final: boolean } | undefined>();
     private readonly agentId: string;
     private readonly store: Pick<
         AgentStore,
@@ -317,7 +321,22 @@ export class StatusBoard {
     }
 
     public begin(eventId: string, kind: "turn" | "approval"): TurnObserver {
+        this.owned.add(eventId);
         return new TurnObserver(this, eventId, kind);
+    }
+
+    /**
+     * At startup, after turn and child recovery and before the device starts: classify every status left working
+     * from its receipt. Reconciliation applies only these classifications.
+     */
+    public capture(): void {
+        this.captured = new Map(
+            this.store.workingStatuses(this.agentId).map((row) => {
+                const status = this.store.turnStatus(this.agentId, row.event_id);
+                const receipt = status && this.store.statusReceipt(this.agentId, row.event_id, status.kind);
+                return [row.event_id, statusFor(receipt)];
+            }),
+        );
     }
 
     private transaction(eventId: string, seq?: number): string {
@@ -390,9 +409,13 @@ export class StatusBoard {
     }
 
     /** A final text deferred by a pending reply is tried again later, for a bounded time. */
-    private async settleOrDefer(eventId: string, turn?: TurnObserver): Promise<void> {
+    private async settleOrDefer(
+        eventId: string,
+        turn?: TurnObserver,
+        expected?: { text: string; final: boolean },
+    ): Promise<void> {
         try {
-            await this.settleNow(eventId, turn);
+            await this.settleNow(eventId, turn, expected);
             this.retries.delete(eventId);
         } catch (error) {
             if (!(error instanceof StatusDeferred)) throw error;
@@ -402,15 +425,25 @@ export class StatusBoard {
                 return;
             }
             this.retries.set(eventId, attempts);
-            setTimeout(() => this.settle(eventId, turn), settleRetry).unref?.();
+            setTimeout(() => this.enqueue(() => this.settleOrDefer(eventId, turn, expected)), settleRetry).unref?.();
         }
     }
 
-    private async settleNow(eventId: string, turn?: TurnObserver): Promise<void> {
+    /**
+     * With `expected` (the startup reconciliation), the receipt is read again and must still give the captured text;
+     * a turn this process observes is left to its own flow.
+     */
+    private async settleNow(
+        eventId: string,
+        turn?: TurnObserver,
+        expected?: { text: string; final: boolean },
+    ): Promise<void> {
         if (turn?.failed) return;
+        if (!turn && this.owned.has(eventId)) return;
         const row = this.store.turnStatus(this.agentId, eventId);
         if (!row || row.state !== "working") return;
         const next = statusFor(this.store.statusReceipt(this.agentId, eventId, row.kind), turn?.stats());
+        if (expected && (next?.text !== expected.text || next.final !== expected.final)) return;
         if (!next || next.text === turn?.lastText) {
             if (next?.final) this.store.statusFinal(this.agentId, eventId);
             return;
@@ -420,11 +453,13 @@ export class StatusBoard {
         if (next.final) this.store.statusFinal(this.agentId, eventId);
     }
 
-    /** At startup, after turn and child recovery: settle every status left working, each on its own. */
+    /** After the device starts: apply each captured classification that still holds, each on its own. */
     public reconcile(): void {
+        const captured = this.captured;
+        this.captured = new Map();
         this.enqueue(async () => {
-            for (const row of this.store.workingStatuses(this.agentId))
-                await this.settleOrDefer(row.event_id).catch(() => undefined);
+            for (const [eventId, expected] of captured)
+                if (expected) await this.settleOrDefer(eventId, undefined, expected).catch(() => undefined);
         });
     }
 }
