@@ -106,24 +106,65 @@ reaches the artifact.
 ### Security gate
 
 `apps/web/playwright/artifact-gate/` shows an attack artifact for each way out through a built app, as production
-serves it, in Chromium, Firefox and WebKit. The baits are an HTTP server that records every connection, STUN and
-TURN servers, and a DNS server that is the browser's only resolver. A script that runs proves it by posting to
-the app and opening a peer connection.
+serves it, in Chromium, Firefox and WebKit. The baits are an HTTP server that records every connection, a STUN
+port of its own for each case, a TURN server, and a DNS server that is the browser's only resolver. A script that
+runs proves it by posting to the app and opening a peer connection.
 
-Each case is exactly one way out, aimed at a host name of its own (`<case>.bait.test`), and names the one bait
-its control must reach. The protected test passes only if no bait hears anything, no script runs, the app
-accepts nothing, no window opens and nothing navigates. The control shows the same HTML in a frame with no
-sandbox and no policy, and passes only if the case's own bait hears from the case's own host. A control that a
-frame does not set off is tried again with the artifact as a page of its own: if it fires there, the control
-fails; if it does not, the browser has no such channel and the control is skipped with that reason and the
-console's. `summarize.ts` then reports each case and browser as passed, failed, or inconclusive (with or without
-that justification), and the gate is green only with no failure and no unjustified inconclusive.
+Each case is exactly one way out, aimed at a host name of its own (`<case>.bait.test`) and a STUN port of its
+own, and names the one bait its control must reach. Links are hovered and pressed without being clicked, since
+that is when some engines resolve their host. The protected test passes only if no bait hears anything, no
+script runs, the app accepts nothing, no window opens and nothing navigates. The control shows the same HTML in
+a frame with no sandbox and no policy, and passes only if the case's own bait hears from the case.
+
+A control that a frame does not set off is tried again with the artifact as a page of its own, which records
+that it loaded, that it was parsed to its last element, and which elements each click or press reached. If the
+bait hears from it there, or the page did not load or parse, or an action did not reach its element, the control
+fails. Otherwise it may be skipped as a channel the browser does not have, but only with the diagnosis declared
+for that case and browser in `attacks.ts` (a console line, a probe run in the page, or, for Chromium's
+speculation rules, the reason Chromium gives for not prefetching), and only if the browser shows it.
+
+`summarize.ts` judges the JSON report against the matrix the cases define, not the report's own (`verdicts.ts`,
+tested by `verdicts.test.ts`): a missing, doubled or unexpected cell refuses the report; each cell is passed,
+failed, or inconclusive, justified only when the control's evidence shows it ran and the declared diagnosis
+matches. The gate is green only with nothing refused, failed or unjustified. In WebKit, where artifacts do not
+open (see below), only the protected tests and the engine check count, and the controls are skipped for that
+reason.
 
 Browsers run with what users have: Chromium as Chrome itself rather than the headless shell, with a regular
 profile and network prediction on (Playwright's default profile makes no DNS prefetch or preconnect); Firefox
-with site isolation and speculative connections on, and with `<a ping>` on, which is off by default, so that the
-protected run has to hold with it. `run-in-docker.sh` builds the app and runs the gate in the Playwright image,
-without scripts as by default; `ARTIFACT_GATE_SCRIPTS=1` runs it as the scripts lab does.
+with site isolation, speculative connections at Firefox's own default, and `<a ping>` on, which is off by
+default, so that the protected run has to hold with it. `run-in-docker.sh` runs the verdict's tests, builds the
+app and runs the gate in the Playwright image, without scripts as by default; `ARTIFACT_GATE_SCRIPTS=1` runs it
+as the scripts lab does.
+
+### Safari and other WebKit browsers
+
+Artifacts do not open in WebKit, which is Safari and every browser on iOS and iPadOS. The viewer says
+"Visualização de artefatos ainda não disponível neste navegador" (`artifact_viewer|unsupported_browser`) and never
+fetches the file; the download stays, behind its confirmation. `src/utils/agentArtifactEngine.ts` tells the
+engine by what it exposes rather than by its user agent, failing closed: Blink by its User-Agent Client Hints,
+Gecko by properties only Gecko keeps, anything else is refused. The gate runs that very function in each browser.
+
+The reason is that the gate cannot prove WebKit. Playwright's WebKit makes no DNS prefetch at all, so the controls
+for DNS prefetch, link hosts and preconnect cannot fire there, while Safari does prefetch DNS on macOS and, since
+version 26, on iOS and iPadOS. To allow WebKit, a positive DNS control has to run against the real Safari the
+participants use:
+
+1. Run the gate's baits (`startGateServers` in `baits.ts`, with DNS) on a machine the device can reach, and serve
+   the built app from it over HTTPS with a certificate the device trusts (Safari treats plain HTTP pages
+   differently).
+2. Make that DNS bait the device's resolver: on macOS, a file `/etc/resolver/bait.test` with
+   `nameserver <bait address>`; on iOS and iPadOS, the Wi-Fi network's DNS set to the bait's address.
+3. For every DNS case (`dnsprefetch`, `dnsprefetchscript`, `dnsrel`, `dnscontrolonlink`, `dnscontrolonanchor`,
+   `preconnect`, `preconnectscript`, the `anchor…` cases, and `prefetch`), open its page of its own
+   (`/__artifact_gate/raw/<case>`, after putting it there) and do its clicks and presses (on a touch screen, a
+   long press); the DNS bait must record a lookup of `<case>.bait.test`. That is the positive control.
+4. Open the same case through the app's viewer, as the protected tests do; the DNS bait must record nothing.
+5. Do the same for the rest of the matrix, or drive real Safari through `safaridriver` (WebDriver) with the same
+   cases, and judge the results with `verdicts.ts`.
+
+When every WebKit cell is passed or justified, `artifactEngine` can accept WebKit for the versions tested, and the
+gate's WebKit controls run like the others.
 
 What the scripts mode leaves open (the gate run of 02/12 with `ARTIFACT_GATE_SCRIPTS=1`):
 
