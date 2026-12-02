@@ -81,6 +81,23 @@ export class AgentMatrixClient extends MatrixClient {
     public decisionsEnabled = false;
     public beforeSync?: (batch: SharingSync) => void | Promise<void>;
     public afterSync?: (batch: SharingSync) => void;
+    private held: Promise<unknown>[] = [];
+
+    /**
+     * Keep the batch being processed, and so its cursor, waiting for `work`, such as an owner command whose commit
+     * follows an asynchronous check. A rejection stops sync like a failed admission: the batch is processed again.
+     */
+    public holdSync(work: Promise<unknown>): void {
+        this.held.push(work);
+    }
+
+    private async settleHeld(): Promise<void> {
+        while (this.held.length) {
+            const results = await Promise.allSettled(this.held.splice(0));
+            if (results.some((result) => result.status === "rejected"))
+                throw new Error("matrix_event_admission_failed");
+        }
+    }
 
     protected override async processSync(
         batch: SharingSync,
@@ -90,6 +107,7 @@ export class AgentMatrixClient extends MatrixClient {
             if (!this.decisionsEnabled) {
                 void this.beforeSync?.(batch);
                 await super.processSync(batch, emit);
+                await this.settleHeld();
                 this.afterSync?.(batch);
                 return;
             }
@@ -106,8 +124,10 @@ export class AgentMatrixClient extends MatrixClient {
                 }
             });
             if (failed) throw new Error("matrix_event_admission_failed");
+            await this.settleHeld();
             this.afterSync?.(batch);
         } catch (error) {
+            this.held = [];
             // The SDK advances its in-memory cursor before processing. Stop rather than skip failed admissions.
             this.stop();
             throw error;
