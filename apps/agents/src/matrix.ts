@@ -37,7 +37,7 @@ import {
 } from "./DelegationCommands.ts";
 import type { ResolvedFactory } from "./factoryTypes.ts";
 import { detectSecrets, dmWarning, oversized } from "./secretBarrier.ts";
-import { matrixTyping, type TypingQueue } from "./TurnStatus.ts";
+import { failedAnswer, matrixTyping, StatusBoard, type TurnObserver, type TypingQueue } from "./TurnStatus.ts";
 
 /** Settings kept exclusively in the trusted service. */
 export interface AgentConfig {
@@ -65,8 +65,10 @@ export class AgentManager {
     private readonly children = new Map<string, FactoryChildren>();
     private readonly draining = new Map<string, Promise<void>>();
     private readonly notifying = new Map<string, Promise<void>>();
-    /** DM typing queue, per agent. */
+    /** DM activity: status board, typing queue and the observer of the turn running now, per agent. */
+    private readonly statuses = new Map<string, StatusBoard>();
     private readonly typing = new Map<string, TypingQueue>();
+    private readonly observing = new Map<string, TurnObserver>();
     private closing = false;
 
     private readonly config: AgentConfig;
@@ -254,6 +256,20 @@ export class AgentManager {
             if (this.config.secretBarrier !== false) this.store.reinspectPending(agent.id);
             if (children) await children.recover();
             this.typing.set(agent.id, matrixTyping(bot, agent.room_id!));
+            const statuses = new StatusBoard(agent.id, this.store, {
+                audience: async () => !this.closing && (await this.privateAudience(agent, bot)),
+                encrypt: (content) => bot.crypto.encryptRoomEvent(agent.room_id!, "m.room.message", content),
+                send: async (transaction, encrypted) => {
+                    const sent = (await bot.doRequest(
+                        "PUT",
+                        `/_matrix/client/v3/rooms/${encodeURIComponent(agent.room_id!)}/send/m.room.encrypted/${transaction}`,
+                        null,
+                        encrypted,
+                    )) as { event_id?: unknown } | undefined;
+                    return typeof sent?.event_id === "string" ? sent.event_id : undefined;
+                },
+            });
+            this.statuses.set(agent.id, statuses);
             const machine = this.machine(agent);
             if (machine && !recoveryOnly && !this.store.machineProvisioned(agent.id))
                 await this.prepareMachine(agent.id, machine);
@@ -274,7 +290,10 @@ export class AgentManager {
                                   const event = this.executing.get(agent.id);
                                   if (!event) throw new Error("artifact_without_turn");
                                   this.store.artifact(agent.id, id, event, file);
+                                  // The path the machine returned after checking it against the request.
+                                  this.observing.get(agent.id)?.toolResult(file.path);
                               },
+                              started: (tool) => this.observing.get(agent.id)?.toolStarted(tool),
                           }
                         : undefined,
                     undefined,
@@ -282,11 +301,25 @@ export class AgentManager {
                     new ConversationUsage(this.store.database, agent.id),
                     factory && children
                         ? {
-                              runChild: async (id) => ({ output: [{ type: "text", text: await children.run(id) }] }),
+                              runChild: async (id) => {
+                                  this.delegationStatus(agent.id, id, "running");
+                                  try {
+                                      const text = await children.run(id);
+                                      this.delegationStatus(agent.id, id, "done");
+                                      return { output: [{ type: "text", text }] };
+                                  } catch (error) {
+                                      this.delegationStatus(agent.id, id, "failed");
+                                      throw error;
+                                  }
+                              },
                               agentId: agent.id,
                               factory,
                               store: this.store,
-                              notifyOwner: () => this.notify(agent, bot),
+                              notifyOwner: () => {
+                                  this.observing.get(agent.id)?.awaitingOwner();
+                                  this.notify(agent, bot);
+                              },
+                              started: (tool) => this.observing.get(agent.id)?.toolStarted(tool),
                           }
                         : undefined,
                 );
@@ -398,6 +431,8 @@ export class AgentManager {
                 },
             );
             await bot.start();
+            // After turn and child recovery: statuses left working are settled from their receipts.
+            statuses.reconcile();
             if (!machine || this.store.machineProvisioned(agent.id)) this.store.status(agent.id, "ready");
             void this.drain(agent, bot);
             return bot;
@@ -490,6 +525,11 @@ export class AgentManager {
         }
     }
 
+    private delegationStatus(agentId: string, id: string, state: "running" | "done" | "failed"): void {
+        const row = this.store.delegation(agentId, id);
+        if (row) this.observing.get(agentId)?.delegationState(id, row.role, row.station, state);
+    }
+
     /** Typing in the DM while a turn runs; positive signals only while the DM is private. */
     private beginTyping(agent: Agent, bot: MatrixClient): () => void {
         return (
@@ -497,6 +537,13 @@ export class AgentManager {
                 if (this.closing || !(await this.privateAudience(agent, bot))) throw new Error("owner_dm_unavailable");
             }) ?? (() => {})
         );
+    }
+
+    /** Observe a DM turn's execution; the status board never delays the turn or its answer. */
+    private observe(agent: Agent, eventId: string, kind: "turn" | "approval"): TurnObserver | undefined {
+        const observer = this.statuses.get(agent.id)?.begin(eventId, kind);
+        if (observer) this.observing.set(agent.id, observer);
+        return observer;
     }
 
     /** Drain a single device once; startup, sync and timer share the same single-flight claim. */
@@ -511,8 +558,12 @@ export class AgentManager {
     }
 
     private async processMessages(agent: Agent, bot: MatrixClient): Promise<void> {
+        // The observed turn settles its status once it leaves the queue, however it leaves.
+        let observer: TurnObserver | undefined;
         try {
             for (const message of this.store.pending(agent.id, this.config.delegation?.has(agent.id))) {
+                observer?.end();
+                observer = undefined;
                 if (this.closing) break;
                 const members = await bot.getJoinedRoomMembers(agent.room_id!);
                 if (
@@ -528,11 +579,15 @@ export class AgentManager {
                 const children = this.children.get(agent.id);
                 const approval = children?.approval(message.event_id);
                 if (answer === null && children && approval) {
+                    observer = this.observe(agent, message.event_id, "approval");
+                    this.delegationStatus(agent.id, approval, "running");
                     const endTyping = this.beginTyping(agent, bot);
                     try {
                         answer = await children.run(approval, message.event_id);
                     } finally {
                         endTyping();
+                        observer?.stop();
+                        this.observing.delete(agent.id);
                     }
                 }
                 if (answer === null) {
@@ -549,6 +604,7 @@ export class AgentManager {
                     if (!this.store.beginExecution(message.event_id, conversationFileName())) continue;
                     this.executing.set(agent.id, message.event_id);
                     const endActivity = beginTurnActivity(this.config.stateDir, agent.id, message.event_id);
+                    observer = this.observe(agent, message.event_id, "turn");
                     const endTyping = this.beginTyping(agent, bot);
                     try {
                         answer = await conversation.reply(message.event_id, message.body);
@@ -558,10 +614,12 @@ export class AgentManager {
                             !["model_turn_failed", "model_answer_empty"].includes(error.message)
                         )
                             throw error;
-                        answer = "Agent response failed. Please send your message again to try another turn.";
+                        answer = failedAnswer;
                     } finally {
                         // Typing stops before the answer is encrypted and sent, without waiting for the request.
                         endTyping();
+                        observer?.stop();
+                        this.observing.delete(agent.id);
                         endActivity?.();
                         this.executing.delete(agent.id);
                     }
@@ -614,6 +672,9 @@ export class AgentManager {
                     encrypted,
                 );
                 this.store.delivered(message.event_id);
+                if (observer) observer.end();
+                else this.statuses.get(agent.id)?.settle(message.event_id);
+                observer = undefined;
             }
         } catch (error) {
             // The durable fence decides eligibility; never log the request, event ID or provider error.
@@ -621,6 +682,8 @@ export class AgentManager {
             const code = credentialFailureCode(error);
             if (code) console.error("Agent turn interrupted", code);
             else console.error("Agent turn interrupted");
+        } finally {
+            observer?.end();
         }
     }
 

@@ -28,6 +28,8 @@ export interface DelegationBinding {
     ) => Promise<ToolExecutionResult>;
     readonly invoked?: (task: number, call: string) => void;
     readonly notifyOwner?: () => void;
+    /** The `delegate` tool started, for the DM activity status. */
+    readonly started?: (tool: string) => void;
     readonly agentId: string;
     /** The factory loaded at startup; every delegation records its hash. */
     readonly factory: ResolvedFactory;

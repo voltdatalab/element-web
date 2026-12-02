@@ -345,6 +345,8 @@ export class PiConversation {
             prepare?: () => Promise<void>;
             machine: FirecrackerMachine;
             record: (callId: string, file: MachineArtifact) => void;
+            /** A machine tool started, for the DM activity status. */
+            started?: (tool: string) => void;
         },
         authorize?: () => Promise<void>,
         installation = createInstallationModels,
@@ -362,7 +364,10 @@ export class PiConversation {
         if (usage) for (const installed of models.getProviders()) usage.observe(models, installed.id);
         if (workspace)
             registry.install(
-                createMachineTools(workspace.machine, workspace.record, (task, callId) => usage?.invoked(task, callId)),
+                createMachineTools(workspace.machine, workspace.record, (task, callId, tool) => {
+                    usage?.invoked(task, callId);
+                    workspace.started?.(tool);
+                }),
             );
         if (delegation)
             registry.install(
@@ -373,7 +378,10 @@ export class PiConversation {
                         (async () => {
                             throw new Error("child_runner_unavailable");
                         }),
-                    invoked: (task, call) => usage?.invoked(task, call),
+                    invoked: (task, call) => {
+                        usage?.invoked(task, call);
+                        delegation.started?.("delegate");
+                    },
                 }),
             );
         if (authorize) guardRoomModels(models, authorize);

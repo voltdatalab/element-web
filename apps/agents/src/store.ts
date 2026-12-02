@@ -9,6 +9,7 @@ import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
 import type { MachineArtifact } from "./MachineArtifact.ts";
 import { blockedBody, commandWarning, dmWarning, roomWarning, secretKinds, type SecretKind } from "./secretBarrier.ts";
+import type { StatusReceipt } from "./TurnStatus.ts";
 import type { RoomGrant, RoomTurn, RoomControl } from "./roomSharingTypes.ts";
 import type {
     Delegation,
@@ -117,6 +118,11 @@ export class AgentStore {
             CREATE TABLE IF NOT EXISTS secret_blocks (
                 agent_id TEXT NOT NULL, event_id TEXT NOT NULL, scope TEXT NOT NULL CHECK(scope IN ('dm','room','command')),
                 room_id TEXT NOT NULL, kinds_json TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(agent_id,event_id)
+            );
+            CREATE TABLE IF NOT EXISTS turn_status (
+                agent_id TEXT NOT NULL, event_id TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('turn','approval')),
+                status_event_id TEXT NOT NULL, seq INTEGER NOT NULL DEFAULT 0,
+                state TEXT NOT NULL DEFAULT 'working' CHECK(state IN ('working','final')), PRIMARY KEY(agent_id,event_id)
             );
             CREATE TABLE IF NOT EXISTS owner_notices (
                 agent_id TEXT NOT NULL, event_id TEXT NOT NULL, delegation_id TEXT NOT NULL, kind TEXT NOT NULL,
@@ -1104,6 +1110,73 @@ export class AgentStore {
                 .run(eventId, agentId, reply.body, reply.answer);
             return previous === undefined ? { outcome } : { outcome, previous };
         });
+    }
+
+    /** A DM status message the homeserver accepted, recorded after its PUT. Outside every turn fence. */
+    public statusSent(agentId: string, eventId: string, kind: "turn" | "approval", statusEvent: string): void {
+        this.database
+            .prepare("INSERT OR IGNORE INTO turn_status (agent_id,event_id,kind,status_event_id) VALUES (?,?,?,?)")
+            .run(agentId, eventId, kind, statusEvent);
+    }
+
+    public turnStatus(
+        agentId: string,
+        eventId: string,
+    ): { kind: "turn" | "approval"; status_event_id: string; state: string } | undefined {
+        return this.database
+            .prepare("SELECT kind,status_event_id,state FROM turn_status WHERE agent_id=? AND event_id=?")
+            .get(agentId, eventId) as { kind: "turn" | "approval"; status_event_id: string; state: string } | undefined;
+    }
+
+    public workingStatuses(agentId: string): { event_id: string }[] {
+        return this.database
+            .prepare("SELECT event_id FROM turn_status WHERE agent_id=? AND state='working' ORDER BY rowid")
+            .all(agentId) as { event_id: string }[];
+    }
+
+    /** Reserve the next edit number before its PUT, so a lost receipt never reuses a transaction for other text. */
+    public reserveStatusEdit(agentId: string, eventId: string): number {
+        const row = this.database
+            .prepare("UPDATE turn_status SET seq=seq+1 WHERE agent_id=? AND event_id=? RETURNING seq")
+            .get(agentId, eventId);
+        if (typeof row?.seq !== "number") throw new Error("status_unknown");
+        return row.seq;
+    }
+
+    public statusFinal(agentId: string, eventId: string): void {
+        this.database
+            .prepare("UPDATE turn_status SET state='final' WHERE agent_id=? AND event_id=? AND state='working'")
+            .run(agentId, eventId);
+    }
+
+    /**
+     * The durable receipt of a DM turn, read first from `messages` for an approval too; for an approval, also its
+     * delegation's state and child phase.
+     */
+    public statusReceipt(agentId: string, eventId: string, kind: "turn" | "approval"): StatusReceipt | undefined {
+        const message = this.database
+            .prepare("SELECT answer,delivered FROM messages WHERE agent_id=? AND event_id=?")
+            .get(agentId, eventId);
+        if (!message) return;
+        const receipt: StatusReceipt = {
+            kind,
+            answer: typeof message.answer === "string" ? message.answer : null,
+            delivered: Number(message.delivered),
+        };
+        if (kind !== "approval") return receipt;
+        const delegation = this.database
+            .prepare(
+                `SELECT d.state,d.refusal,w.phase FROM delegations d LEFT JOIN child_work w ON w.agent=d.agent_id AND w.id=d.id
+                WHERE d.agent_id=? AND d.approval_event_id=? ORDER BY d.rowid LIMIT 1`,
+            )
+            .get(agentId, eventId);
+        if (delegation)
+            receipt.delegation = {
+                state: String(delegation.state),
+                refusal: typeof delegation.refusal === "string" ? delegation.refusal : null,
+                phase: typeof delegation.phase === "string" ? delegation.phase : null,
+            };
+        return receipt;
     }
 
     /** Atomic on its own and inside a caller's transaction, unlike BEGIN. */

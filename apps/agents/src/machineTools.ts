@@ -13,7 +13,7 @@ import type { MachineArtifact } from "./MachineArtifact.ts";
 export function createMachineTools(
     machine: FirecrackerMachine,
     record: (callId: string, file: MachineArtifact) => void,
-    invoked?: (task: number, callId: string) => void,
+    invoked?: (task: number, callId: string, tool: string) => void,
 ): ReturnType<typeof defineExtension> {
     const path = { type: "string", minLength: 1, maxLength: 240 };
     const tools = ["write", "read"].map((op) =>
@@ -32,7 +32,7 @@ export function createMachineTools(
             executionMode: "sequential",
             execute: async (raw: unknown, api) => {
                 // The Harness validates the JSON Schema before execution; the guest checks paths and byte limits too.
-                invoked?.(api.taskId, api.callId);
+                invoked?.(api.taskId, api.callId, `${op}_file`);
                 const args = raw as { path: string; content?: string };
                 const file = await machine.file(op as "write" | "read", api.callId, args.path, args.content);
                 record(api.callId, file);
@@ -48,7 +48,7 @@ export function createMachineTools(
         replay: "unsafe",
         executionMode: "sequential",
         execute: async (_args, api) => {
-            invoked?.(api.taskId, api.callId);
+            invoked?.(api.taskId, api.callId, "restart_machine");
             return { output: [{ type: "text", text: JSON.stringify(await machine.request("restart", api.callId)) }] };
         },
     });

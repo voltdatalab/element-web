@@ -148,7 +148,8 @@ function matrixStub(owner: string, bot: string): { client: EventEmitter; sent: s
         getJoinedRoomMembers: async () => [owner, bot],
         crypto: { encryptRoomEvent: async (_r: string, _t: string, body: unknown) => body },
         doRequest: async (_m: string, _p: string, _q: unknown, b: { body: string }) => {
-            sent.push(b.body);
+            // The DM activity status (TurnStatus.test.ts) is not under test here.
+            if (!b.body.startsWith("Trabalhando · ")) sent.push(b.body);
             return {};
         },
     });

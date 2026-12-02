@@ -5,12 +5,25 @@ SPDX-License-Identifier: AGPL-3.0-only
 Please see LICENSE in the repository root for full details.
 */
 
+import { createHash } from "node:crypto";
+import type { AgentStore } from "./store.ts";
+
+/** The fixed answer a turn records when the model fails; the status of such a turn says it failed. */
+export const failedAnswer = "Agent response failed. Please send your message again to try another turn.";
+
 /** Typing lasts this long on the server unless renewed or cleared. */
 export const typingTimeout = 30_000;
 /** A positive typing signal is renewed this often while the turn runs. */
 export const typingRenewal = 20_000;
 /** A typing request gives up after this long, so a stuck request never holds the queue. */
 const typingDeadline = 10_000;
+/** The DM status appears once a turn runs this long, or at its first tool call. */
+export const statusThreshold = 20_000;
+/** The status is edited at most this often, and only when its text changes. */
+export const statusInterval = 10_000;
+
+/** Tools the status may name; anything else is never shown. */
+const knownTools = new Set(["write_file", "read_file", "restart_machine", "delegate"]);
 
 /**
  * One typing queue per agent and room. Every signal, positive or not, runs in order, so a delayed `true` never lands
@@ -71,6 +84,312 @@ export class TypingQueue {
             clearInterval(timer);
             this.enqueue(() => this.put(false));
         };
+    }
+}
+
+/** The Matrix side of the DM status, with the same two audience checks as the answers. */
+export interface StatusSink {
+    /** True only while the DM is exactly the owner and the bot. */
+    audience(): Promise<boolean>;
+    encrypt(content: Record<string, unknown>): Promise<unknown>;
+    /** PUT an encrypted event under a stable transaction ID; resolves to the homeserver's event ID. */
+    send(transaction: string, encrypted: unknown): Promise<string | undefined>;
+}
+
+/** Durable state that decides what an orphaned or finished status says. */
+export interface StatusReceipt {
+    kind: "turn" | "approval";
+    answer: string | null;
+    delivered: number;
+    /** For an approval turn: its delegation's state, refusal and child phase. */
+    delegation?: { state: string; refusal: string | null; phase: string | null };
+}
+
+/** What one turn did, as observed by the service; only backend fields, never model text. */
+export interface TurnStats {
+    elapsed: number;
+    tools: number;
+}
+
+export const statusTexts = {
+    answered: "Concluído · a resposta será enviada em seguida",
+    delivered: "Concluído",
+    deliveryUncertain: "Terminou, mas não sei se a resposta chegou. Confira a conversa acima antes de pedir de novo.",
+    executionUncertain:
+        "Interrompido durante a execução: pode ter tido efeito e não será repetido. Confira o resultado antes de pedir de novo.",
+    delegationUncertain:
+        "Delegação interrompida: pode ter tido efeito e não será repetida. Confira antes de pedir de novo.",
+} as const;
+
+/** `47 s`, `1 min 12 s`. */
+export function duration(milliseconds: number): string {
+    const seconds = Math.max(0, Math.floor(milliseconds / 1000));
+    return seconds < 60 ? `${seconds} s` : `${Math.floor(seconds / 60)} min ${seconds % 60} s`;
+}
+
+function toolCount(tools: number): string {
+    return `${tools} ${tools === 1 ? "ferramenta" : "ferramentas"}`;
+}
+
+/**
+ * The status text for a durable receipt, read first from `messages` for turns and approvals alike: recovery may have
+ * finished a child and recorded its answer. Uncertainty always wins over a generic completion, and no text offers to
+ * send the request again. `final` is true only when the receipt cannot change any more; undefined leaves the status
+ * as it is (an approval that will resume, or no receipt).
+ */
+export function statusFor(
+    receipt: StatusReceipt | undefined,
+    stats?: TurnStats,
+): { text: string; final: boolean } | undefined {
+    if (!receipt) return;
+    const { answer, delivered } = receipt;
+    if (delivered === -3) return { text: statusTexts.deliveryUncertain, final: true };
+    if ((delivered === -2 || delivered === -4) && answer === null)
+        return {
+            text: receipt.kind === "approval" ? statusTexts.delegationUncertain : statusTexts.executionUncertain,
+            final: true,
+        };
+    if (delivered === 1) {
+        if (!stats) return { text: statusTexts.delivered, final: true };
+        if (answer === failedAnswer) return { text: `Falhou · ${duration(stats.elapsed)}`, final: true };
+        return {
+            text: [
+                statusTexts.delivered,
+                duration(stats.elapsed),
+                ...(stats.tools ? [toolCount(stats.tools)] : []),
+            ].join(" · "),
+            final: true,
+        };
+    }
+    if (answer !== null && delivered === 0) return { text: statusTexts.answered, final: false };
+    if (receipt.kind === "approval" && answer === null && delivered === 0 && receipt.delegation) {
+        const { state, refusal, phase } = receipt.delegation;
+        if ((state === "failed" && refusal === "execution_lost") || (state === "running" && phase !== "reserved"))
+            return { text: statusTexts.delegationUncertain, final: true };
+    }
+    return;
+}
+
+/** Strip anything but printable text from a backend field and cut it to `limit` code points. */
+function label(value: string, limit: number): string {
+    const clean = value.replaceAll(/[\p{C}\p{Z}]+/gu, " ").trim();
+    const points = [...clean];
+    return points.length > limit ? points.slice(0, limit - 1).join("") + "…" : clean;
+}
+
+/** One DM turn as the service sees it, from execution start to delivery. */
+export class TurnObserver {
+    private readonly board: StatusBoard;
+    public readonly eventId: string;
+    public readonly kind: "turn" | "approval";
+    private readonly started: number;
+    private stopped?: number;
+    private tools = 0;
+    private tool?: { name: string; path?: string };
+    private delegation?: { id: string; role: string; station: string; state: "running" | "done" | "failed" };
+    private awaiting = false;
+    private threshold?: ReturnType<typeof setTimeout>;
+    private interval?: ReturnType<typeof setInterval>;
+    /** The status message, once the homeserver accepted it. */
+    public statusEvent?: string;
+    public failed = false;
+    public lastText?: string;
+    private shown = false;
+    private ended = false;
+
+    public constructor(board: StatusBoard, eventId: string, kind: "turn" | "approval") {
+        this.board = board;
+        this.eventId = eventId;
+        this.kind = kind;
+        this.started = Date.now();
+        this.threshold = setTimeout(() => this.show(), statusThreshold);
+        this.threshold.unref?.();
+    }
+
+    /** First status now, then an edit at most every 10 s while the turn runs. */
+    private show(): void {
+        if (this.shown || this.stopped !== undefined) return;
+        this.shown = true;
+        clearTimeout(this.threshold);
+        this.board.publish(this);
+        this.interval = setInterval(() => this.board.publish(this), statusInterval);
+        this.interval.unref?.();
+    }
+
+    /** A tool call started; only names from the fixed list are recorded. */
+    public toolStarted(name: string): void {
+        if (!knownTools.has(name) || this.stopped !== undefined) return;
+        this.tools += 1;
+        this.tool = { name };
+        this.show();
+    }
+
+    /** The current file tool succeeded with this file, whose path the machine checked against the request. */
+    public toolResult(path: string): void {
+        if (this.tool && this.stopped === undefined) this.tool.path = label(path, 40);
+    }
+
+    public delegationState(id: string, role: string, station: string, state: "running" | "done" | "failed"): void {
+        if (this.stopped !== undefined) return;
+        this.delegation = { id, role: label(role, 32), station: label(station, 32), state };
+        this.show();
+    }
+
+    public awaitingOwner(): void {
+        if (this.stopped === undefined) this.awaiting = true;
+    }
+
+    /** Text while the turn runs. */
+    public text(): string {
+        const parts = [`Trabalhando · ${duration(Date.now() - this.started)}`];
+        if (this.tool) parts.push(`ferramenta: ${this.tool.name}${this.tool.path ? ` (${this.tool.path})` : ""}`);
+        if (this.delegation) {
+            const state = { running: "em execução", done: "concluída", failed: "falhou" }[this.delegation.state];
+            parts.push(
+                `delegação ${this.delegation.id}: ${this.delegation.role}, estação ${this.delegation.station}, ${state}`,
+            );
+        }
+        if (this.awaiting) parts.push("aguardando sua aprovação (veja o aviso da delegação)");
+        if (this.tools) parts.push(toolCount(this.tools));
+        return parts.join(" · ");
+    }
+
+    /** Execution ended (answer recorded or not): no more running edits. */
+    public stop(): void {
+        if (this.stopped !== undefined) return;
+        this.stopped = Date.now();
+        clearTimeout(this.threshold);
+        clearInterval(this.interval);
+    }
+
+    /** The turn left the queue: settle the status from its durable receipt, without delaying anything. */
+    public end(): void {
+        this.stop();
+        if (this.ended) return;
+        this.ended = true;
+        this.board.settle(this.eventId, this);
+    }
+
+    public stats(): TurnStats {
+        return { elapsed: (this.stopped ?? Date.now()) - this.started, tools: this.tools };
+    }
+}
+
+/**
+ * The DM status of one agent: a single queue for its first message, edits, final texts and startup reconciliation.
+ * Nothing here takes part in the turn fences, and no caller waits for it.
+ */
+export class StatusBoard {
+    private chain: Promise<void> = Promise.resolve();
+    private readonly agentId: string;
+    private readonly store: Pick<
+        AgentStore,
+        "statusReceipt" | "turnStatus" | "workingStatuses" | "statusSent" | "reserveStatusEdit" | "statusFinal"
+    >;
+    private readonly sink: StatusSink;
+
+    public constructor(agentId: string, store: StatusBoard["store"], sink: StatusSink) {
+        this.agentId = agentId;
+        this.store = store;
+        this.sink = sink;
+    }
+
+    private enqueue(work: () => Promise<void>): void {
+        this.chain = this.chain.then(work).catch(() => undefined);
+    }
+
+    /** Settles once every operation queued so far has run. */
+    public idle(): Promise<void> {
+        return this.chain;
+    }
+
+    public begin(eventId: string, kind: "turn" | "approval"): TurnObserver {
+        return new TurnObserver(this, eventId, kind);
+    }
+
+    private transaction(eventId: string, seq?: number): string {
+        return createHash("sha256")
+            .update(`status:${this.agentId}:${eventId}${seq === undefined ? "" : `:${seq}`}`)
+            .digest("hex");
+    }
+
+    /** Audience before encrypting and again between encrypting and the PUT, as for the answers. */
+    private async put(eventId: string, content: Record<string, unknown>, seq?: number): Promise<string | undefined> {
+        if (!(await this.sink.audience())) throw new Error("private_audience_changed");
+        const encrypted = await this.sink.encrypt(content);
+        if (!(await this.sink.audience())) throw new Error("private_audience_changed");
+        return this.sink.send(this.transaction(eventId, seq), encrypted);
+    }
+
+    private async edit(eventId: string, statusEvent: string, text: string): Promise<void> {
+        const seq = this.store.reserveStatusEdit(this.agentId, eventId);
+        await this.put(
+            eventId,
+            {
+                "msgtype": "m.notice",
+                "body": `* ${text}`,
+                "m.mentions": {},
+                "m.new_content": { "msgtype": "m.notice", "body": text, "m.mentions": {} },
+                "m.relates_to": { rel_type: "m.replace", event_id: statusEvent },
+            },
+            seq,
+        );
+    }
+
+    /** Send the first status or edit it with the current text, unless unchanged or a send already failed. */
+    public publish(turn: TurnObserver): void {
+        this.enqueue(async () => {
+            if (turn.failed) return;
+            const text = turn.text();
+            if (text === turn.lastText) return;
+            try {
+                if (!turn.statusEvent) {
+                    const event = await this.put(turn.eventId, {
+                        "msgtype": "m.notice",
+                        "body": text,
+                        "m.mentions": {},
+                        "m.relates_to": { "m.in_reply_to": { event_id: turn.eventId } },
+                    });
+                    if (typeof event !== "string") throw new Error("status_event_unknown");
+                    // Recorded after the PUT: a crash in between leaves the status as it is.
+                    this.store.statusSent(this.agentId, turn.eventId, turn.kind, event);
+                    turn.statusEvent = event;
+                } else await this.edit(turn.eventId, turn.statusEvent, text);
+                turn.lastText = text;
+            } catch {
+                turn.failed = true;
+            }
+        });
+    }
+
+    /**
+     * Edit a recorded status from the durable receipt of its turn. The final state is written only after the edit
+     * that shows a receipt that cannot change any more.
+     */
+    public settle(eventId: string, turn?: TurnObserver): void {
+        this.enqueue(() => this.settleNow(eventId, turn));
+    }
+
+    private async settleNow(eventId: string, turn?: TurnObserver): Promise<void> {
+        if (turn?.failed) return;
+        const row = this.store.turnStatus(this.agentId, eventId);
+        if (!row || row.state !== "working") return;
+        const next = statusFor(this.store.statusReceipt(this.agentId, eventId, row.kind), turn?.stats());
+        if (!next || next.text === turn?.lastText) {
+            if (next?.final) this.store.statusFinal(this.agentId, eventId);
+            return;
+        }
+        await this.edit(eventId, row.status_event_id, next.text);
+        if (turn) turn.lastText = next.text;
+        if (next.final) this.store.statusFinal(this.agentId, eventId);
+    }
+
+    /** At startup, after turn and child recovery: settle every status left working, each on its own. */
+    public reconcile(): void {
+        this.enqueue(async () => {
+            for (const row of this.store.workingStatuses(this.agentId))
+                await this.settleNow(row.event_id).catch(() => undefined);
+        });
     }
 }
 
