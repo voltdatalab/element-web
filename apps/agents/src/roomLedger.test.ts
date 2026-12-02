@@ -520,7 +520,7 @@ void test("ledger shadow: a failing schema disables the shadow without throwing"
     shadow.observe("agent", { next_batch: "x" }, () => null);
     shadow.received("agent", ROOM, { event_id: "$x", sender: P, content: {} });
     shadow.tick();
-    assert.deepEqual(logs.mock.calls[0]?.arguments, ["Room ledger operation failed", "schema"]);
+    assert.deepEqual(logs.mock.calls[0]?.arguments, ["room_ledger_error", "schema"]);
     assert.equal(logs.mock.callCount(), 1);
 });
 
@@ -587,7 +587,7 @@ void test("ledger report: the schema state is explicit when the first migration 
     const logs = t.mock.method(console, "error", () => {});
     const shadow = new RoomLedger(store.database, { serverName: "test" });
     shadow.observe("agent", { next_batch: "x" }, () => null);
-    assert.deepEqual(logs.mock.calls[0]?.arguments, ["Room ledger operation failed", "schema"]);
+    assert.deepEqual(logs.mock.calls[0]?.arguments, ["room_ledger_error", "schema"]);
     const report = ledgerReport(dir);
     assert.equal(report.schema.state, "falhou");
     assert.match(report.schema.error ?? "", /no such column/u);
@@ -667,6 +667,33 @@ void test("ledger P2: per-decision counts use the epoch index, not the room's hi
     );
 });
 
+void test("ledger report: one read transaction, so a tick between two queries cannot show 100% coverage", (t) => {
+    const f = fixture(t);
+    chronicled(f);
+    f.sync(f.B, [f.ev("$seen", P)]);
+    f.sync(f.A, [f.ev("$seen", P)]);
+    f.sync(f.B, [f.ev("$stuck", P)]);
+    f.clock.mono += 601_000;
+    f.sync(f.A, []); // A keeps renewing: the room stays in normal traffic
+    let ticks = 0;
+    const report = ledgerReport(f.dir, f.clock.wall + 1_000, () => {
+        // The service expires the stuck sighting while the report is between its counter and pending reads.
+        f.ledger.tick();
+        ticks++;
+    });
+    assert.equal(ticks, 1);
+    assert.equal(f.counter("seen_expired"), 1);
+    // Same snapshot: the sighting is still pending and not yet expired, so coverage stays below 1.
+    assert.deepEqual(
+        [report.contexts.normal.covered, report.contexts.normal.expired, report.contexts.normal.pending],
+        [1, 0, 1],
+    );
+    assert.equal(report.contexts.normal.coverage, 0.5);
+    const after = ledgerReport(f.dir, f.clock.wall + 1_000);
+    assert.deepEqual([after.contexts.normal.expired, after.contexts.normal.pending], [1, 0]);
+    assert.equal(after.contexts.normal.coverage, 0.5);
+});
+
 void test("ledger report: positions made during a pause count under its cause, also in a replayed resume", (t) => {
     const f = fixture(t, { grantC: true });
     for (const agent of [f.A, f.B, f.C]) f.ledger.completed(agent.id);
@@ -691,6 +718,45 @@ void test("ledger report: positions made during a pause count under its cause, a
     assert.deepEqual(ledgerReport(f.dir, f.clock.wall + 1_000).contexts.normal.latency, {});
 });
 
+void test("ledger errors: a failed counter write is retained, shown by the report, and persisted later", (t) => {
+    const f = fixture(t);
+    chronicled(f);
+    const logs = t.mock.method(console, "error", () => {});
+    // Another writer holds the database: every ledger write fails, the counter included.
+    const blocker = new DatabaseSync(path.join(f.dir, "agents.sqlite"));
+    blocker.exec("BEGIN IMMEDIATE");
+    f.sync(f.A, [f.ev("$blocked", P)]);
+    assert.deepEqual(logs.mock.calls[0]?.arguments, ["room_ledger_error", "observe"]);
+    let report = ledgerReport(f.dir, f.clock.wall);
+    assert.equal(report.counters.ledger_errors, undefined);
+    assert.deepEqual(report.retained_errors?.counters, { ledger_errors: 1 });
+    assert.ok(report.retained_errors?.since);
+    // Writes come back: the next write transaction persists the retained count and clears the marker.
+    blocker.exec("COMMIT");
+    blocker.close();
+    f.ledger.tick();
+    report = ledgerReport(f.dir, f.clock.wall);
+    assert.equal(report.counters.ledger_errors, 1);
+    assert.equal(report.retained_errors, null);
+});
+
+void test("ledger report: an incompatible or failed schema returns only the recorded diagnosis", (t) => {
+    const f = fixture(t);
+    chronicled(f);
+    // A later migration rolled back a column the report reads.
+    f.store.database.exec("ALTER TABLE room_chronicle DROP COLUMN lease_until_wall");
+    let report = ledgerReport(f.dir);
+    assert.deepEqual([report.schema.state, report.schema.error], ["falhou", "schema_incompatible"]);
+    assert.equal(report.rooms.chronicled, 0);
+    // A recorded failure is shown as recorded, without reading metrics.
+    f.store.database
+        .prepare("UPDATE room_ledger_status SET state='falhou',error='no such column: x' WHERE name='schema'")
+        .run();
+    report = ledgerReport(f.dir);
+    assert.deepEqual([report.schema.state, report.schema.error], ["falhou", "no such column: x"]);
+    assert.deepEqual(report.counters, {});
+});
+
 void test("ledger P2: agents-off wins over a null-cursor replay; the forced resume's replay reuses the new pause", async (t) => {
     const f = fixture(t);
     chronicled(f);
@@ -711,6 +777,24 @@ void test("ledger P2: agents-off wins over a null-cursor replay; the forced resu
     f.sync(f.B, [f.ev("$c", botOf(f.C))], { prev: null });
     assert.equal(f.chronicle().current_epoch, forced);
     assert.equal(f.counter("resumes_replayed"), 1);
+});
+
+void test("ledger cost: DMs, events the current flow did not admit and idle observers open no write transaction", (t) => {
+    const f = fixture(t);
+    chronicled(f);
+    const exec = t.mock.method(f.store.database, "exec");
+    const begins = () => exec.mock.calls.filter((call) => String(call.arguments[0]).startsWith("BEGIN")).length;
+    f.ledger.received(f.A.id, "!dm:test", { event_id: "$dm", sender: P, content: {} });
+    f.ledger.received(f.A.id, ROOM, { event_id: "$not-admitted", sender: botOf(f.C), content: {} });
+    f.sync(f.B, []);
+    f.ledger.observe(f.C.id, { next_batch: "c1" } as SharingSync, () => null);
+    f.ledger.tick();
+    assert.equal(begins(), 0);
+    // A turn that still has something to record does pay for its transaction.
+    f.deliver(f.A, "$turn", P);
+    assert.equal(begins(), 1);
+    f.deliver(f.A, "$turn", P);
+    assert.equal(begins(), 1);
 });
 
 /** A real client, so `processSync` runs through both of its paths; decryption is simulated by the emitter. */
@@ -814,7 +898,7 @@ async function syncPaths(t: TestContext, factory: boolean) {
         { ...store.database.prepare("SELECT value FROM room_ledger_counters WHERE name='ledger_errors'").get() },
         { value: 1 },
     );
-    assert.ok(logs.mock.calls.some((call) => call.arguments[0] === "Room ledger operation failed"));
+    assert.ok(logs.mock.calls.some((call) => call.arguments[0] === "room_ledger_error"));
 }
 
 void test("ledger failure in the void sync path (no factory): sync, DM and room admission continue", (t) =>

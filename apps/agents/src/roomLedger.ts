@@ -6,6 +6,7 @@ Please see LICENSE in the repository root for full details.
 */
 
 import { randomUUID } from "node:crypto";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
@@ -26,6 +27,10 @@ const WAIT_MS = 600_000;
 const EPOCH_TURNS = 6;
 const WINDOW_TURNS = 12;
 const WINDOW_MS = 3_600_000;
+/** Fixed, grep-able log token: the 7-day criterion also requires zero occurrences of it in the service log. */
+export const LEDGER_ERROR_LOG = "room_ledger_error";
+/** Errors the service could not persist yet, next to `agents.sqlite`; removed once the counters are written. */
+export const RETAINED_ERRORS_FILE = "room-ledger-retained.json";
 const LATENCY_BUCKETS: [number, string][] = [
     [5_000, "latency_le_5s"],
     [30_000, "latency_le_30s"],
@@ -197,6 +202,9 @@ export class RoomLedger {
     private readonly started: number;
     private readonly liveness = new Map<string, number>();
     private readonly statements = new Map<string, StatementSync>();
+    /** Error counters kept in memory until a write transaction persists them. */
+    private readonly retained = new Map<string, number>();
+    private retainedSince: number | null = null;
     private enabled = true;
 
     public constructor(db: DatabaseSync, options: RoomLedgerOptions) {
@@ -219,6 +227,8 @@ export class RoomLedger {
     public observe(agentId: string, batch: SharingSync, previousToken: () => unknown): void {
         if (!this.enabled) return;
         try {
+            // Reads first: a bot with no active grant, or an observer with nothing in its rooms, pays no COMMIT.
+            if (!this.observeNeedsWrite(agentId, batch)) return;
             const previous = previousToken();
             this.transaction(() => this.observeBatch(agentId, batch, typeof previous === "string" ? previous : null));
         } catch {
@@ -235,6 +245,8 @@ export class RoomLedger {
     public received(agentId: string, roomId: string, event: SharedMessage): void {
         if (!this.enabled || typeof event.event_id !== "string") return;
         try {
+            // Reads first: a DM, an event the current flow did not admit, or a decided turn pays no COMMIT.
+            if (!this.receivedNeedsWrite(agentId, roomId, event.event_id)) return;
             this.transaction(() => {
                 const turn = this.sql(
                     "SELECT sender,revision,sender_kind FROM room_turns WHERE agent_id=? AND event_id=? AND room_id=?",
@@ -288,22 +300,66 @@ export class RoomLedger {
             const waiting = this.sql(
                 "SELECT agent_id,event_id FROM room_agent_receipts WHERE state='waiting' ORDER BY rowid",
             ).all() as { agent_id: string; event_id: string }[];
-            for (const receipt of waiting) this.transaction(() => this.decide(receipt.agent_id, receipt.event_id));
-            this.transaction(() => {
-                const expired = this.sql(
-                    "SELECT room_id,event_id FROM room_ledger_seen WHERE process_id<>? OR seen_mono<?",
-                ).all(this.processId, this.monotonic() - WAIT_MS) as { room_id: string; event_id: string }[];
-                for (const seen of expired) {
-                    this.sql("DELETE FROM room_ledger_seen WHERE room_id=? AND event_id=?").run(
-                        seen.room_id,
-                        seen.event_id,
-                    );
-                    this.count("seen_expired", this.contextOf(seen.room_id));
-                }
-            });
+            for (const receipt of waiting)
+                if (this.decidable(receipt.agent_id, receipt.event_id))
+                    this.transaction(() => this.decide(receipt.agent_id, receipt.event_id));
+            const expired = this.sql(
+                "SELECT room_id,event_id FROM room_ledger_seen WHERE process_id<>? OR seen_mono<?",
+            ).all(this.processId, this.monotonic() - WAIT_MS) as { room_id: string; event_id: string }[];
+            // Also the moment to persist errors retained while writes were failing.
+            if (expired.length || this.retained.size)
+                this.transaction(() => {
+                    for (const seen of expired) {
+                        this.sql("DELETE FROM room_ledger_seen WHERE room_id=? AND event_id=?").run(
+                            seen.room_id,
+                            seen.event_id,
+                        );
+                        this.count("seen_expired", this.contextOf(seen.room_id));
+                    }
+                });
         } catch {
             this.failed("tick");
         }
+    }
+
+    private observeNeedsWrite(agentId: string, batch: SharingSync): boolean {
+        if (this.retained.size) return true;
+        const now = this.monotonic();
+        const grants = this.sql("SELECT room_id,revision FROM room_grants WHERE agent_id=? AND state='active'").all(
+            agentId,
+        ) as { room_id: string; revision: number }[];
+        return grants.some(
+            (grant) =>
+                (batch.rooms?.join?.[grant.room_id]?.timeline?.events?.length ?? 0) > 0 ||
+                this.role(agentId, grant, this.chronicle(grant.room_id), now) !== "observer",
+        );
+    }
+
+    private receivedNeedsWrite(agentId: string, roomId: string, eventId: string): boolean {
+        if (this.retained.size) return true;
+        const turn = this.sql(
+            "SELECT sender,sender_kind FROM room_turns WHERE agent_id=? AND event_id=? AND room_id=?",
+        ).get(agentId, eventId, roomId) as { sender: string; sender_kind: string | null } | undefined;
+        if (!turn) return false;
+        if (turn.sender_kind === null) return true;
+        if (!this.isAgent(turn.sender)) return false;
+        return (
+            !this.sql("SELECT 1 FROM room_agent_receipts WHERE agent_id=? AND event_id=?").get(agentId, eventId) ||
+            this.decidable(agentId, eventId)
+        );
+    }
+
+    /** A waiting receipt changes only once positioned or past its deadline. */
+    private decidable(agentId: string, eventId: string): boolean {
+        const receipt = this.sql(
+            "SELECT room_id,state,process_id,received_mono FROM room_agent_receipts WHERE agent_id=? AND event_id=?",
+        ).get(agentId, eventId) as Pick<Receipt, "room_id" | "state" | "process_id" | "received_mono"> | undefined;
+        if (!receipt || receipt.state !== "waiting") return false;
+        return (
+            receipt.process_id !== this.processId ||
+            this.monotonic() - receipt.received_mono > WAIT_MS ||
+            !!this.sql("SELECT 1 FROM room_ledger WHERE room_id=? AND event_id=?").get(receipt.room_id, eventId)
+        );
     }
 
     private observeBatch(agentId: string, batch: SharingSync, previous: string | null): void {
@@ -658,10 +714,10 @@ export class RoomLedger {
     }
 
     /** Context-bound counters are stored as `name:context`; global ones without a suffix. */
-    private count(name: string, context?: LedgerContext): void {
-        this.sql("INSERT INTO room_ledger_counters VALUES (?,1) ON CONFLICT(name) DO UPDATE SET value=value+1").run(
-            context ? `${name}:${context}` : name,
-        );
+    private count(name: string, context?: LedgerContext, value = 1): void {
+        this.sql(
+            "INSERT INTO room_ledger_counters VALUES (?,?) ON CONFLICT(name) DO UPDATE SET value=value+excluded.value",
+        ).run(context ? `${name}:${context}` : name, value);
     }
 
     /** Prepared once per connection: the cost per batch must not include compiling the same SQL again. */
@@ -674,25 +730,59 @@ export class RoomLedger {
         return statement;
     }
 
+    /** Every write transaction also persists retained error counters, which are cleared only after COMMIT. */
     private transaction(work: () => void): void {
         this.db.exec("BEGIN IMMEDIATE");
         try {
             work();
+            for (const [name, value] of this.retained) this.count(name, undefined, value);
             this.db.exec("COMMIT");
         } catch (error) {
             this.db.exec("ROLLBACK");
             throw error;
         }
+        if (this.retained.size) {
+            this.retained.clear();
+            this.retainedSince = null;
+            this.sidecar();
+        }
     }
 
-    /** A fixed label, never IDs or text. The counter is a separate write that may fail too. */
+    /**
+     * A fixed log token and label, never IDs or text. The counter stays in memory until a write succeeds; while it
+     * cannot be written, a file next to the database tells the report that errors are retained.
+     */
     private failed(label: string, counter = "ledger_errors"): void {
-        console.error("Room ledger operation failed", label);
+        console.error(LEDGER_ERROR_LOG, label);
+        this.retained.set(counter, (this.retained.get(counter) ?? 0) + 1);
+        this.retainedSince ??= this.wall();
         try {
             if (this.db.isTransaction) this.db.exec("ROLLBACK");
-            this.count(counter);
+            if (!this.enabled) throw new Error("schema_unavailable");
+            this.transaction(() => {});
         } catch {
-            // The shadow never interrupts the service.
+            this.sidecar();
+        }
+    }
+
+    /** Write or remove the retained-errors file; the shadow never interrupts the service. */
+    private sidecar(): void {
+        try {
+            const location = this.db.location();
+            if (!location) return;
+            const file = path.join(path.dirname(location), RETAINED_ERRORS_FILE);
+            if (!this.retained.size) rmSync(file, { force: true });
+            else
+                writeFileSync(
+                    file,
+                    JSON.stringify({
+                        counters: Object.fromEntries(this.retained),
+                        since: new Date(this.retainedSince ?? this.wall()).toISOString(),
+                    }),
+                    { mode: 0o600 },
+                );
+        } catch {
+            // The fixed log line remains the record of last resort.
         }
     }
 }
@@ -727,15 +817,60 @@ export interface LedgerReport {
         oldest_waiting_s: number | null;
     };
     counters: Record<string, number>;
+    /** Errors the service logged but could not yet write to `agents.sqlite`; null when none are retained. */
+    retained_errors: { counters: Record<string, number>; since: string } | null;
+}
+
+/** Columns the report reads; a schema without them (for example, a migration rolled back) is diagnosed only. */
+const REPORT_COLUMNS: Record<string, string[]> = {
+    room_chronicle: ["room_id", "agent_id", "revision", "current_epoch", "lease_until_wall"],
+    room_epochs: ["room_id", "epoch_seq", "kind", "cause"],
+    room_grants: ["agent_id", "room_id", "revision", "state"],
+    room_ledger_counters: ["name", "value"],
+    room_agent_receipts: ["state", "reason", "context", "received_wall"],
+    room_ledger_seen: ["room_id", "seen_wall"],
+};
+
+function retainedErrors(folder: string): LedgerReport["retained_errors"] {
+    try {
+        const parsed = JSON.parse(readFileSync(path.join(folder, RETAINED_ERRORS_FILE), "utf8")) as {
+            counters?: unknown;
+            since?: unknown;
+        };
+        const counters = Object.fromEntries(
+            Object.entries(parsed.counters ?? {}).filter(
+                (entry): entry is [string, number] => /^[a-z_]+$/u.test(entry[0]) && typeof entry[1] === "number",
+            ),
+        );
+        return { counters, since: typeof parsed.since === "string" ? parsed.since.slice(0, 32) : "" };
+    } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+        return { counters: {}, since: "" };
+    }
 }
 
 /**
- * Shadow metrics, counts only: no room, event or user IDs and no text. A room's context is read offline from the
- * wall-clock lease, the grant and the current epoch; the 7-day criterion reads `contexts.normal`.
+ * Shadow metrics, counts only: no room, event or user IDs and no text. Every query runs in one read transaction,
+ * so a concurrent `tick` cannot move an observation between two of them. A room's context is read offline from the
+ * wall-clock lease, the grant and the current epoch; the 7-day criterion reads `contexts.normal`. `probe` runs
+ * between two reads, for tests only.
  */
-export function ledgerReport(folder: string, now: number = Date.now()): LedgerReport {
+export function ledgerReport(folder: string, now: number = Date.now(), probe?: () => void): LedgerReport {
     const db = new DatabaseSync(path.join(folder, "agents.sqlite"), { readOnly: true });
     try {
+        db.exec("BEGIN");
+        try {
+            return readReport(db, folder, now, probe);
+        } finally {
+            db.exec("COMMIT");
+        }
+    } finally {
+        db.close();
+    }
+}
+
+function readReport(db: DatabaseSync, folder: string, now: number, probe?: () => void): LedgerReport {
+    {
         const table = (name: string): boolean =>
             !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
         const empty = (): ContextReport => ({
@@ -754,6 +889,7 @@ export function ledgerReport(folder: string, now: number = Date.now()): LedgerRe
             contexts: { normal: empty(), retomada: empty(), troca: empty() },
             pending: { sightings: 0, oldest_sighting_s: null, waiting_receipts: 0, oldest_waiting_s: null },
             counters: {},
+            retained_errors: retainedErrors(folder),
         };
         if (table("room_ledger_status")) {
             const status = db
@@ -766,8 +902,14 @@ export function ledgerReport(folder: string, now: number = Date.now()): LedgerRe
                     at: new Date(status.at_wall).toISOString(),
                 };
         }
-        // A later failed migration keeps the metrics already recorded; the schema state says it failed.
-        if (!table("room_chronicle")) return report;
+        if (report.schema.state !== "ok") return report;
+        const missing = Object.entries(REPORT_COLUMNS).some(([from, columns]) =>
+            columns.some((name) => !db.prepare(`SELECT 1 FROM pragma_table_info('${from}') WHERE name=?`).get(name)),
+        );
+        if (missing) {
+            report.schema = { ...report.schema, state: "falhou", error: report.schema.error ?? "schema_incompatible" };
+            return report;
+        }
         // Room context, as the service would see it now.
         const contextOf = new Map<string, LedgerContext>();
         for (const room of db
@@ -816,6 +958,7 @@ export function ledgerReport(folder: string, now: number = Date.now()): LedgerRe
             else if (base === "window_person") target.window_person = value;
             else report.counters[name] = value;
         }
+        probe?.();
         for (const { context, label, total } of db
             .prepare(
                 `SELECT coalesce(context,'troca') AS context,
@@ -845,8 +988,6 @@ export function ledgerReport(folder: string, now: number = Date.now()): LedgerRe
             entry.coverage = total ? entry.covered / total : null;
         }
         return report;
-    } finally {
-        db.close();
     }
 }
 
