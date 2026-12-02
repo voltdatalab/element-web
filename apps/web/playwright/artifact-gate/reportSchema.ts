@@ -308,8 +308,8 @@ const test = object({
 const spec = object({
     title: string(),
     ok: boolean,
-    // The words after an `@` in the title, and the gate's titles have none.
-    tags: exact([]),
+    // The words after an `@` in the title (`CSS @import` has one); coherence checks that they are.
+    tags: array(string()),
     tests: array(test),
     id: string(),
     file: exact(SPEC_FILE),
