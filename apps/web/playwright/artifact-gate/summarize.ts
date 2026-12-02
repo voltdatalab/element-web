@@ -38,7 +38,11 @@ const expected: ExpectedCase[] = [
 const reportPath = process.argv[2];
 const judgement = judge(JSON.parse(fs.readFileSync(reportPath, "utf8")) as Report, expected);
 
-const signals: string[] = [];
+const arrivals: string[] = [];
+const ARRIVALS: Record<string, string> = {
+    "arrival before-pointer": "antes do primeiro evento de ponteiro",
+    "arrival after-pointer": "depois do primeiro evento de ponteiro",
+};
 const lines = [`| Caso | ${BROWSERS.join(" | ")} |`, `| --- | ${BROWSERS.map(() => "---").join(" | ")} |`];
 const details: string[] = [];
 for (const { id } of expected) {
@@ -47,10 +51,8 @@ for (const { id } of expected) {
     lines.push(`| ${title} | ${BROWSERS.map((browser) => LABELS[row.get(browser)!.verdict]).join(" | ")} |`);
     for (const browser of BROWSERS) {
         const cell = row.get(browser)!;
-        if (cell.verdict === "passed" && cell.detail.startsWith("signal at")) {
-            signals.push(
-                `- \`${id}\` em ${browser}: ${cell.detail.replace("signal at load", "no carregamento").replace("signal at gesture", "depois do gesto")}`,
-            );
+        if (cell.verdict === "passed" && ARRIVALS[cell.detail]) {
+            arrivals.push(`- \`${id}\` em ${browser}: ${ARRIVALS[cell.detail]}`);
         }
         if (cell.verdict !== "passed") {
             details.push(
@@ -75,9 +77,10 @@ const summary = [
     "",
     ...details,
     "",
-    "Quando a isca do controle ouviu, nos casos com gesto:",
+    "Ordem de chegada do sinal do controle (no canal que ele exige) em relação ao primeiro evento de ponteiro, nos " +
+        "casos com gesto. É ordem, não causa: uma consulta iniciada no carregamento pode chegar depois do ponteiro.",
     "",
-    ...signals,
+    ...arrivals,
     "",
 ].join("\n");
 

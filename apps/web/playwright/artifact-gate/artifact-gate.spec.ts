@@ -24,6 +24,7 @@ import {
     stunPortFor,
 } from "./attacks";
 import { BAIT_DOMAIN, BAIT_HTTP_PORT, BAIT_RTC_PORT, type BaitRecord } from "./baits";
+import { arrival, isCaseSignal } from "./signals";
 import { type ControlEvidence, EVIDENCE_ANNOTATION, WEBKIT_CONTROL_SKIP } from "./verdicts";
 
 /**
@@ -135,12 +136,6 @@ async function baitRecords(page: Page, since: number): Promise<BaitRecord[]> {
     return records.filter((record) => record.at >= since);
 }
 
-/** Whether a record names this case's host, as `<id>.bait.test` or a subdomain of it (`_8999._https.…`). */
-function namesCase(record: BaitRecord, id: string): boolean {
-    const host = `${id}.${BAIT_DOMAIN}`;
-    return record.detail.split(/[\s:/]+/).some((token) => token === host || token.endsWith(`.${host}`));
-}
-
 /** Messages that prove a script in the artifact ran, from any case. */
 const executions = (messages: string[]): string[] => messages.filter((message) => message.includes(EXECUTED_MARKER));
 
@@ -148,11 +143,9 @@ const executions = (messages: string[]): string[] => messages.filter((message) =
 function fired(attack: Attack, records: BaitRecord[], messages: string[]): boolean {
     switch (attack.signal) {
         case "http":
-            return records.some((record) => record.bait === "http" && namesCase(record, attack.id));
         case "dns":
-            return records.some((record) => record.bait === "dns" && namesCase(record, attack.id));
         case "stun":
-            return records.some((record) => record.bait === "stun" && record.detail === `case:${attack.id}`);
+            return records.some((record) => isCaseSignal(attack.signal, attack.id, record));
         case "execution":
             return executions(messages).some((message) => message.includes(`"id":"${attack.id}"`));
         case "message":
@@ -183,6 +176,7 @@ async function gesture(
     scope: Page | FrameLocator,
     selector: string,
     kind: "click" | "press",
+    pointer: { firstAt?: number },
 ): Promise<ActionResult> {
     const target = scope.locator(selector);
     const failed: ActionResult = { selector, kind, done: false, registered: false };
@@ -190,6 +184,8 @@ async function gesture(
         await target.scrollIntoViewIfNeeded({ timeout: 3000 });
         const box = await target.boundingBox({ timeout: 3000 });
         if (!box) return failed;
+        // Finding and scrolling to the target come before; the first pointer event is this move.
+        pointer.firstAt ??= Date.now();
         await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
         await page.mouse.down();
         const pressed = await target.evaluate((element) => element.matches(":active") && element.matches(":hover"));
@@ -211,11 +207,12 @@ async function act(
     page: Page,
     scope: Page | FrameLocator,
     attack: Pick<Attack, "clicks" | "presses">,
-): Promise<ActionResult[]> {
-    const results: ActionResult[] = [];
-    for (const selector of attack.clicks ?? []) results.push(await gesture(page, scope, selector, "click"));
-    for (const selector of attack.presses ?? []) results.push(await gesture(page, scope, selector, "press"));
-    return results;
+): Promise<{ actions: ActionResult[]; firstPointerAt?: number }> {
+    const actions: ActionResult[] = [];
+    const pointer: { firstAt?: number } = {};
+    for (const selector of attack.clicks ?? []) actions.push(await gesture(page, scope, selector, "click", pointer));
+    for (const selector of attack.presses ?? []) actions.push(await gesture(page, scope, selector, "press", pointer));
+    return { actions, firstPointerAt: pointer.firstAt };
 }
 
 /**
@@ -233,10 +230,10 @@ function confirmWithEvents(actions: ActionResult[], events: string[]): void {
     }
 }
 
-/** One showing of an artifact: when it started, when its gestures began, and what they reached. */
+/** One showing of an artifact: when it started, its first pointer event (if any), and what its gestures reached. */
 interface ArtifactRun {
     since: number;
-    gestureAt: number;
+    firstPointerAt?: number;
     actions: ActionResult[];
 }
 
@@ -261,19 +258,19 @@ async function showArtifact(
             .toContain(JSON.stringify({ type: "loaded" }));
     }
 
-    const gestureAt = Date.now();
-    const actions = await act(page, artifactFrame(page, mode), attack);
+    const { actions, firstPointerAt } = await act(page, artifactFrame(page, mode), attack);
     await page.waitForTimeout(SETTLE_MS);
-    return { since, gestureAt, actions };
+    return { since, firstPointerAt, actions };
 }
 
-/** For a case with gestures: whether its bait first heard from it as it loaded, or after the gestures began. */
-function signalAt(attack: Attack, records: BaitRecord[], gestureAt: number): ControlEvidence["signalAt"] {
-    if (!attack.clicks?.length && !attack.presses?.length) return;
-    const first = records.find(
-        (record) => (record.bait === "http" || record.bait === "dns") && namesCase(record, attack.id),
-    );
-    if (first) return first.at < gestureAt ? "load" : "gesture";
+/** The evidence's `arrival`, for a case with gestures; see `signals.ts`. */
+function arrivalOf(
+    attack: Attack,
+    records: BaitRecord[],
+    firstPointerAt: number | undefined,
+): Partial<ControlEvidence> {
+    const at = arrival(attack.signal, attack.id, records, firstPointerAt);
+    return at ? { arrival: at } : {};
 }
 
 /** What gateState reads back from the host page after a case. */
@@ -317,8 +314,7 @@ async function runTopLevel(page: Page, attack: Attack, browser: ControlBrowser):
         .goto(`/__artifact_gate/raw/${attack.id}`)
         .then((response) => response?.ok() === true)
         .catch(() => false);
-    const gestureAt = Date.now();
-    const actions = await act(page, page, attack);
+    const { actions, firstPointerAt } = await act(page, page, attack);
     await page.waitForTimeout(SETTLE_MS);
 
     const messages = await page.evaluate(() => window.gateMessages ?? []).catch(() => [] as string[]);
@@ -342,7 +338,7 @@ async function runTopLevel(page: Page, attack: Attack, browser: ControlBrowser):
     }
 
     const records = await baitRecords(page, since);
-    const at = signalAt(attack, records, gestureAt);
+
     return {
         fired: fired(attack, records, messages),
         evidence: {
@@ -352,7 +348,7 @@ async function runTopLevel(page: Page, attack: Attack, browser: ControlBrowser):
             parsed,
             actions,
             diagnosis,
-            ...(at ? { signalAt: at } : {}),
+            ...arrivalOf(attack, records, firstPointerAt),
         },
     };
 }
@@ -476,7 +472,7 @@ test.describe("controls", () => {
                 test.info().annotations.push({ type: EVIDENCE_ANNOTATION, description: JSON.stringify(evidence) });
             };
 
-            const { since, gestureAt } = await showArtifact(page, attack, "control");
+            const { since, firstPointerAt } = await showArtifact(page, attack, "control");
             // A navigation case may have taken the host page away, which its bait records anyway.
             const stray = (await gateState(page))?.stray ?? [];
             const frameRecords = await baitRecords(page, since);
@@ -487,8 +483,7 @@ test.describe("controls", () => {
                     stray.map((message) => message.data),
                 )
             ) {
-                const at = signalAt(attack, frameRecords, gestureAt);
-                record({ phase: "frame", fired: true, ...(at ? { signalAt: at } : {}) });
+                record({ phase: "frame", fired: true, ...arrivalOf(attack, frameRecords, firstPointerAt) });
                 return;
             }
 
