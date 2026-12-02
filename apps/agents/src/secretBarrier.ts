@@ -6,7 +6,8 @@ Please see LICENSE in the repository root for full details.
 */
 
 import path from "node:path";
-import { lstatSync } from "node:fs";
+import { copyFileSync, lstatSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 
 /** Longest text field, in UTF-16 units, the service inspects or admits; a longer field drops the whole message. */
@@ -234,14 +235,22 @@ export function secretBarrierEnabled(env: NodeJS.ProcessEnv = process.env): bool
 }
 
 /**
- * Count, per kind, stored rows written before the barrier that match the detector. Read-only, for a stopped
- * service or a copy; it prints neither values nor IDs.
+ * Count, per kind, stored rows written before the barrier that match the detector, for a stopped service. It reads
+ * a private temporary copy of the database and its WAL, so the inspected directory is left exactly as it was, and
+ * removes the copy; it prints neither values nor IDs.
  */
 export function countStoredSecrets(folder: string): Record<string, number> {
     const file = path.join(folder, "agents.sqlite");
     if (!lstatSync(file).isFile()) throw new Error("invalid_store");
-    const db = new DatabaseSync(file, { readOnly: true });
+    const wal = lstatSync(file + "-wal", { throwIfNoEntry: false });
+    if (wal && !wal.isFile()) throw new Error("invalid_store");
+    const copy = mkdtempSync(path.join(tmpdir(), "secret-count-"));
+    let db: DatabaseSync | undefined;
     try {
+        const target = path.join(copy, "agents.sqlite");
+        copyFileSync(file, target);
+        if (wal) copyFileSync(file + "-wal", target + "-wal");
+        db = new DatabaseSync(target);
         const counts: Record<string, number> = {};
         const sources = [
             ["messages", "SELECT body AS text FROM messages"],
@@ -261,7 +270,8 @@ export function countStoredSecrets(folder: string): Record<string, number> {
         }
         return counts;
     } finally {
-        db.close();
+        db?.close();
+        rmSync(copy, { recursive: true, force: true });
     }
 }
 

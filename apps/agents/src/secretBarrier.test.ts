@@ -8,7 +8,8 @@ Please see LICENSE in the repository root for full details.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
@@ -483,4 +484,30 @@ void test("secret barrier: count reads a stopped store and prints kinds only, ne
     });
     assert.equal(refused.status, 1);
     assert.equal(refused.stderr.trim(), "Secret count refused");
+});
+
+void test("secret barrier: count leaves the inspected directory exactly as it was, and reads rows still in the WAL", (t) => {
+    const dir = mkdtempSync(path.join(tmpdir(), "secret-count-wal-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const store = new AgentStore(path.join(dir, "agents.sqlite"));
+    const created = store.create("@owner:test", "key", "Agent", "");
+    store.close();
+    const listing = () =>
+        readdirSync(dir)
+            .sort()
+            .map((name) => [name, statSync(path.join(dir, name)).size]);
+    const before = listing();
+    assert.deepEqual(countStoredSecrets(dir), {});
+    assert.deepEqual(listing(), before);
+    // A row only in the WAL, as left by a writer that stopped before a checkpoint.
+    const writer = new DatabaseSync(path.join(dir, "agents.sqlite"));
+    t.after(() => writer.close());
+    writer.exec("PRAGMA wal_autocheckpoint=0");
+    writer
+        .prepare("INSERT INTO messages (event_id,agent_id,body) VALUES ('$wal',?,?)")
+        .run(created.id, `chave ${github}`);
+    const withWal = listing();
+    assert.ok(withWal.some(([name]) => name === "agents.sqlite-wal"));
+    assert.deepEqual(countStoredSecrets(dir), { "messages:github": 1 });
+    assert.deepEqual(listing(), withWal);
 });
