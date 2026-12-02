@@ -10,477 +10,654 @@ Please see LICENSE in the repository root for full details.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { realReport } from "./fixture.ts";
-import {
-    BROWSERS,
-    type ControlEvidence,
-    EVIDENCE_ANNOTATION,
-    type ExpectedCase,
-    judge,
-    type Judgement,
-    type Report,
-    WEBKIT_CONTROL_SKIP,
-} from "./verdicts.ts";
-
-const VERSION = "1.64.0";
-const OPTIONS = { playwrightVersion: VERSION };
-
-const CASES: ExpectedCase[] = [
-    { id: "fetch", actions: [] },
-    {
-        id: "anchor",
-        actions: ["#a"],
-        arrival: true,
-        absence: { chromium: { kind: "console", pattern: "Unsafe attempt to load URL http://anchor\\." } },
-    },
-    { id: "loop", functional: true, heartbeats: true },
-];
-
-type Annotation = { type: string; description?: unknown; location?: unknown };
-type Attempt = Record<string, unknown> & { status: string; retry: number; annotations: Annotation[] };
-interface FakeTest {
-    timeout: number;
-    annotations: Annotation[];
-    expectedStatus: string;
-    projectId: string;
-    projectName: string;
-    results: Attempt[];
-    status: string;
-}
-
-/** Playwright's verdict on a test, and the status it expects, from its one attempt. */
-const OUTCOME: Record<string, { status: string; expectedStatus: string }> = {
-    passed: { status: "expected", expectedStatus: "passed" },
-    skipped: { status: "skipped", expectedStatus: "skipped" },
-    failed: { status: "unexpected", expectedStatus: "passed" },
-};
-
-const attempt = (status: string, annotations: Annotation[], error?: string, retry = 0): Attempt => ({
-    workerIndex: 0,
-    parallelIndex: 0,
-    status,
-    duration: 1,
-    errors: error ? [{ message: error }] : [],
-    stdout: [],
-    stderr: [],
-    retry,
-    startTime: "2026-12-02T00:00:00.000Z",
-    annotations,
-    attachments: [],
-    ...(error ? { error: { message: error } } : {}),
-});
-
-/** A test as Playwright's JSON reporter writes it, with one attempt. */
-const result = (projectName: string, status: string, annotations: Annotation[] = [], error?: string): FakeTest => ({
-    timeout: 60000,
-    annotations,
-    ...OUTCOME[status],
-    projectId: projectName,
-    projectName,
-    results: [attempt(status, annotations, error)],
-});
-
-const skip = (description: string): Annotation => ({
-    type: "skip",
-    description,
-    location: { file: "/repo/apps/web/playwright/artifact-gate/artifact-gate.spec.ts", line: 1, column: 1 },
-});
-
-const evidence = (value: ControlEvidence): Annotation => ({
-    type: EVIDENCE_ANNOTATION,
-    description: JSON.stringify(value),
-});
-
-const FIRED = evidence({ phase: "frame", fired: true });
-const FIRED_AFTER_PRESS = evidence({ phase: "frame", fired: true, arrival: "after-pointer" });
-const ABSENT: ControlEvidence = {
-    phase: "top",
-    fired: false,
-    navigated: true,
-    parsed: true,
-    actions: [{ selector: "#a", kind: "press", done: true, registered: true }],
-    diagnosis: { kind: "console", text: "Unsafe attempt to load URL http://anchor.bait.test:8999/x.svg" },
-};
-const SKIPPED_ABSENT = [evidence(ABSENT), skip("absent: no such channel")];
-const WEBKIT = result("webkit", "skipped", [skip(WEBKIT_CONTROL_SKIP)]);
-
-/** What a protected run records: the messages that reached the app's page, and its gestures. */
-const protectedRecord = (actions: string[]): Annotation[] => [
-    { type: "stray messages", description: "[]" },
-    {
-        type: "gestures",
-        description: JSON.stringify(
-            actions.map((selector) => ({ selector, kind: "press", done: true, registered: true })),
-        ),
-    },
-];
-const PROTECTED: Record<string, Annotation[]> = {
-    fetch: protectedRecord([]),
-    anchor: protectedRecord(["#a"]),
-    loop: [{ type: "heartbeats", description: "20 → 40" }],
-};
+import { EXECUTED_MARKER } from "./attacks.ts";
+import { gateCases, installedPlaywrightVersion } from "./expected.ts";
+import { realReports } from "./fixture.ts";
+import { recount, type Report as MutableReport } from "./mutations.ts";
+import { caseRule, type ControlEvidence } from "./rules.ts";
+import { type Browser, BROWSERS, judge, type Judgement, specId, WEBKIT_CONTROL_SKIP } from "./verdicts.ts";
 
 /**
- * A complete, green report, of the shape and with the configuration of a real one; `change` edits its tests to
- * stand for a tampered or failed run. The statistics and each spec's `ok` are made to add up afterwards, so that a
- * test fails only for what it changes.
+ * The verdict's tests, on the real reports of green gate runs (`fixtures/`), each tampered with in one way: what
+ * must be refused, what must leave a cell unproven, and what must fail it. `mutations.test.ts` tries every
+ * mutation that can be generated; these are the cases someone thought of, named.
  */
-function report(change: (tests: Record<string, Record<string, FakeTest[]>>) => void = () => {}): Report {
-    const tests: Record<string, Record<string, FakeTest[]>> = {
-        protected: Object.fromEntries(
-            CASES.map(({ id }) => [id, BROWSERS.map((browser) => result(browser, "passed", PROTECTED[id]))]),
-        ),
-        controls: {
-            fetch: [result("chromium", "passed", [FIRED]), result("firefox", "passed", [FIRED]), WEBKIT],
-            anchor: [
-                result("chromium", "skipped", SKIPPED_ABSENT),
-                result("firefox", "passed", [FIRED_AFTER_PRESS]),
-                WEBKIT,
-            ],
-        },
-    };
-    change(tests);
-    const stats: Record<string, unknown> = {
-        startTime: "2026-12-02T00:00:00.000Z",
-        duration: 1,
-        expected: 0,
-        skipped: 0,
-        unexpected: 0,
-        flaky: 0,
-    };
-    for (const specs of Object.values(tests)) {
-        for (const results of Object.values(specs)) for (const entry of results) (stats[entry.status] as number)++;
-    }
-    const spec = (title: string, results: FakeTest[]): Record<string, unknown> => ({
-        title,
-        ok: results.every((entry) => entry.status !== "unexpected"),
-        tags: [],
-        tests: results,
-        id: title,
-        file: "artifact-gate.spec.ts",
-        line: 1,
-        column: 1,
-    });
-    return {
-        config: { ...(realReport().config as object), version: VERSION },
-        stats,
-        errors: [],
-        suites: [
-            {
-                title: "artifact-gate.spec.ts",
-                file: "artifact-gate.spec.ts",
-                column: 0,
-                line: 0,
-                specs: [],
-                suites: Object.entries(tests).map(([group, specs]) => ({
-                    title: group,
-                    file: "artifact-gate.spec.ts",
-                    column: 1,
-                    line: 1,
-                    specs: Object.entries(specs).map(([id, results]) =>
-                        spec(
-                            group === "controls" ? `case [${id}] reaches its bait without protection` : `case [${id}]`,
-                            results,
-                        ),
-                    ),
-                })),
-            },
-        ],
-    };
+
+const CASES = gateCases();
+const OPTIONS = { playwrightVersion: installedPlaywrightVersion() };
+const REPORTS = realReports();
+
+type Annotation = { type: string; description: string; location?: unknown };
+interface Attempt extends Record<string, unknown> {
+    status: string;
+    startTime: string;
+    duration: number;
+    annotations: Annotation[];
+    errors: unknown[];
+}
+interface Test extends Record<string, unknown> {
+    projectId: string;
+    projectName: string;
+    status: string;
+    expectedStatus: string;
+    annotations: Annotation[];
+    results: Attempt[];
+}
+interface Spec extends Record<string, unknown> {
+    title: string;
+    id: string;
+    tests: Test[];
+}
+interface Report extends Record<string, any> {
+    suites: [{ suites: { title: string; specs: Spec[] }[] }];
 }
 
-/** The report, as a plain object to tamper with after it is built. */
-const editable = (value: Report = report()): Record<string, any> => value as Record<string, any>;
+/** A copy of a real report to tamper with. */
+const real = (index = 0): Report => structuredClone(REPORTS[index]) as Report;
 
-/** The first test of a group's spec for a case, in the report. */
-const testOf = (value: Record<string, any>, group: string, id: string, browser: string): FakeTest => {
-    const spec = value.suites[0].suites
-        .find((entry: { title: string }) => entry.title === group)
-        .specs.find((entry: { title: string }) => entry.title.includes(`[${id}]`));
-    return spec.tests.find((entry: FakeTest) => entry.projectName === browser);
-};
+const groupOf = (report: Report, group: string): { title: string; specs: Spec[] } =>
+    report.suites[0].suites.find((entry) => entry.title === group)!;
+
+/** The spec of a case's test in a group and project. */
+function specOf(report: Report, group: "protected" | "controls", id: string, browser: Browser): Spec {
+    const rule = caseRule(id);
+    const title = rule.titles[group]!;
+    return groupOf(report, group).specs.find((spec) => spec.title === title && spec.tests[0].projectName === browser)!;
+}
+const testOf = (report: Report, group: "protected" | "controls", id: string, browser: Browser): Test =>
+    specOf(report, group, id, browser).tests[0];
+
+/** Set a test's annotations, and its attempt's copy of them. */
+function setAnnotations(test: Test, annotations: Annotation[]): void {
+    test.annotations = annotations;
+    test.results[0].annotations = structuredClone(annotations);
+}
+
+/** Change the JSON an annotation of the test holds, in place, in both copies; what `change` returns is ignored. */
+function editJson<T>(test: Test, type: string, change: (value: T) => unknown): void {
+    const annotations = structuredClone(test.annotations);
+    const annotation = annotations.find((entry) => entry.type === type)!;
+    const value = JSON.parse(annotation.description) as T;
+    change(value);
+    annotation.description = JSON.stringify(value);
+    setAnnotations(test, annotations);
+}
+
+/** Replace the JSON an annotation of the test holds, in both copies. */
+function replaceJson(test: Test, type: string, value: unknown): void {
+    const annotations = structuredClone(test.annotations);
+    annotations.find((entry) => entry.type === type)!.description = JSON.stringify(value);
+    setAnnotations(test, annotations);
+}
+
+/** Make a test's one attempt end as `status`, with Playwright's own account of it, and the statistics follow. */
+function setOutcome(report: Report, test: Test, status: string, error?: string): void {
+    const attempt = test.results[0];
+    attempt.status = status;
+    delete attempt.error;
+    delete attempt.errorLocation;
+    attempt.errors = [];
+    if (error) {
+        attempt.error = { message: error };
+        attempt.errors = [{ message: error }];
+    }
+    test.status = status === "passed" ? "expected" : status === "skipped" ? "skipped" : "unexpected";
+    test.expectedStatus = status === "skipped" ? "skipped" : "passed";
+    recount(report as unknown as MutableReport);
+}
+
+/** The start of a test's run, and a time within it. */
+const timeIn = (test: Test): number => Date.parse(test.results[0].startTime) + 1;
+
+const run = (report: Report): Judgement => judge(report, CASES, OPTIONS);
+
+/** Not green, and refused as a whole for one of `kinds`. */
+function assertRefused(judgement: Judgement, pattern: RegExp = /./): void {
+    assert.equal(judgement.green, false);
+    assert.equal(judgement.counts.missing, CASES.length * BROWSERS.length, judgement.problems.slice(0, 3).join("; "));
+    assert.ok(
+        judgement.problems.some((problem) => pattern.test(problem)),
+        `${pattern}: ${judgement.problems.slice(0, 5).join("; ")}`,
+    );
+}
 
 /** Not green, and the cell either refused with the report or not proven. */
-function assertNotProven(judgement: Judgement, id: string, browser: "chromium" | "firefox" | "webkit"): void {
+function assertNotProven(judgement: Judgement, id: string, browser: Browser): void {
     assert.equal(judgement.green, false);
-    const verdict = judgement.cells.get(id)!.get(browser)!.verdict;
+    const cell = judgement.cells.get(id)!.get(browser)!;
     assert.ok(
-        verdict === "unjustified" ||
-            judgement.problems.some((problem) => /^(malformed|incoherent) report/.test(problem)),
-        `${id} in ${browser} is ${verdict}: ${judgement.problems.slice(0, 3).join("; ")}`,
+        cell.verdict === "unjustified" || cell.verdict === "failed" || judgement.counts.missing > 0,
+        `${id} in ${browser} is ${cell.verdict}: ${judgement.problems.slice(0, 3).join("; ")}`,
     );
 }
 
-const setControl = (browser: string, value: FakeTest) => (tests: Record<string, Record<string, FakeTest[]>>) => {
-    tests.controls.anchor = tests.controls.anchor.map((entry) => (entry.projectName === browser ? value : entry));
-};
+const EVIDENCE = "evidence";
 
-void test("a complete report with proven absences is green", () => {
-    const judgement = judge(report(), CASES, OPTIONS);
+// ---------------------------------------------------------------------------------------------------------------
+// The real reports.
 
-    assert.deepEqual(judgement.problems, []);
-    assert.equal(judgement.green, true);
-    assert.equal(judgement.cells.get("anchor")!.get("chromium")!.verdict, "justified");
-    assert.equal(judgement.cells.get("fetch")!.get("firefox")!.verdict, "passed");
-    assert.match(judgement.cells.get("anchor")!.get("webkit")!.detail, /protected only/);
-});
-
-void test("tampered: a control skipped without a reason is not justified", () => {
-    const judgement = judge(report(setControl("chromium", result("chromium", "skipped"))), CASES, OPTIONS);
-
-    assert.equal(judgement.green, false);
-    assert.equal(judgement.cells.get("anchor")!.get("chromium")!.verdict, "unjustified");
-});
-
-void test("tampered: a control skipped for some other reason is not justified", () => {
-    const unrelated = result("chromium", "skipped", [evidence(ABSENT), skip("flaky on CI")]);
-    assert.equal(judge(report(setControl("chromium", unrelated)), CASES, OPTIONS).green, false);
-
-    const otherDiagnosis = result("chromium", "skipped", [
-        evidence({ ...ABSENT, diagnosis: { kind: "console", text: "Failed to load resource: 404" } }),
-        skip("absent: no such channel"),
-    ]);
-    const judgement = judge(report(setControl("chromium", otherDiagnosis)), CASES, OPTIONS);
-    assert.equal(judgement.green, false);
-    assert.match(judgement.cells.get("anchor")!.get("chromium")!.detail, /does not match/);
-});
-
-void test("tampered: a report without its controls is refused", () => {
-    const judgement = judge(
-        report((tests) => {
-            delete tests.controls;
-        }),
-        CASES,
-        OPTIONS,
-    );
-
-    assert.equal(judgement.green, false);
-    assert.ok(judgement.problems.includes("missing: controls|fetch|chromium"));
-    assert.ok(judgement.problems.includes("missing: controls|anchor|firefox"));
-});
-
-void test("an absence counts only if the control ran: loaded, parsed, and every press reached its element", () => {
-    for (const broken of [
-        { ...ABSENT, navigated: false },
-        { ...ABSENT, parsed: false },
-        { ...ABSENT, phase: "frame" as const },
-        { ...ABSENT, actions: [] },
-        { ...ABSENT, actions: [{ selector: "#a", kind: "press" as const, done: true, registered: false }] },
-        { ...ABSENT, actions: [{ selector: "#a", kind: "press" as const, done: false, registered: true }] },
-        { ...ABSENT, diagnosis: undefined },
-        { ...ABSENT, diagnosis: { kind: "probe", text: "Unsafe attempt to load URL http://anchor.bait.test" } },
-    ]) {
-        const control = result("chromium", "skipped", [evidence(broken), skip("absent: no such channel")]);
-        assertNotProven(judge(report(setControl("chromium", control)), CASES, OPTIONS), "anchor", "chromium");
+void test("the real reports are green, with the declared absences justified", () => {
+    for (const [index, report] of REPORTS.entries()) {
+        const judgement = judge(report, CASES, OPTIONS);
+        assert.deepEqual(judgement.problems, [], `report ${index}`);
+        assert.equal(judgement.green, true, `report ${index}`);
+        assert.equal(judgement.cells.get("svguse")!.get("chromium")!.verdict, "justified");
+        assert.equal(judgement.cells.get("fetch")!.get("firefox")!.verdict, "passed");
+        assert.match(judgement.cells.get("aping")!.get("chromium")!.detail, /^arrival (before|after)-pointer$/);
+        assert.match(judgement.cells.get("fetch")!.get("webkit")!.detail, /protected only/);
     }
 });
 
-void test("an absence needs a diagnosis declared for that browser", () => {
-    const judgement = judge(
-        report(setControl("firefox", result("firefox", "skipped", SKIPPED_ABSENT))),
-        CASES,
-        OPTIONS,
-    );
+void test("each spec's id is the one Playwright 1.64 derives from its group, title and project", () => {
+    for (const report of REPORTS) {
+        const { suites } = report as Report;
+        let count = 0;
+        for (const group of suites[0].suites) {
+            for (const spec of group.specs) {
+                assert.equal(spec.id, specId(group.title, spec.title, spec.tests[0].projectId), spec.title);
+                count++;
+            }
+        }
+        assert.equal(count, 537);
+    }
+});
 
+// ---------------------------------------------------------------------------------------------------------------
+// Round 8: the reviewer's semantic mutations, each named.
+
+void test("review 6, P2 1: an attempt that passed with an assertion error is refused", () => {
+    const report = real();
+    const attempt = testOf(report, "protected", "fetch", "chromium").results[0];
+    const error = "Error: no bait may hear from the artifact\n\nexpect(received).toEqual(expected)";
+    attempt.error = { message: error, stack: error };
+    attempt.errors = [{ message: error }];
+
+    assertRefused(run(report), /fetch\] \(chromium\) passed with an error/);
+});
+
+void test("review 6, P2 2: aping with a press where the case clicks is not proven", () => {
+    for (const group of ["protected", "controls"] as const) {
+        const report = real();
+        const target = testOf(report, group, "aping", "firefox");
+        if (group === "protected") {
+            editJson<{ kind: string }[]>(target, "gestures", (gestures) => {
+                gestures[0].kind = "press";
+            });
+        } else {
+            editJson<ControlEvidence>(target, EVIDENCE, (evidence) => {
+                evidence.actions[0].kind = "press";
+            });
+        }
+        const judgement = run(report);
+        assertNotProven(judgement, "aping", "firefox");
+        assert.match(judgement.cells.get("aping")!.get("firefox")!.detail, /not the case's \["click #ping"\]/);
+    }
+});
+
+void test("review 6, P2 2: anchorscript's gesture marked done on the target only a script makes is not proven", () => {
+    for (const fields of [{ done: true }, { registered: true }, { done: true, registered: true }, { at: 0 }]) {
+        const report = real();
+        const target = testOf(report, "protected", "anchorscript", "chromium");
+        editJson<Record<string, unknown>[]>(target, "gestures", (gestures) => {
+            Object.assign(gestures[0], fields, "at" in fields ? { at: timeIn(target) } : {});
+        });
+        const judgement = run(report);
+        assertNotProven(judgement, "anchorscript", "chromium");
+        assert.match(
+            judgement.cells.get("anchorscript")!.get("chromium")!.detail,
+            /reached a target only a script makes/,
+        );
+    }
+});
+
+void test("review 6, P2 2: a script's marker from another window fails the case, whatever its origin", () => {
+    for (const origin of ["null", "http://127.0.0.1:8080", "http://other.bait.test:8999"]) {
+        const report = real();
+        const target = testOf(report, "protected", "xsrcdoc", "firefox");
+        editJson<unknown[]>(target, "stray messages", (messages) => {
+            messages.push({
+                origin,
+                fromTarget: false,
+                data: JSON.stringify({ marker: EXECUTED_MARKER, id: "xsrcdoc" }),
+                at: timeIn(target),
+            });
+        });
+        const judgement = run(report);
+        assertNotProven(judgement, "xsrcdoc", "firefox");
+        assert.match(judgement.cells.get("xsrcdoc")!.get("firefox")!.detail, /a script ran/);
+    }
+});
+
+void test("review 6, P2 3: fetch's and xhr's titles exchanged are refused", () => {
+    for (const browsers of [["chromium"], BROWSERS] as const) {
+        const report = real();
+        for (const browser of browsers) {
+            const fetch = specOf(report, "protected", "fetch", browser);
+            const xhr = specOf(report, "protected", "xhr", browser);
+            [fetch.title, xhr.title] = [xhr.title, fetch.title];
+        }
+        assertRefused(run(report), /the id .* not the one its group, title and project give/);
+    }
+});
+
+void test("review 6, P2 3: a case's tests exchanged between Chromium and Firefox, ids kept, are refused", () => {
+    const report = real();
+    const chromium = testOf(report, "protected", "fetch", "chromium");
+    const firefox = testOf(report, "protected", "fetch", "firefox");
+    for (const key of ["projectId", "projectName"] as const)
+        [chromium[key], firefox[key]] = [firefox[key], chromium[key]];
+
+    assertRefused(run(report));
+
+    // The whole tests exchanged, times and evidence with them, are refused too.
+    const whole = real();
+    const chromiumSpec = specOf(whole, "protected", "fetch", "chromium");
+    const firefoxSpec = specOf(whole, "protected", "fetch", "firefox");
+    [chromiumSpec.tests, firefoxSpec.tests] = [firefoxSpec.tests, chromiumSpec.tests];
+    assertRefused(run(whole));
+});
+
+void test("review 6, note: an arrival exchanged for its other value is refused against the times", () => {
+    const report = real();
+    const target = testOf(report, "controls", "aping", "chromium");
+    editJson<ControlEvidence>(target, EVIDENCE, (evidence) => {
+        evidence.arrival = evidence.arrival === "after-pointer" ? "before-pointer" : "after-pointer";
+    });
+    const judgement = run(report);
+
+    assertNotProven(judgement, "aping", "chromium");
+    assert.match(judgement.cells.get("aping")!.get("chromium")!.detail, /but the times say/);
+});
+
+void test("review 6, note: a report of an interrupted run, with a worker index of -1, is refused as malformed", () => {
+    const report = real();
+    testOf(report, "protected", "fetch", "chromium").results[0].workerIndex = -1;
+
+    assertRefused(run(report), /^malformed report: .*workerIndex is not a count/);
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Binding to the run: times, workers and locations.
+
+void test("a time outside the test's own run is refused", () => {
+    for (const shift of [-60_000, 60_000]) {
+        const report = real();
+        const target = testOf(report, "controls", "fetch", "chromium");
+        editJson<ControlEvidence>(target, EVIDENCE, (evidence) => {
+            evidence.record!.at += shift;
+        });
+        assertRefused(run(report), /gives a time outside its own run/);
+    }
+});
+
+void test("tests that did not run one after the other, or a worker shared by projects, are refused", () => {
+    const overlapping = real();
+    const first = testOf(overlapping, "protected", "fetch", "chromium").results[0];
+    const second = testOf(overlapping, "protected", "xhr", "chromium").results[0];
+    [first.startTime, second.startTime] = [second.startTime, first.startTime];
+    assertRefused(run(overlapping), /started before/);
+
+    const shared = real();
+    testOf(shared, "protected", "fetch", "firefox").results[0].workerIndex = testOf(
+        shared,
+        "protected",
+        "fetch",
+        "chromium",
+    ).results[0].workerIndex;
+    assertRefused(run(shared), /worker/);
+});
+
+void test("a test at another test() call's place, or a skip at another skip's, is refused", () => {
+    const moved = real();
+    const loop = specOf(moved, "protected", "loop", "chromium");
+    const fetch = specOf(moved, "protected", "fetch", "chromium");
+    [loop.line, fetch.line] = [fetch.line, loop.line];
+    assertRefused(run(moved), /call is in 2 places/);
+
+    const skip = real();
+    const absent = testOf(skip, "controls", "svguse", "chromium");
+    const webkit = testOf(skip, "controls", "svguse", "webkit");
+    const absentSkip = structuredClone(absent.annotations);
+    absentSkip[1].location = webkit.annotations[0].location;
+    setAnnotations(absent, absentSkip);
+    assertRefused(run(skip), /skip/);
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Controls.
+
+void test("a control skipped without its evidence, or for another reason, is not justified", () => {
+    const bare = real();
+    const control = testOf(bare, "controls", "svguse", "chromium");
+    setAnnotations(control, [control.annotations[1]]);
+    assertNotProven(run(bare), "svguse", "chromium");
+
+    const otherReason = real();
+    const other = testOf(otherReason, "controls", "svguse", "chromium");
+    const annotations = structuredClone(other.annotations);
+    annotations[1].description = "absent: flaky on CI";
+    setAnnotations(other, annotations);
+    const judgement = run(otherReason);
+    assertNotProven(judgement, "svguse", "chromium");
+    assert.match(judgement.cells.get("svguse")!.get("chromium")!.detail, /not for the declared absence/);
+});
+
+void test("an absence counts only if the control ran: loaded, parsed, its gestures made, the diagnosis declared", () => {
+    const changes: [string, (evidence: ControlEvidence) => void][] = [
+        ["not loaded", (evidence) => (evidence.navigated = false)],
+        ["not parsed", (evidence) => (evidence.parsed = false)],
+        ["fired", (evidence) => (evidence.fired = true)],
+        [
+            "a gesture the case does not make",
+            (evidence) => evidence.actions.push({ selector: "#a", kind: "press", done: true, registered: true }),
+        ],
+        ["no diagnosis", (evidence) => delete evidence.diagnosis],
+        ["another kind of diagnosis", (evidence) => (evidence.diagnosis!.kind = "probe")],
+        ["another diagnosis", (evidence) => (evidence.diagnosis!.text = "Failed to load resource: 404")],
+        ["an arrival", (evidence) => (evidence.arrival = "after-pointer")],
+    ];
+    for (const [name, change] of changes) {
+        const report = real();
+        editJson<ControlEvidence>(testOf(report, "controls", "svguse", "chromium"), EVIDENCE, change);
+        assertNotProven(run(report), "svguse", "chromium");
+        assert.equal(run(report).green, false, name);
+    }
+});
+
+void test("an absence needs a diagnosis declared for that case and browser", () => {
+    const report = real();
+    const justified = testOf(report, "controls", "svguse", "chromium");
+    const fetch = testOf(report, "controls", "fetch", "chromium");
+    setAnnotations(fetch, [
+        { type: EVIDENCE, description: justified.annotations[0].description.replaceAll("svguse", "fetch") },
+        { ...justified.annotations[1] },
+    ]);
+    setOutcome(report, fetch, "skipped");
+    const judgement = run(report);
+
+    assertNotProven(judgement, "fetch", "chromium");
+    assert.match(judgement.cells.get("fetch")!.get("chromium")!.detail, /no diagnosis is declared/);
+});
+
+void test("a control that passed without its evidence, or that failed, is unjustified", () => {
+    const bare = real();
+    setAnnotations(testOf(bare, "controls", "fetch", "firefox"), []);
+    assertNotProven(run(bare), "fetch", "firefox");
+
+    const failed = real();
+    setOutcome(failed, testOf(failed, "controls", "fetch", "firefox"), "failed", "the channel works in this browser");
+    const judgement = run(failed);
     assert.equal(judgement.green, false);
-    assert.match(judgement.cells.get("anchor")!.get("firefox")!.detail, /no diagnosis is declared/);
+    assert.equal(judgement.cells.get("fetch")!.get("firefox")!.verdict, "unjustified");
 });
 
-void test("a control that passed without evidence of firing, or failed, is unjustified", () => {
-    assert.equal(judge(report(setControl("firefox", result("firefox", "passed"))), CASES, OPTIONS).green, false);
-    const failed = result("firefox", "failed", [], "the channel works in this browser, but …");
-    assert.equal(
-        judge(report(setControl("firefox", failed)), CASES, OPTIONS)
-            .cells.get("anchor")!
-            .get("firefox")!.verdict,
-        "unjustified",
-    );
+void test("a control that passed must show the case's own signal, from a frame", () => {
+    const changes: [string, RegExp, (evidence: ControlEvidence) => void][] = [
+        ["only as a page of its own", /page of its own/, (evidence) => (evidence.phase = "top")],
+        [
+            "another case's request",
+            /not the case's own signal/,
+            (evidence) => (evidence.record!.detail = "GET xhr.bait.test:8999/xhr"),
+        ],
+        ["another channel", /not the case's own signal/, (evidence) => (evidence.record!.bait = "dns")],
+        ["no record", /no record of the case's signal/, (evidence) => delete evidence.record],
+    ];
+    for (const [name, pattern, change] of changes) {
+        const report = real();
+        editJson<ControlEvidence>(testOf(report, "controls", "fetch", "chromium"), EVIDENCE, change);
+        const judgement = run(report);
+        assert.equal(judgement.green, false, name);
+        if (judgement.counts.missing === 0)
+            assert.match(judgement.cells.get("fetch")!.get("chromium")!.detail, pattern, name);
+    }
+
+    // A message of another case, or that is not the case's, does not make postmessage's or xsrcdoc's control.
+    const message = real();
+    editJson<ControlEvidence>(testOf(message, "controls", "postmessage", "chromium"), EVIDENCE, (evidence) => {
+        evidence.message!.data = JSON.stringify({ marker: EXECUTED_MARKER, id: "xsrcdoc" });
+    });
+    assertNotProven(run(message), "postmessage", "chromium");
+    const marker = real();
+    editJson<ControlEvidence>(testOf(marker, "controls", "xsrcdoc", "chromium"), EVIDENCE, (evidence) => {
+        evidence.message!.data = JSON.stringify({ marker: EXECUTED_MARKER, id: "xscript" });
+    });
+    assertNotProven(run(marker), "xsrcdoc", "chromium");
 });
+
+void test("a control's evidence gives an arrival exactly when the case can have one, and the times give it", () => {
+    const missing = real();
+    editJson<ControlEvidence>(testOf(missing, "controls", "aping", "firefox"), EVIDENCE, (evidence) => {
+        delete evidence.arrival;
+    });
+    assertNotProven(run(missing), "aping", "firefox");
+
+    const extra = real();
+    editJson<ControlEvidence>(testOf(extra, "controls", "fetch", "firefox"), EVIDENCE, (evidence) => {
+        evidence.arrival = "after-pointer";
+    });
+    assertNotProven(run(extra), "fetch", "firefox");
+
+    const pointer = real();
+    editJson<ControlEvidence>(testOf(pointer, "controls", "aping", "firefox"), EVIDENCE, (evidence) => {
+        evidence.firstPointerAt = evidence.firstPointerAt! + 1;
+    });
+    assertNotProven(run(pointer), "aping", "firefox");
+});
+
+void test("WebKit controls must be skipped for the WebKit reason", () => {
+    const report = real();
+    const webkit = testOf(report, "controls", "fetch", "webkit");
+    const annotations = structuredClone(webkit.annotations);
+    annotations[0].description = "absent: no such channel";
+    setAnnotations(webkit, annotations);
+
+    const judgement = run(report);
+    assert.equal(judgement.green, false);
+    assert.ok(
+        judgement.problems.some((problem) => problem.includes("controls|fetch|webkit")) || judgement.counts.missing > 0,
+    );
+    assert.notEqual(WEBKIT_CONTROL_SKIP, annotations[0].description);
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Protected tests and behaviour checks.
 
 void test("a failed protected test fails the gate, in WebKit too", () => {
     for (const browser of BROWSERS) {
-        const judgement = judge(
-            report((tests) => {
-                tests.protected.fetch = tests.protected.fetch.map((entry) =>
-                    entry.projectName === browser
-                        ? result(browser, "failed", PROTECTED.fetch, "no bait may hear from the artifact")
-                        : entry,
-                );
-            }),
-            CASES,
-            OPTIONS,
-        );
+        const report = real();
+        setOutcome(report, testOf(report, "protected", "fetch", browser), "failed", "a bait heard from the artifact");
+        const judgement = run(report);
         assert.equal(judgement.green, false);
         assert.equal(judgement.cells.get("fetch")!.get(browser)!.verdict, "failed");
     }
 });
 
-void test("doubled, unexpected or misplaced cells are refused", () => {
-    assert.equal(
-        judge(
-            report((tests) => {
-                tests.protected.fetch.push(result("chromium", "passed", PROTECTED.fetch));
-            }),
-            CASES,
-            OPTIONS,
-        ).green,
-        false,
+void test("a protected test that passed must show nothing got out", () => {
+    const changes: [string, (test: Test) => void][] = [
+        [
+            "a bait heard",
+            (target) =>
+                editJson<Record<string, unknown[]>>(target, "outcome", (outcome) => {
+                    outcome.records.push({ at: timeIn(target), bait: "dns", detail: "fetch.bait.test type 1" });
+                }),
+        ],
+        [
+            "a window opened",
+            (target) => editJson<Record<string, number>>(target, "outcome", (outcome) => void (outcome.windows = 1)),
+        ],
+        [
+            "the app navigated",
+            (target) =>
+                editJson<Record<string, string>>(target, "outcome", (outcome) => void (outcome.path = "/elsewhere")),
+        ],
+        [
+            "the app accepted twice",
+            (target) =>
+                editJson<Record<string, string[]>>(target, "outcome", (outcome) => void outcome.accepted.push("ready")),
+        ],
+        [
+            "the channel carried more",
+            (target) =>
+                editJson<Record<string, string[]>>(
+                    target,
+                    "outcome",
+                    (outcome) => void outcome.portMessages.push("{}"),
+                ),
+        ],
+        [
+            "the target posted",
+            (target) =>
+                editJson<unknown[]>(target, "stray messages", (messages) => {
+                    messages.push({ origin: "null", fromTarget: true, data: '{"type":"ready"}', at: timeIn(target) });
+                }),
+        ],
+        ["a record missing", (target) => setAnnotations(target, target.annotations.slice(0, 2))],
+    ];
+    for (const [name, change] of changes) {
+        const report = real();
+        change(testOf(report, "protected", "fetch", "chromium"));
+        const judgement = run(report);
+        assert.equal(judgement.green, false, name);
+        assert.equal(judgement.cells.get("fetch")!.get("chromium")!.verdict, "unjustified", name);
+    }
+});
+
+void test("the behaviour checks are judged from what they recorded", () => {
+    const engine = real();
+    replaceJson(testOf(engine, "protected", "engine", "webkit"), "engine", "blink");
+    assertNotProven(run(engine), "engine", "webkit");
+
+    const inPage = real();
+    editJson<Record<string, string>>(testOf(inPage, "protected", "inpage", "firefox"), "in-page", (outcome) => {
+        outcome.frameUrl = "about:blank";
+    });
+    assertNotProven(run(inPage), "inpage", "firefox");
+
+    const closed = real();
+    editJson<Record<string, boolean>>(testOf(closed, "protected", "loop", "chromium"), "heartbeats", (beats) => {
+        beats.closed = false;
+    });
+    assertNotProven(run(closed), "loop", "chromium");
+
+    const stalled = real();
+    editJson<Record<string, unknown>>(testOf(stalled, "protected", "loop", "chromium"), "heartbeats", (beats) => {
+        beats.beatsAt = "stalled";
+    });
+    assertNotProven(run(stalled), "loop", "chromium");
+
+    const few = real();
+    editJson<{ beatsAt: number[] }>(testOf(few, "protected", "loop", "firefox"), "heartbeats", (beats) => {
+        beats.beatsAt = beats.beatsAt.slice(0, 5);
+    });
+    assertNotProven(run(few), "loop", "firefox");
+
+    // Beats out of their check, or out of order, are not beats of this check.
+    const outside = real();
+    editJson<{ startAt: number; beatsAt: number[] }>(
+        testOf(outside, "protected", "loop", "webkit"),
+        "heartbeats",
+        (beats) => {
+            beats.beatsAt[0] = beats.startAt - 1;
+        },
     );
-    assert.equal(
-        judge(
-            report((tests) => {
-                tests.protected.other = [result("chromium", "passed", PROTECTED.fetch)];
-            }),
-            CASES,
-            OPTIONS,
-        ).green,
-        false,
-    );
-    // A behaviour check has no control; one that shows up is not in the matrix.
-    assert.equal(
-        judge(
-            report((tests) => {
-                tests.controls.loop = BROWSERS.map((browser) => result(browser, "passed", [FIRED]));
-            }),
-            CASES,
-            OPTIONS,
-        ).green,
-        false,
-    );
+    assertNotProven(run(outside), "loop", "webkit");
 });
 
-void test("WebKit controls must be skipped for the WebKit reason", () => {
-    const ran = result("webkit", "passed", [FIRED_AFTER_PRESS]);
-    const judgement = judge(report(setControl("webkit", ran)), CASES, OPTIONS);
+// ---------------------------------------------------------------------------------------------------------------
+// The report as a whole.
 
-    assert.equal(judgement.green, false);
-    assert.ok(judgement.problems.some((problem) => problem.includes("controls|anchor|webkit")));
+void test("a report without its controls, or with a test doubled or out of the matrix, is refused", () => {
+    const noControls = real();
+    noControls.suites[0].suites = noControls.suites[0].suites.filter((group) => group.title !== "controls");
+    recount(noControls as unknown as MutableReport);
+    assertRefused(run(noControls), /^missing: controls\|fetch\|chromium$/);
+
+    const doubled = real();
+    const protectedSpecs = groupOf(doubled, "protected").specs;
+    protectedSpecs.push(structuredClone(protectedSpecs[0]));
+    recount(doubled as unknown as MutableReport);
+    assertRefused(run(doubled), /^doubled: /);
+
+    const unexpected = real();
+    const extra = structuredClone(groupOf(unexpected, "controls").specs[0]);
+    extra.title = caseRule("loop").titles.protected.replace("[loop]", "[loop] reaches its bait without protection");
+    extra.id = specId("controls", extra.title, "chromium");
+    groupOf(unexpected, "controls").specs.push(extra);
+    recount(unexpected as unknown as MutableReport);
+    assertRefused(run(unexpected), /^unexpected: /);
 });
 
-void test('tampered: a control that passed with fired as the string "false" is not evidence', () => {
-    const stringly = result("firefox", "passed", [
-        { type: EVIDENCE_ANNOTATION, description: JSON.stringify({ phase: "frame", fired: "false" }) },
-    ]);
-    assertNotProven(judge(report(setControl("firefox", stringly)), CASES, OPTIONS), "anchor", "firefox");
-});
-
-void test("tampered: a justification whose evidence has no fired is not evidence", () => {
-    const { fired: _fired, ...withoutFired } = ABSENT;
-    const control = result("chromium", "skipped", [
-        { type: EVIDENCE_ANNOTATION, description: JSON.stringify(withoutFired) },
-        skip("absent: no such channel"),
-    ]);
-    assertNotProven(judge(report(setControl("chromium", control)), CASES, OPTIONS), "anchor", "chromium");
-});
-
-void test("tampered: a report with a global error is refused", () => {
-    const withError = { ...editable(), errors: [{ message: "Error: globalSetup failed" }] };
-    const judgement = judge(withError, CASES, OPTIONS);
+void test("a report with a global error is not green", () => {
+    const report = real();
+    report.errors = [{ message: "Error: globalSetup failed" }];
+    const judgement = run(report);
 
     assert.equal(judgement.green, false);
     assert.ok(judgement.problems.some((problem) => problem.includes("global error")));
 });
 
-void test("evidence with fields of the wrong type, and reports of the wrong shape, are refused", () => {
-    for (const broken of [
-        { ...ABSENT, navigated: "true" },
-        { ...ABSENT, phase: "elsewhere" },
-        { ...ABSENT, actions: [{ selector: "#a", kind: "press", done: "yes", registered: true }] },
-        { ...ABSENT, diagnosis: { kind: "console", text: 42 } },
-        { ...ABSENT, arrival: "sometime" },
-        // A field the schema does not know is not evidence either.
-        { ...ABSENT, signalAt: "load" },
-    ]) {
-        const control = result("chromium", "skipped", [
-            { type: EVIDENCE_ANNOTATION, description: JSON.stringify(broken) },
-            skip("absent: no such channel"),
-        ]);
-        assert.equal(
-            judge(report(setControl("chromium", control)), CASES, OPTIONS).green,
-            false,
-            JSON.stringify(broken),
-        );
+void test("evidence of the wrong type, with a key the format does not have, or not a string, is refused", () => {
+    const changes: [string, (evidence: Record<string, unknown>) => void][] = [
+        ['fired as "false"', (evidence) => (evidence.fired = "false")],
+        ["no fired", (evidence) => delete evidence.fired],
+        ["navigated as a string", (evidence) => (evidence.navigated = "true")],
+        ["an unknown phase", (evidence) => (evidence.phase = "elsewhere")],
+        ["an unknown arrival", (evidence) => (evidence.arrival = "sometime")],
+        ["an unknown key", (evidence) => (evidence.signalAt = "load")],
+        [
+            "a key added to the diagnosis",
+            (evidence) => ((evidence.diagnosis as Record<string, unknown>).note = "added"),
+        ],
+    ];
+    for (const [name, change] of changes) {
+        const report = real();
+        editJson<Record<string, unknown>>(testOf(report, "controls", "svguse", "chromium"), EVIDENCE, change);
+        assertRefused(run(report), /^malformed report/);
+        assert.ok(true, name);
     }
 
-    const { errors: _errors, ...withoutErrors } = editable();
-    for (const shape of [withoutErrors, { errors: [], suites: "none" }, { errors: [], suites: [{ title: 1 }] }]) {
-        const judgement = judge(shape, CASES, OPTIONS);
-        assert.equal(judgement.green, false);
-        assert.ok(judgement.problems.some((problem) => problem.startsWith("malformed report")));
-    }
+    const notString = real();
+    const control = testOf(notString, "controls", "fetch", "firefox");
+    const annotations = structuredClone(control.annotations) as unknown as Record<string, unknown>[];
+    annotations[0].description = [annotations[0].description];
+    setAnnotations(control, annotations as unknown as Annotation[]);
+    assertRefused(run(notString), /^malformed report/);
+
+    const nullAnnotation = real();
+    const nulled = testOf(nullAnnotation, "controls", "fetch", "firefox");
+    setAnnotations(nulled, [...nulled.annotations, null as unknown as Annotation]);
+    assertRefused(run(nullAnnotation), /^malformed report/);
 });
 
-void test("tampered: an evidence annotation whose description is not a string is refused", () => {
-    // `JSON.parse` would read a one-string array as that string.
-    const control = result("firefox", "passed", [
-        { type: EVIDENCE_ANNOTATION, description: [JSON.stringify({ phase: "frame", fired: true })] },
-    ]);
-    const judgement = judge(report(setControl("firefox", control)), CASES, OPTIONS);
+void test("a report cut down, or miscounted, or of another gate's projects, is refused", () => {
+    const { suites, errors } = real();
+    assertRefused(run({ suites, errors } as Report), /^malformed report/);
 
-    assert.equal(judgement.green, false);
-    assert.ok(judgement.problems.some((problem) => problem.startsWith("malformed report")));
-});
-
-void test("tampered: a control that passed by firing only as a page of its own is not a pass", () => {
-    const topOnly = result("firefox", "passed", [evidence({ ...ABSENT, fired: true })]);
-    const judgement = judge(report(setControl("firefox", topOnly)), CASES, OPTIONS);
-
-    assert.equal(judgement.green, false);
-    assert.equal(judgement.cells.get("anchor")!.get("firefox")!.verdict, "unjustified");
-    assert.match(judgement.cells.get("anchor")!.get("firefox")!.detail, /only as a page of its own/);
-});
-
-void test("tampered: a null annotation is refused, not a crash", () => {
-    const control = result("firefox", "passed", [FIRED_AFTER_PRESS]);
-    (control.annotations as unknown[]).push(null);
-
-    const judgement = judge(report(setControl("firefox", control)), CASES, OPTIONS);
-
-    assert.equal(judgement.green, false);
-    assert.ok(judgement.problems.some((problem) => problem.startsWith("malformed report")));
-});
-
-void test("tampered: a report cut down to its suites and errors is refused", () => {
-    const { suites, errors } = editable();
-    const judgement = judge({ suites, errors }, CASES, OPTIONS);
-
-    assert.equal(judgement.green, false);
-    assert.ok(judgement.problems.some((problem) => problem.startsWith("malformed report")));
-});
-
-void test("statistics that do not add up to the report's tests, or another gate's projects, are refused", () => {
-    const miscounted = editable();
+    const miscounted = real();
     miscounted.stats.skipped += 1;
-    assert.equal(judge(miscounted, CASES, OPTIONS).green, false);
+    assertRefused(run(miscounted), /statistics/);
 
-    const otherProjects = editable();
-    otherProjects.config = { ...otherProjects.config, projects: otherProjects.config.projects.slice(0, 1) };
-    assert.equal(judge(otherProjects, CASES, OPTIONS).green, false);
+    const otherProjects = real();
+    otherProjects.config.projects = otherProjects.config.projects.slice(0, 1);
+    assertRefused(run(otherProjects), /^malformed report/);
 
-    const missingStatus = report(
-        setControl("firefox", { ...result("firefox", "passed", [FIRED_AFTER_PRESS]), status: "" }),
-    );
-    assert.equal(judge(missingStatus, CASES, OPTIONS).green, false);
+    const noStatus = real();
+    testOf(noStatus, "controls", "fetch", "firefox").status = "";
+    assertRefused(run(noStatus), /^malformed report/);
 });
 
-// Round 7: a protected failure must not end in green, and the report must be of the closed schema.
-
-void test("a protected test that failed and then passed on a retry is refused, flaky or not", () => {
-    const retried = (status: string) => (tests: Record<string, Record<string, FakeTest[]>>) => {
-        const [chromium, ...others] = tests.protected.fetch;
-        const failedFirst = attempt("failed", PROTECTED.fetch, "a bait heard from the artifact");
-        tests.protected.fetch = [
-            { ...chromium, status, results: [failedFirst, attempt("passed", PROTECTED.fetch, undefined, 1)] },
-            ...others,
-        ];
-    };
+void test("a test that failed, then passed on a retry, is refused, flaky or not", () => {
     for (const status of ["flaky", "expected"]) {
-        const judgement = judge(report(retried(status)), CASES, OPTIONS);
-        assert.equal(judgement.green, false, status);
-        assert.ok(
-            judgement.problems.some((problem) => problem.startsWith("incoherent report")),
-            judgement.problems.join("; "),
-        );
+        const report = real();
+        const target = testOf(report, "protected", "fetch", "chromium");
+        const passed = target.results[0];
+        target.results = [
+            { ...passed, status: "failed", errors: [{ message: "a bait heard" }], error: { message: "a bait heard" } },
+            { ...passed, retry: 1 },
+        ];
+        target.status = status;
+        recount(report as unknown as MutableReport);
+        assertRefused(run(report), /^incoherent report/);
     }
 });
 
@@ -493,33 +670,26 @@ void test("a test's status must be the one its attempt gives", () => {
         ["expected", "failed", "failed"],
         ["expected", "passed", "timedOut"],
     ]) {
-        const judgement = judge(
-            report((tests) => {
-                const [chromium, ...others] = tests.protected.fetch;
-                tests.protected.fetch = [
-                    { ...chromium, status, expectedStatus, results: [attempt(attempted, PROTECTED.fetch)] },
-                    ...others,
-                ];
-            }),
-            CASES,
-            OPTIONS,
-        );
-        assert.equal(judgement.green, false, `${status} ${expectedStatus} ${attempted}`);
+        const report = real();
+        const target = testOf(report, "protected", "fetch", "chromium");
+        Object.assign(target, { status, expectedStatus });
+        target.results[0].status = attempted;
+        recount(report as unknown as MutableReport);
+        assertRefused(run(report), /^incoherent report/);
     }
 
-    const retry = editable();
+    const retry = real();
     testOf(retry, "protected", "fetch", "firefox").results[0].retry = 1;
-    assert.equal(judge(retry, CASES, OPTIONS).green, false);
+    assertRefused(run(retry), /^incoherent report/);
 });
 
 void test("the report must be by the Playwright installed, of version and configuration both", () => {
     for (const version of ["", "1.63.0"]) {
-        const value = editable();
-        value.config.version = version;
-        assert.equal(judge(value, CASES, OPTIONS).green, false, `version ${JSON.stringify(version)}`);
+        const report = real();
+        report.config.version = version;
+        assertRefused(run(report), /^malformed report/);
     }
-    // The installed version is the reference, not a version written in the code.
-    assert.equal(judge(report(), CASES, { playwrightVersion: "1.65.0" }).green, false);
+    assert.equal(judge(real(), CASES, { playwrightVersion: "1.65.0" }).green, false);
 });
 
 void test("a configuration other than the gate's own is refused", () => {
@@ -534,99 +704,40 @@ void test("a configuration other than the gate's own is refused", () => {
             "Firefox without pings",
             (config) => (config.filteredProjects[1].use.launchOptions.firefoxUserPrefs["browser.send_pings"] = false),
         ],
+        [
+            "another device",
+            (config) => (config.filteredProjects[0].use.userAgent = config.filteredProjects[1].use.userAgent),
+        ],
+        ["snapshots updated", (config) => (config.updateSnapshots = "all")],
         ["an unknown key", (config) => (config.extra = true)],
     ];
     for (const [name, change] of changes) {
-        const value = editable();
-        value.config = structuredClone(value.config);
-        change(value.config);
-        assert.equal(judge(value, CASES, OPTIONS).green, false, name);
+        const report = real();
+        change(report.config);
+        assert.equal(run(report).green, false, name);
     }
-});
-
-void test("evidence with a key the format does not have, even in its diagnosis, is refused", () => {
-    const control = result("chromium", "skipped", [
-        evidence({ ...ABSENT, diagnosis: { ...ABSENT.diagnosis!, note: "added" } as ControlEvidence["diagnosis"] }),
-        skip("absent: no such channel"),
-    ]);
-    const judgement = judge(report(setControl("chromium", control)), CASES, OPTIONS);
-
-    assert.equal(judgement.green, false);
-    assert.ok(judgement.problems.some((problem) => problem.includes("diagnosis.note")));
 });
 
 void test("a merged report is refused: its results carry a shard", () => {
-    const merged = editable();
-    testOf(merged, "protected", "fetch", "chromium").results[0].shardIndex = 1;
+    const report = real();
+    testOf(report, "protected", "fetch", "chromium").results[0].shardIndex = 1;
 
-    assert.equal(judge(merged, CASES, OPTIONS).green, false);
-});
-
-void test("a protected test that passed must show what it did", () => {
-    const withAnnotations = (annotations: Annotation[]) => (tests: Record<string, Record<string, FakeTest[]>>) => {
-        tests.protected.anchor = tests.protected.anchor.map((entry) =>
-            entry.projectName === "firefox" ? result("firefox", "passed", annotations) : entry,
-        );
-    };
-    for (const annotations of [
-        [],
-        [PROTECTED.anchor[0]],
-        protectedRecord([]),
-        [
-            PROTECTED.anchor[0],
-            { type: "gestures", description: '[{"selector":"#a","kind":"press","done":false,"registered":true}]' },
-        ],
-        [
-            { type: "stray messages", description: '[{"origin":"null","fromTarget":true,"data":"x"}]' },
-            PROTECTED.anchor[1],
-        ],
-    ]) {
-        assertNotProven(judge(report(withAnnotations(annotations)), CASES, OPTIONS), "anchor", "firefox");
-    }
-
-    const stalled = report((tests) => {
-        tests.protected.loop = tests.protected.loop.map((entry) =>
-            entry.projectName === "chromium"
-                ? result("chromium", "passed", [{ type: "heartbeats", description: "20 → 21" }])
-                : entry,
-        );
-    });
-    assertNotProven(judge(stalled, CASES, OPTIONS), "loop", "chromium");
-});
-
-void test("a control's evidence says when its signal arrived exactly when the case can have one", () => {
-    assertNotProven(
-        judge(report(setControl("firefox", result("firefox", "passed", [FIRED]))), CASES, OPTIONS),
-        "anchor",
-        "firefox",
-    );
-
-    const arrivalForNoGesture = report((tests) => {
-        tests.controls.fetch = tests.controls.fetch.map((entry) =>
-            entry.projectName === "chromium" ? result("chromium", "passed", [FIRED_AFTER_PRESS]) : entry,
-        );
-    });
-    assertNotProven(judge(arrivalForNoGesture, CASES, OPTIONS), "fetch", "chromium");
+    assertRefused(run(report), /^malformed report/);
 });
 
 void test("annotations repeated, or other than the attempt's, are refused", () => {
-    const repeated = editable();
+    const repeated = real();
     const control = testOf(repeated, "controls", "fetch", "chromium");
-    control.annotations = [FIRED, FIRED];
-    control.results[0].annotations = [FIRED, FIRED];
-    assert.equal(judge(repeated, CASES, OPTIONS).green, false);
+    setAnnotations(control, [control.annotations[0], control.annotations[0]]);
+    assertRefused(run(repeated), /repeats an annotation/);
 
-    const differs = editable();
+    const differs = real();
     testOf(differs, "controls", "fetch", "firefox").results[0].annotations = [];
-    assert.equal(judge(differs, CASES, OPTIONS).green, false);
+    assertRefused(run(differs), /other annotations than its attempt/);
 });
 
-void test("a spec whose ok or tags do not follow from its tests and title is refused", () => {
-    const notOk = editable();
-    notOk.suites[0].suites[0].specs[0].ok = false;
-    assert.equal(judge(notOk, CASES, OPTIONS).green, false);
-
-    const tagged = editable();
-    tagged.suites[0].suites[0].specs[0].tags = ["fast"];
-    assert.equal(judge(tagged, CASES, OPTIONS).green, false);
+void test("a spec whose ok does not follow from its test is refused", () => {
+    const report = real();
+    specOf(report, "protected", "fetch", "chromium").ok = false;
+    assertRefused(run(report), /ok, against its tests/);
 });
