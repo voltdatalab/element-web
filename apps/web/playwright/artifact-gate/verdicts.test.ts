@@ -33,12 +33,17 @@ const CASES: ExpectedCase[] = [
 type Annotation = { type: string; description?: string };
 interface FakeTest {
     projectName: string;
+    status: string;
     annotations: Annotation[];
     results: { status: string; error?: { message: string } }[];
 }
 
+/** Playwright's verdict on a test, from its last result. */
+const OUTCOME: Record<string, string> = { passed: "expected", skipped: "skipped", failed: "unexpected" };
+
 const result = (projectName: string, status: string, annotations: Annotation[] = [], error?: string): FakeTest => ({
     projectName,
+    status: OUTCOME[status] ?? "unexpected",
     annotations,
     results: [{ status, ...(error ? { error: { message: error } } : {}) }],
 });
@@ -72,7 +77,21 @@ function report(change: (tests: Record<string, Record<string, FakeTest[]>>) => v
         },
     };
     change(tests);
+    // Playwright's statistics count every test the report holds, by outcome.
+    const stats: Record<string, unknown> = {
+        startTime: "2026-12-02T00:00:00.000Z",
+        duration: 1,
+        expected: 0,
+        skipped: 0,
+        unexpected: 0,
+        flaky: 0,
+    };
+    for (const specs of Object.values(tests)) {
+        for (const results of Object.values(specs)) for (const entry of results) (stats[entry.status] as number)++;
+    }
     return {
+        config: { version: "1.64.0", projects: BROWSERS.map((name) => ({ name })) },
+        stats,
         errors: [],
         suites: [
             {
@@ -265,7 +284,9 @@ void test("evidence with fields of the wrong type, and reports of the wrong shap
         { ...ABSENT, phase: "elsewhere" },
         { ...ABSENT, actions: [{ selector: "#a", kind: "press", done: "yes", registered: true }] },
         { ...ABSENT, diagnosis: { kind: "console", text: 42 } },
-        { ...ABSENT, signalAt: "sometime" },
+        { ...ABSENT, arrival: "sometime" },
+        // A field the schema does not know is not evidence either.
+        { ...ABSENT, signalAt: "load" },
     ]) {
         const control = result("chromium", "skipped", [
             { type: "skip", description: "absent" },
@@ -280,4 +301,56 @@ void test("evidence with fields of the wrong type, and reports of the wrong shap
         assert.equal(judgement.green, false);
         assert.ok(judgement.problems.some((problem) => problem.startsWith("malformed report")));
     }
+});
+
+void test("tampered: an evidence annotation whose description is not a string is refused", () => {
+    // `JSON.parse` would read a one-string array as that string.
+    const control = result("firefox", "passed");
+    (control.annotations as unknown[]).push({
+        type: EVIDENCE_ANNOTATION,
+        description: [JSON.stringify({ phase: "frame", fired: true })],
+    });
+    const judgement = judge(report(setControl("firefox", control)), CASES);
+
+    assert.equal(judgement.green, false);
+    assert.ok(judgement.problems.some((problem) => problem.startsWith("malformed report")));
+});
+
+void test("tampered: a control that passed by firing only as a page of its own is not a pass", () => {
+    const topOnly = result("firefox", "passed", [evidence({ ...ABSENT, fired: true })]);
+    const judgement = judge(report(setControl("firefox", topOnly)), CASES);
+
+    assert.equal(judgement.green, false);
+    assert.equal(judgement.cells.get("anchor")!.get("firefox")!.verdict, "unjustified");
+    assert.match(judgement.cells.get("anchor")!.get("firefox")!.detail, /only as a page of its own/);
+});
+
+void test("tampered: a null annotation is refused, not a crash", () => {
+    const control = result("firefox", "passed", [FIRED]);
+    (control.annotations as unknown[]).push(null);
+
+    const judgement = judge(report(setControl("firefox", control)), CASES);
+
+    assert.equal(judgement.green, false);
+    assert.ok(judgement.problems.some((problem) => problem.startsWith("malformed report")));
+});
+
+void test("tampered: a report cut down to its suites and errors is refused", () => {
+    const { suites, errors } = report();
+    const judgement = judge({ suites, errors } as unknown as Report, CASES);
+
+    assert.equal(judgement.green, false);
+    assert.ok(judgement.problems.some((problem) => problem.startsWith("malformed report")));
+});
+
+void test("statistics that do not add up to the report's tests, or another gate's projects, are refused", () => {
+    const miscounted = report();
+    (miscounted.stats as Record<string, number>).skipped += 1;
+    assert.equal(judge(miscounted, CASES).green, false);
+
+    const otherProjects = { ...report(), config: { version: "1.64.0", projects: [{ name: "chromium" }] } };
+    assert.equal(judge(otherProjects, CASES).green, false);
+
+    const missingStatus = report(setControl("firefox", { ...result("firefox", "passed", [FIRED]), status: "" }));
+    assert.equal(judge(missingStatus, CASES).green, false);
 });
