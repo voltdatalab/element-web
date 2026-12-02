@@ -184,6 +184,20 @@ Para descartar o login de vez, pare o proxy e remova o volume `anthropic-proxy-d
 
 Testes offline (sem TTY, rede ou credenciais reais; upstream e endpoint de token falsos): `pnpm --filter @voltdatalab/anthropic-proxy test:unit` e `cd apps/agents && node --test src/pi.test.ts src/turnRecovery.test.ts src/store.test.ts`.
 
+## Cross-signing dos agentes
+
+Sem cross-signing, o Element marca cada mensagem de um agente como “criptografada por um dispositivo não verificado pelo dono”. Sempre que o cliente Matrix de um agente inicia (inclusive na retomada só da outbox), a API confere e completa, **com o token do próprio bot**, a identidade de cross-signing daquele usuário (`src/crossSigning.ts`):
+
+1. consulta `keys/query` e só prossegue se o dispositivo `CLAWDIA_<id>` publicado for o local (usuário, dispositivo, chave ed25519 e assinatura do próprio dispositivo);
+2. sem master key no servidor, gera as chaves master, self-signing e user-signing, **grava no banco antes de enviar** e publica por `keys/device_signing/upload` sem `auth`, o que o Synapse aceita no primeiro envio (MSC3967). Se o envio falhar, o próximo início reenvia as mesmas chaves;
+3. com a identidade publicada igual à local, assina o dispositivo se faltar uma assinatura válida e envia por `keys/signatures/upload`. Com tudo em ordem, nada é escrito.
+
+A etapa corre à parte: não atrasa o agente e uma falha não o interrompe. O log tem uma linha `Agent cross-signing <id do agente> <resultado>`, com no máximo os IDs das chaves públicas: `published`, `signed` ou `unchanged` indicam sucesso; `device_mismatch`, `uia_required`, `manual_replacement_required` e `failed <etapa>` pedem atenção. Não há nova tentativa antes do próximo início do cliente.
+
+**Chaves.** As seeds privadas ficam, sem cifra própria, na tabela `agent_cross_signing` de `agents.sqlite`, junto do token do bot. Nenhum arquivo novo é criado no estado. O banco e seus backups são sensíveis. Uma imagem anterior ignora a tabela; não a apague.
+
+**Limitação: troca manual.** A API apaga a senha do bot depois do login, então não responde à autenticação interativa exigida para substituir uma identidade. Se o servidor tiver uma master key sem as chaves privadas locais correspondentes (banco perdido ou restaurado de antes da publicação, identidade criada por outro cliente) ou uma self-signing key diferente, a API apenas avisa (`troca manual necessária`) e não escreve nada. A troca nunca é automática e ainda não há comando para ela. As chaves user-signing são publicadas, mas o agente não verifica outros usuários.
+
 ## Verificação
 
 No startup, `direct_map M_NOT_FOUND` pode ser um GET de `m.direct` que retornou 404: esse mapa é opcional. O SDK usa um mapa vazio e continua; não refaz a consulta imediatamente. Três GETs desse tipo, seguidos de `joined_rooms` e `/sync` com sucesso e de uma aprovação respondida, indicam ausência do mapa, não falha da ativação ou da delegação. Uma linha antiga `Matrix client operation failed` sozinha não identifica a operação: confira as contagens e os códigos do homeserver sem expor URLs, usuários ou salas.
