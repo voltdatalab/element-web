@@ -36,6 +36,7 @@ import {
     sendApprovalNotices,
 } from "./DelegationCommands.ts";
 import type { ResolvedFactory } from "./factoryTypes.ts";
+import { artifactEventContent } from "./artifactEvent.ts";
 
 /** Settings kept exclusively in the trusted service. */
 export interface AgentConfig {
@@ -553,13 +554,11 @@ export class AgentManager {
                     // Recheck the audience immediately before each artifact publication too.
                     const viewers = await bot.getJoinedRoomMembers(agent.room_id!);
                     if (!viewers.includes(agent.owner) || viewers.some((member) => !members.includes(member))) return;
-                    const fileEvent = await bot.crypto.encryptRoomEvent(agent.room_id!, "m.room.message", {
-                        "msgtype": "m.file",
-                        "body": path.posix.basename(artifact.path),
-                        "file": JSON.parse(media),
-                        "info": { mimetype: "text/plain", size: Buffer.byteLength(artifact.content) },
-                        "m.relates_to": { "m.in_reply_to": { event_id: message.event_id } },
-                    });
+                    const fileEvent = await bot.crypto.encryptRoomEvent(
+                        agent.room_id!,
+                        "m.room.message",
+                        artifactEventContent(artifact.path, artifact.content, JSON.parse(media), message.event_id),
+                    );
                     const fileTxn = createHash("sha256").update(`${agent.id}:${artifact.id}`).digest("hex");
                     if (!this.store.beginArtifact(agent.id, artifact.id, message.event_id)) return;
                     await bot.doRequest(
