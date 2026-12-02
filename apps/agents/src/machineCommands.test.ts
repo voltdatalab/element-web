@@ -111,6 +111,21 @@ void test("run_command output: a cut stream and an open private key are suppress
     assert.equal(presentStream("nada de segredo", {}), "nada de segredo");
 });
 
+void test("run_command output: an END of another type never closes a key; an incomplete stream is suppressed", () => {
+    assert.equal(
+        presentStream("-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END EC PRIVATE KEY-----\nresto", {}),
+        "[saída suprimida: chave privada sem o fim do bloco]",
+    );
+    assert.equal(
+        presentStream("-----BEGIN EC PRIVATE KEY-----\nA\n-----END EC PRIVATE KEY-----", {}),
+        "[segredo removido: chave privada]",
+    );
+    assert.equal(
+        presentStream("cedo\n", { bytes: 5, truncated: false, incomplete: true }),
+        "[saída suprimida: leitura incompleta]",
+    );
+});
+
 void test("run_command switch: off unless the agent UUID is listed; anything else refuses to start", () => {
     assert.equal(runCommandAgents({}).size, 0);
     const id = "0b7a3c7e-1d2f-4a5b-8c9d-0e1f2a3b4c5d";

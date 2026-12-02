@@ -165,14 +165,16 @@ function jwts(text: string): SecretMatch[] {
     return found;
 }
 
-/** A private key block runs from its BEGIN line to the matching END line; `end` is -1 when it never closes. */
+/**
+ * A private key block runs from its BEGIN line to the next END line with the same label; `end` is -1 when none
+ * follows. An END of another type never closes it.
+ */
 function privateKeys(text: string): SecretMatch[] {
     const found: SecretMatch[] = [];
-    for (const match of text.matchAll(/-----BEGIN [A-Z ]{0,40}PRIVATE KEY(?: BLOCK)?-----/g)) {
-        const close = /-----END [A-Z ]{0,40}PRIVATE KEY(?: BLOCK)?-----/g;
-        close.lastIndex = match.index + match[0].length;
-        const end = close.exec(text);
-        found.push({ kind: "private_key", start: match.index, end: end ? end.index + end[0].length : -1 });
+    for (const match of text.matchAll(/-----BEGIN (?<label>[A-Z ]{0,40}PRIVATE KEY(?: BLOCK)?)-----/g)) {
+        const close = `-----END ${match.groups!.label}-----`;
+        const at = text.indexOf(close, match.index + match[0].length);
+        found.push({ kind: "private_key", start: match.index, end: at < 0 ? -1 : at + close.length });
     }
     return found;
 }

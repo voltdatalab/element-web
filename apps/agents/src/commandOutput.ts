@@ -14,6 +14,8 @@ export const streamLimit = 16_384;
 export interface StreamMeta {
     bytes?: unknown;
     truncated?: unknown;
+    /** The guest stopped reading before the end of the stream. */
+    incomplete?: unknown;
 }
 
 /**
@@ -26,6 +28,7 @@ export function presentStream(text: unknown, meta: StreamMeta | undefined): stri
     const bytes = typeof meta?.bytes === "number" ? meta.bytes : Buffer.byteLength(raw);
     if (meta?.truncated === true || bytes > streamLimit || Buffer.byteLength(raw) > streamLimit)
         return `[saída suprimida: ${bytes} bytes; maior que 16 KiB]`;
+    if (meta?.incomplete === true) return "[saída suprimida: leitura incompleta]";
     const matches = secretMatches(raw);
     if (matches.some((match) => match.end < 0)) return "[saída suprimida: chave privada sem o fim do bloco]";
     let shown = "";
