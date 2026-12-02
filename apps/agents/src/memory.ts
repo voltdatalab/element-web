@@ -181,6 +181,8 @@ export const listPlaceholder = "Listagem de memória.";
 
 const helpReply =
     "Use !clawdia memoria para listar, !clawdia memoria lembrar <texto>, !clawdia memoria corrigir <id> <texto> ou !clawdia memoria esquecer <id>.";
+const audienceUnavailableReply =
+    "Memória não alterada: não consegui confirmar a tempo que esta DM é privada. Envie o comando de novo.";
 const roomReply =
     "A memória de salas compartilhadas ainda não está disponível. Os comandos de memória sem link de sala valem para esta DM.";
 
@@ -238,6 +240,8 @@ export class DmMemory {
     private readonly audience: () => Promise<boolean>;
     private readonly hold?: (work: Promise<unknown>) => void;
     private readonly now: () => number;
+    private readonly lookupMs: number;
+    private readonly budget: () => number;
     /** What the last request of each Pi file read; lost on restart, when no tool of that turn can run again. */
     public readonly reads = new Map<string, MemoryRead>();
     private queue: Promise<unknown> = Promise.resolve();
@@ -252,6 +256,10 @@ export class DmMemory {
             /** Keep the sync batch (and its cursor) waiting for an owner command's commit. */
             hold?: (work: Promise<unknown>) => void;
             now?: () => number;
+            /** Deadline of one audience lookup, default 10 s. */
+            lookupMs?: number;
+            /** What is left of the sync batch's budget for owner commands, in milliseconds. */
+            budget?: () => number;
         },
     ) {
         if (!agent.room_id) throw new Error("memory_without_dm");
@@ -263,6 +271,8 @@ export class DmMemory {
         this.audience = options.audience;
         this.hold = options.hold;
         this.now = options.now ?? Date.now;
+        this.lookupMs = options.lookupMs ?? 10_000;
+        this.budget = options.budget ?? (() => Number.POSITIVE_INFINITY);
     }
 
     /** The scope revision: the newest memory event of this DM. Any write, correction or retirement changes it. */
@@ -384,8 +394,8 @@ export class DmMemory {
     /** An agent tool call. The returned text is the whole tool result: a receipt or a refusal code. */
     public async toolWrite(call: MemoryToolWrite): Promise<string> {
         if (!call.requestEventId) return "memory_turn_unknown";
-        // 1. The audience, on the homeserver, outside the transaction.
-        if (!(await this.audience().catch(() => false))) return "memory_audience_changed";
+        // 1. The audience, on the homeserver, outside the transaction, with its own deadline.
+        if ((await this.checkAudience(this.lookupMs)) !== "private") return "memory_audience_changed";
         const read = this.reads.get(call.piFile);
         // 2. One write transaction.
         return this.transaction(() => {
@@ -407,7 +417,7 @@ export class DmMemory {
                 .get(this.agentId, call.requestEventId!, call.piFile, call.callId);
             if (prior) return `ok m${Number(prior.line_id)} v${Number(prior.version)}`;
             // 2.4 Only a read made by the request that produced this call counts, and it must not predate a
-            // retirement or correction made outside this turn.
+            // retirement or correction made outside this turn..
             if (!read || call.generationTask === undefined || read.task !== call.generationTask)
                 return "memory_stale_generation";
             const foreign = this.db
@@ -444,6 +454,22 @@ export class DmMemory {
         this.hold?.(work);
     }
 
+    /** The DM audience asked of the homeserver, within `ms`; a failure or a late answer is `unavailable`. */
+    private async checkAudience(ms: number): Promise<"private" | "changed" | "unavailable"> {
+        if (!(ms > 0)) return "unavailable";
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const late = new Promise<"unavailable">((resolve) => (timer = setTimeout(() => resolve("unavailable"), ms)));
+        const lookup = this.audience().then(
+            (ok) => (ok ? ("private" as const) : ("changed" as const)),
+            () => "unavailable" as const,
+        );
+        try {
+            return await Promise.race([lookup, late]);
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+
     private controlExists(eventId: string): boolean {
         return !!this.db
             .prepare("SELECT 1 FROM room_controls WHERE agent_id=? AND event_id=?")
@@ -453,8 +479,9 @@ export class DmMemory {
     private async apply(eventId: string, command: MemoryCommand): Promise<void> {
         if (this.controlExists(eventId)) return;
         const writes = command.kind === "add" || command.kind === "correct" || command.kind === "forget";
-        // A failed lookup refuses the command; the event is still consumed with that fixed reply.
-        const audience = writes ? await this.audience().catch(() => false) : true;
+        // A lookup that fails, answers late or finds the batch's budget spent refuses the command with a fixed reply:
+        // the event is consumed in its turn, so commits keep event order and a replay finds the row.
+        const audience = writes ? await this.checkAudience(Math.min(this.lookupMs, this.budget())) : "private";
         this.transaction(() => {
             if (this.controlExists(eventId)) return;
             let kind = "memory";
@@ -464,7 +491,8 @@ export class DmMemory {
                 reply = listPlaceholder;
             } else if (command.kind === "help") reply = helpReply;
             else if (command.kind === "room") reply = roomReply;
-            else if (!audience) reply = refusalReply("memory_audience_changed");
+            else if (audience === "unavailable") reply = audienceUnavailableReply;
+            else if (audience === "changed") reply = refusalReply("memory_audience_changed");
             else if (command.kind === "forget") {
                 const result = this.forget(command.line, eventId);
                 reply = result.ok ? forgetReply(command.line) : refusalReply(result.code, command.line);

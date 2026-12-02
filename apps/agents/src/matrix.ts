@@ -292,6 +292,7 @@ export class AgentManager {
                 ? new DmMemory(this.store.database, agent, botId, {
                       audience: async () => !this.closing && (await this.privateAudience(agent, bot)),
                       hold: (work) => (bot as Partial<AgentMatrixClient>).holdSync?.(work),
+                      budget: () => (bot as Partial<AgentMatrixClient>).holdBudget?.() ?? Number.POSITIVE_INFINITY,
                   })
                 : undefined;
             const machine = this.machine(agent);

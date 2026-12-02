@@ -423,9 +423,134 @@ void test("memory: a failed audience lookup consumes the command with a refusal 
     await f.sharing.tick();
     assert.deepEqual(
         f.sent.map((item) => item.body),
-        Array.from({ length: 2 }, () => "Memória não alterada: esta DM não está privada (só você e o agente)."),
+        [
+            "Memória não alterada: não consegui confirmar a tempo que esta DM é privada. Envie o comando de novo.",
+            "Memória não alterada: esta DM não está privada (só você e o agente).",
+        ],
     );
     assert.equal(f.store.database.prepare("SELECT count(*) AS n FROM memory_events").get()?.n, 0);
+});
+
+void test(
+    "memory: each lookup has a deadline and the batch a total budget; late commands are refused in order",
+    { timeout: 10_000 },
+    async (t) => {
+        const f = setup(t);
+        class TestClient extends AgentMatrixClient {
+            public run(batch: SharingSync): Promise<void> {
+                return this.processSync(batch);
+            }
+        }
+        const bot = new TestClient("https://test.invalid", "not-a-real-token");
+        bot.holdBudgetMs = 120;
+        let lookups = 0;
+        const memory = new DmMemory(f.store.database, f.agent, f.self, {
+            // The homeserver never answers.
+            audience: () => {
+                lookups += 1;
+                return new Promise(() => {});
+            },
+            hold: (work) => bot.holdSync(work),
+            lookupMs: 50,
+            budget: () => bot.holdBudget(),
+        });
+        const sharing = new RoomSharing(
+            f.agent,
+            f.bot as unknown as MatrixClient,
+            f.store,
+            { serverName: "test", stateDir: f.dir, model: "faux-1" },
+            undefined,
+            undefined,
+            memory,
+        );
+        bot.on("room.message", (room: string, event: Parameters<RoomSharing["receive"]>[1]) =>
+            sharing.receive(room, event),
+        );
+        const events = Array.from({ length: 10 }, (_, i) => ({
+            event_id: `$c${i}`,
+            sender: OWNER,
+            type: "m.room.message",
+            content: { msgtype: "m.text", body: `!clawdia memoria lembrar nota ${i}` },
+        }));
+        const started = Date.now();
+        await bot.run({ next_batch: "n", rooms: { join: { [DM]: { timeline: { events } } } } });
+        const elapsed = Date.now() - started;
+        // Three lookups at most fit the budget (50 ms each); the rest get no time and no lookup.
+        assert.ok(elapsed < 1_000, String(elapsed));
+        assert.ok(lookups >= 2 && lookups <= 3, String(lookups));
+        assert.deepEqual(
+            f.store.database
+                .prepare("SELECT event_id,reply FROM room_controls ORDER BY rowid")
+                .all()
+                .map((row) => [row.event_id, row.reply]),
+            events.map((event) => [
+                event.event_id,
+                "Memória não alterada: não consegui confirmar a tempo que esta DM é privada. Envie o comando de novo.",
+            ]),
+        );
+        assert.equal(f.store.database.prepare("SELECT count(*) AS n FROM memory_events").get()?.n, 0);
+    },
+);
+
+void test("memory: an event after an owner command in the same batch is dispatched only after that command committed", async (t) => {
+    let release: (ok: boolean) => void = () => {};
+    const gate = new Promise<boolean>((resolve) => (release = resolve));
+    const f = setup(t);
+    class TestClient extends AgentMatrixClient {
+        public run(batch: SharingSync): Promise<void> {
+            return this.processSync(batch);
+        }
+    }
+    const bot = new TestClient("https://test.invalid", "not-a-real-token");
+    const memory = new DmMemory(f.store.database, f.agent, f.self, {
+        audience: () => gate,
+        hold: (work) => bot.holdSync(work),
+    });
+    const sharing = new RoomSharing(
+        f.agent,
+        f.bot as unknown as MatrixClient,
+        f.store,
+        { serverName: "test", stateDir: f.dir, model: "faux-1" },
+        undefined,
+        undefined,
+        memory,
+    );
+    const notesAtDispatch: number[] = [];
+    bot.on("room.message", (room: string, event: Parameters<RoomSharing["receive"]>[1]) => {
+        if (event.event_id === "$text")
+            notesAtDispatch.push(Number(f.store.database.prepare("SELECT count(*) AS n FROM memory_lines").get()?.n));
+        sharing.receive(room, event);
+    });
+    const running = bot.run({
+        next_batch: "n",
+        rooms: {
+            join: {
+                [DM]: {
+                    timeline: {
+                        events: [
+                            {
+                                event_id: "$cmd",
+                                sender: OWNER,
+                                type: "m.room.message",
+                                content: { msgtype: "m.text", body: "!clawdia memoria lembrar Nota antes do texto" },
+                            },
+                            {
+                                event_id: "$text",
+                                sender: OWNER,
+                                type: "m.room.message",
+                                content: { msgtype: "m.text", body: "use a nota" },
+                            },
+                        ],
+                    },
+                },
+            },
+        },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(notesAtDispatch, []);
+    release(true);
+    await running;
+    assert.deepEqual(notesAtDispatch, [1]);
 });
 
 void test("memory: tool writes inject the block, answer without the text, refuse a stale generation and a stale version", async (t) => {
