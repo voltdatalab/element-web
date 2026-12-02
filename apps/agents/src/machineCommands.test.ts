@@ -415,6 +415,23 @@ void test("DM turn: an uncertain command replaces the model's answer with the fi
     assert.deepEqual(calls, ["run", "cancel", "runStatus", "release"]);
 });
 
+void test("DM restart: with the switch turned off, pending releases are still retried", async (t) => {
+    const { machine, calls } = fakeMachine();
+    const f = managerFixture(t, machine, false);
+    f.store.admit(f.agent, "$turn", "compile");
+    f.store.beginExecution("$turn");
+    const callId = commandCallId(f.agent.id, "$turn", "p1");
+    f.store.reserveCommand(f.agent.id, "$turn", "p1", callId, Date.now() + 90_000);
+    f.store.commandUncertain(callId, blockedTurnAnswer, false);
+    const bot = await f.manager.recover(f.agent);
+    await f.manager.drain(f.agent, bot);
+    for (let i = 0; i < 100 && f.store.command(callId)!.release_state !== "done"; i++)
+        await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(calls, ["release"]);
+    assert.equal(f.store.command(callId)!.release_state, "done");
+    assert.deepEqual(f.answers, [blockedTurnAnswer]);
+});
+
 void test("DM turn: with the switch off the model cannot reach the worker", async (t) => {
     const { machine, calls } = fakeMachine();
     const f = managerFixture(t, machine, false);

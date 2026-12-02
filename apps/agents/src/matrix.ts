@@ -306,15 +306,11 @@ export class AgentManager {
             const machine = this.machine(agent);
             if (machine && !recoveryOnly && !this.store.machineProvisioned(agent.id))
                 await this.prepareMachine(agent.id, machine);
-            const runner =
-                machine && this.config.runCommand?.has(agent.id)
-                    ? new MachineCommands(
-                          this.store,
-                          agent.id,
-                          machine,
-                          (event) => this.executing.get(agent.id) === event,
-                      )
-                    : undefined;
+            // Recovery of persisted reservations, releases and acknowledgements runs for every agent with a
+            // machine; only the tool itself depends on the switch.
+            const runner = machine
+                ? new MachineCommands(this.store, agent.id, machine, (event) => this.executing.get(agent.id) === event)
+                : undefined;
             if (runner) this.commands.set(agent.id, runner);
             this.openConversation.set(agent.id, async () => {
                 return PiConversation.open(
@@ -343,13 +339,14 @@ export class AgentManager {
                                   this.observing.get(agent.id)?.toolResult(file.path);
                               },
                               started: (tool) => this.observing.get(agent.id)?.toolStarted(tool),
-                              command: runner
-                                  ? {
-                                        commands: runner,
-                                        event: () => this.executing.get(agent.id),
-                                        blocked: (event) => this.store.turnBlocked(agent.id, event),
-                                    }
-                                  : undefined,
+                              command:
+                                  runner && this.config.runCommand?.has(agent.id)
+                                      ? {
+                                            commands: runner,
+                                            event: () => this.executing.get(agent.id),
+                                            blocked: (event) => this.store.turnBlocked(agent.id, event),
+                                        }
+                                      : undefined,
                           }
                         : undefined,
                     undefined,
