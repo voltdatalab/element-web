@@ -169,6 +169,10 @@ export async function main(): Promise<void> {
             modelTiers,
             secretBarrier: secretBarrierEnabled(),
             turnStatus: process.env.ELEMENT_AGENTS_TURN_STATUS === "1",
+            roomLedger: {
+                otherBots: (process.env.ELEMENT_AGENTS_OTHER_BOTS ?? "").split(",").filter(Boolean),
+                allowedUsers: allowed,
+            },
             ...(factories ? { delegation: factories } : {}),
         },
         store,

@@ -23,6 +23,7 @@ import {
     PiConversation,
     recordedConversationFile,
 } from "./pi.ts";
+import { RoomLedger } from "./roomLedger.ts";
 import { AgentMatrixClient } from "./AgentMatrixClient.ts";
 import { tierModel, type ModelTiers } from "./modelTiers.ts";
 import { RoomSharing } from "./RoomSharing.ts";
@@ -57,6 +58,8 @@ export interface AgentConfig {
      * board is never built: no status is encrypted, edited or reconciled, and only typing shows activity.
      */
     turnStatus?: boolean;
+    /** Agent-to-agent control, slice 1 (shadow): other agents and people exempt from the room window. */
+    roomLedger?: { otherBots?: Iterable<string>; allowedUsers?: Iterable<string> };
 }
 
 /** Provision and run the private Matrix device and Pi conversation of each agent. */
@@ -79,13 +82,16 @@ export class AgentManager {
     private readonly config: AgentConfig;
     public readonly store: AgentStore;
     private readonly retry: ReturnType<typeof setInterval>;
+    private readonly ledger: RoomLedger;
 
     public constructor(config: AgentConfig, store: AgentStore) {
         store.assertFactoryBindings(config.delegation);
         if (config.delegation) store.assertDelegationProvider(conversationFileName());
         this.config = config;
         this.store = store;
+        this.ledger = new RoomLedger(store.database, { serverName: config.serverName, ...config.roomLedger });
         this.retry = setInterval(() => {
+            this.ledger.tick();
             for (const [id, work] of this.running) {
                 void work
                     .then(async (bot) => {
@@ -347,10 +353,17 @@ export class AgentManager {
             let privateAudience = false;
             let anchored = false;
             bot.decisionsEnabled = !!commands;
+            // The shadow ledger runs after the room checks that suspend grants, and never throws.
+            const observe = (batch: Parameters<RoomSharing["beforeSync"]>[0]): void =>
+                this.ledger.observe(agent.id, batch, () => bot.storageProvider.getSyncToken());
             bot.beforeSync = !commands
-                ? (batch) => sharing.beforeSync(batch)
+                ? (batch) => {
+                      sharing.beforeSync(batch);
+                      observe(batch);
+                  }
                 : async (batch) => {
                       sharing.beforeSync(batch);
+                      observe(batch);
                       privateAudience = false;
                       const timeline = batch.rooms?.join?.[agent.room_id!]?.timeline?.events ?? [];
                       if (commands) {
@@ -381,6 +394,7 @@ export class AgentManager {
                   };
             bot.afterSync = (batch) => {
                 sharing.afterSync(batch);
+                this.ledger.completed(agent.id);
                 if (commands) this.store.ownerSync(agent.id, anchored ? batch.next_batch : null);
                 void sharing.tick();
             };
@@ -407,6 +421,7 @@ export class AgentManager {
                 }
                 if (event.type !== "m.room.message" || !event.content) return;
                 const warning = sharing.receive(roomId, event, privateAudience);
+                this.ledger.received(agent.id, roomId, event);
                 if (warning) this.notify(agent, bot);
                 void sharing.tick();
                 // An owner delegation command may have queued a DM turn or a fixed reply.
