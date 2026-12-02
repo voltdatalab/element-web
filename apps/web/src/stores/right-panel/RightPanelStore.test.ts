@@ -9,7 +9,7 @@ Please see LICENSE files in the repository root for full details.
 // @vitest-environment happy-dom
 
 import { vi, describe, it, expect, afterEach, beforeEach, type MockedObject } from "vitest";
-import { type MatrixClient, type MatrixEvent, RoomMember } from "matrix-js-sdk/src/matrix";
+import { EventType, type MatrixClient, MatrixEvent, MsgType, RoomMember } from "matrix-js-sdk/src/matrix";
 import { stubClient } from "test-utils";
 
 import { MatrixClientPeg } from "../../MatrixClientPeg";
@@ -19,6 +19,7 @@ import defaultDispatcher from "../../dispatcher/dispatcher";
 import { type ActiveRoomChangedPayload } from "../../dispatcher/payloads/ActiveRoomChangedPayload";
 import RightPanelStore from "./RightPanelStore";
 import { RightPanelPhases } from "./RightPanelStorePhases";
+import { type IRightPanelCard } from "./RightPanelStoreIPanelState";
 import SettingsStore from "../../settings/SettingsStore";
 import { SettingLevel } from "../../settings/SettingLevel";
 import { pendingVerificationRequestForUser } from "../../verification.ts";
@@ -146,14 +147,34 @@ describe("RightPanelStore", () => {
             expect(store.currentCardForRoom("!1:example.org").state?.initialEvent?.getId()).toEqual("$two");
         });
         describe("DocumentViewer", () => {
-            const documentCard = {
+            /** A real PDF attachment, since the card is checked against the viewer for its event. */
+            const pdfEvent = (roomId = "!1:example.org"): MatrixEvent =>
+                new MatrixEvent({
+                    room_id: roomId,
+                    sender: "@user:example.org",
+                    event_id: "$document",
+                    type: EventType.RoomMessage,
+                    content: {
+                        body: "spec.pdf",
+                        msgtype: MsgType.File,
+                        url: "mxc://example.org/spec",
+                        info: { mimetype: "application/pdf" },
+                    },
+                });
+            const documentCard = (): IRightPanelCard => ({
                 phase: RightPanelPhases.DocumentViewer,
-                state: { documentViewerEvent: { getId: () => "$document" } as unknown as MatrixEvent },
-            };
+                state: { documentViewerEvent: pdfEvent() },
+            });
 
+            const setLab = (name: "feature_pdf_viewer" | "feature_agent_artifacts", enabled: boolean | null) =>
+                SettingsStore.setValue(name, null, SettingLevel.DEVICE, enabled);
             /** The viewers sit behind a lab, so the card is only valid while that is on. */
-            const setDocumentPreviewsLab = (enabled: boolean): Promise<void> =>
-                SettingsStore.setValue("feature_pdf_viewer", null, SettingLevel.DEVICE, enabled);
+            const setDocumentPreviewsLab = (enabled: boolean): Promise<void> => setLab("feature_pdf_viewer", enabled);
+
+            afterEach(async () => {
+                await setLab("feature_pdf_viewer", null);
+                await setLab("feature_agent_artifacts", null);
+            });
 
             it("drops a card with no event to display", async () => {
                 await setDocumentPreviewsLab(true);
@@ -167,10 +188,7 @@ describe("RightPanelStore", () => {
             it("opens the card for the event when the open action is dispatched", async () => {
                 await setDocumentPreviewsLab(true);
                 await viewRoom("!1:example.org");
-                const event = {
-                    getId: () => "$document",
-                    getRoomId: () => "!1:example.org",
-                } as unknown as MatrixEvent;
+                const event = pdfEvent();
 
                 defaultDispatcher.dispatch({ action: Action.OpenDocumentViewer, event }, true);
 
@@ -183,7 +201,7 @@ describe("RightPanelStore", () => {
                 await setDocumentPreviewsLab(true);
                 await viewRoom("!1:example.org");
 
-                store.setCard(documentCard, true, "!1:example.org");
+                store.setCard(documentCard(), true, "!1:example.org");
 
                 expect(store.currentCardForRoom("!1:example.org").phase).toEqual(RightPanelPhases.DocumentViewer);
             });
@@ -192,23 +210,36 @@ describe("RightPanelStore", () => {
                 await setDocumentPreviewsLab(false);
                 await viewRoom("!1:example.org");
 
-                store.setCard(documentCard, true, "!1:example.org");
+                store.setCard(documentCard(), true, "!1:example.org");
 
                 expect(store.roomPhaseHistory).toEqual([]);
             });
 
-            it("keeps the card while only the agent artifacts lab is on", async () => {
+            it("drops a PDF card while only the agent artifacts lab is on", async () => {
                 await setDocumentPreviewsLab(false);
-                await SettingsStore.setValue("feature_agent_artifacts", null, SettingLevel.DEVICE, true);
-                try {
-                    await viewRoom("!1:example.org");
+                await setLab("feature_agent_artifacts", true);
+                await viewRoom("!1:example.org");
 
-                    store.setCard(documentCard, true, "!1:example.org");
+                store.setCard(documentCard(), true, "!1:example.org");
 
-                    expect(store.currentCardForRoom("!1:example.org").phase).toEqual(RightPanelPhases.DocumentViewer);
-                } finally {
-                    await SettingsStore.setValue("feature_agent_artifacts", null, SettingLevel.DEVICE, null);
-                }
+                expect(store.roomPhaseHistory).toEqual([]);
+            });
+
+            it("drops a PDF card left open when its lab is turned off while the room is not viewed", async () => {
+                await setDocumentPreviewsLab(true);
+                await setLab("feature_agent_artifacts", true);
+                await viewRoom("!1:example.org");
+                store.setCard(documentCard(), true, "!1:example.org");
+                expect(store.currentCardForRoom("!1:example.org").phase).toEqual(RightPanelPhases.DocumentViewer);
+
+                await viewRoom("!2:example.org");
+                await setDocumentPreviewsLab(false);
+                await viewRoom("!1:example.org");
+
+                expect(store.currentCardForRoom("!1:example.org").phase).not.toEqual(RightPanelPhases.DocumentViewer);
+                expect(store.roomPhaseHistory.some((card) => card.phase === RightPanelPhases.DocumentViewer)).toBe(
+                    false,
+                );
             });
         });
         it("history is generated for certain phases", async () => {

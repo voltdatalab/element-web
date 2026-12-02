@@ -29,6 +29,7 @@ import { type ActiveRoomChangedPayload } from "../../dispatcher/payloads/ActiveR
 import { type OpenDocumentViewerPayload } from "../../dispatcher/payloads/OpenDocumentViewerPayload";
 import { SDKContextClass } from "../../contexts/SDKContextClass";
 import { MatrixClientPeg } from "../../MatrixClientPeg";
+import { documentViewerForEvent } from "../../utils/documentViewer";
 
 /**
  * @see RightPanelStore#generateHistoryForPhase
@@ -388,19 +389,15 @@ export default class RightPanelStore extends ReadyWatchingStore {
                 }
                 return !!card.state?.widgetId;
             case RightPanelPhases.DocumentViewer:
-                // Also drop a card stored before the labs were turned off, so disabling them closes any
-                // viewer that was left open rather than restoring it on the next load. With one lab still on,
-                // the card itself refuses an event whose viewer is off.
-                if (
-                    !SettingsStore.getValue("feature_pdf_viewer") &&
-                    !SettingsStore.getValue("feature_agent_artifacts")
-                ) {
-                    return false;
-                }
                 if (!card.state?.documentViewerEvent) {
                     logger.warn("removed card from right panel because of missing documentViewerEvent in card state");
+                    return false;
                 }
-                return !!card.state?.documentViewerEvent;
+                // Also drop a card whose viewer's lab has been turned off since, so disabling a lab closes any
+                // viewer it left open rather than restoring it on the next load. The lab that counts is the one
+                // of the viewer for this event: a PDF card goes with the document previews lab even while the
+                // artifacts lab is on.
+                return !!documentViewerForEvent(card.state.documentViewerEvent);
         }
         return true;
     }
