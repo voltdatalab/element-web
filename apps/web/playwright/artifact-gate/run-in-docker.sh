@@ -12,6 +12,9 @@ root="$(cd "$(dirname "$0")/../../../.." && pwd)"
 output="${ARTIFACT_GATE_OUTPUT:-$(mktemp -d)}"
 version="$(node -p "require('$root/node_modules/@playwright/test/package.json').version")"
 
+# The verdict's own tests first: a summary that cannot be trusted makes the run pointless.
+node --test "$root/apps/web/playwright/artifact-gate/verdicts.test.ts"
+
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
     (cd "$root/apps/web" && pnpm build)
 fi

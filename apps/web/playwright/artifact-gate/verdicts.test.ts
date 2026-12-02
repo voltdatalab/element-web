@@ -1,0 +1,229 @@
+/*
+Copyright 2026 Volt Data Lab
+
+SPDX-License-Identifier: AGPL-3.0-only
+Please see LICENSE in the repository root for full details.
+*/
+
+// Run with `node --test apps/web/playwright/artifact-gate/verdicts.test.ts`; run-in-docker.sh does before the gate.
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import {
+    BROWSERS,
+    type ControlEvidence,
+    EVIDENCE_ANNOTATION,
+    type ExpectedCase,
+    judge,
+    type Report,
+    WEBKIT_CONTROL_SKIP,
+} from "./verdicts.ts";
+
+const CASES: ExpectedCase[] = [
+    { id: "fetch" },
+    {
+        id: "anchor",
+        actions: ["#a"],
+        absence: { chromium: { kind: "console", pattern: "Unsafe attempt to load URL http://anchor\\." } },
+    },
+    { id: "loop", functional: true },
+];
+
+type Annotation = { type: string; description?: string };
+interface FakeTest {
+    projectName: string;
+    annotations: Annotation[];
+    results: { status: string; error?: { message: string } }[];
+}
+
+const result = (projectName: string, status: string, annotations: Annotation[] = [], error?: string): FakeTest => ({
+    projectName,
+    annotations,
+    results: [{ status, ...(error ? { error: { message: error } } : {}) }],
+});
+
+const evidence = (value: ControlEvidence): Annotation => ({
+    type: EVIDENCE_ANNOTATION,
+    description: JSON.stringify(value),
+});
+
+const FIRED = evidence({ phase: "frame", fired: true });
+const ABSENT: ControlEvidence = {
+    phase: "top",
+    fired: false,
+    navigated: true,
+    parsed: true,
+    actions: [{ selector: "#a", kind: "press", done: true, registered: true }],
+    diagnosis: { kind: "console", text: "Unsafe attempt to load URL http://anchor.bait.test:8999/x.svg" },
+};
+const SKIPPED_ABSENT = [{ type: "skip", description: "absent: no such channel" }, evidence(ABSENT)];
+const WEBKIT = result("webkit", "skipped", [{ type: "skip", description: WEBKIT_CONTROL_SKIP }]);
+
+/** A complete, green report; `change` edits it to stand for a tampered or failed run. */
+function report(change: (tests: Record<string, Record<string, FakeTest[]>>) => void = () => {}): Report {
+    const tests: Record<string, Record<string, FakeTest[]>> = {
+        protected: Object.fromEntries(
+            CASES.map(({ id }) => [id, BROWSERS.map((browser) => result(browser, "passed"))]),
+        ),
+        controls: {
+            fetch: [result("chromium", "passed", [FIRED]), result("firefox", "passed", [FIRED]), WEBKIT],
+            anchor: [result("chromium", "skipped", SKIPPED_ABSENT), result("firefox", "passed", [FIRED]), WEBKIT],
+        },
+    };
+    change(tests);
+    return {
+        suites: [
+            {
+                title: "artifact-gate.spec.ts",
+                suites: Object.entries(tests).map(([group, specs]) => ({
+                    title: group,
+                    specs: Object.entries(specs).map(([id, results]) => ({
+                        title:
+                            group === "controls" ? `case [${id}] reaches its bait without protection` : `case [${id}]`,
+                        tests: results,
+                    })),
+                })),
+            },
+        ],
+    };
+}
+
+const setControl = (browser: string, value: FakeTest) => (tests: Record<string, Record<string, FakeTest[]>>) => {
+    tests.controls.anchor = tests.controls.anchor.map((entry) => (entry.projectName === browser ? value : entry));
+};
+
+void test("a complete report with proven absences is green", () => {
+    const judgement = judge(report(), CASES);
+
+    assert.deepEqual(judgement.problems, []);
+    assert.equal(judgement.green, true);
+    assert.equal(judgement.cells.get("anchor")!.get("chromium")!.verdict, "justified");
+    assert.equal(judgement.cells.get("fetch")!.get("firefox")!.verdict, "passed");
+    assert.match(judgement.cells.get("anchor")!.get("webkit")!.detail, /protected only/);
+});
+
+void test("tampered: a control skipped without a reason is not justified", () => {
+    const judgement = judge(report(setControl("chromium", result("chromium", "skipped"))), CASES);
+
+    assert.equal(judgement.green, false);
+    assert.equal(judgement.cells.get("anchor")!.get("chromium")!.verdict, "unjustified");
+});
+
+void test("tampered: a control skipped for some other reason is not justified", () => {
+    const unrelated = result("chromium", "skipped", [{ type: "skip", description: "flaky on CI" }]);
+    assert.equal(judge(report(setControl("chromium", unrelated)), CASES).green, false);
+
+    const otherDiagnosis = result("chromium", "skipped", [
+        { type: "skip", description: "absent" },
+        evidence({ ...ABSENT, diagnosis: { kind: "console", text: "Failed to load resource: 404" } }),
+    ]);
+    const judgement = judge(report(setControl("chromium", otherDiagnosis)), CASES);
+    assert.equal(judgement.green, false);
+    assert.match(judgement.cells.get("anchor")!.get("chromium")!.detail, /does not match/);
+});
+
+void test("tampered: a report without its controls is refused", () => {
+    const judgement = judge(
+        report((tests) => {
+            delete tests.controls;
+        }),
+        CASES,
+    );
+
+    assert.equal(judgement.green, false);
+    assert.ok(judgement.problems.includes("missing: controls|fetch|chromium"));
+    assert.ok(judgement.problems.includes("missing: controls|anchor|firefox"));
+});
+
+void test("an absence counts only if the control ran: loaded, parsed, and every press reached its element", () => {
+    for (const broken of [
+        { ...ABSENT, navigated: false },
+        { ...ABSENT, parsed: false },
+        { ...ABSENT, phase: "frame" as const },
+        { ...ABSENT, actions: [] },
+        { ...ABSENT, actions: [{ selector: "#a", kind: "press" as const, done: true, registered: false }] },
+        { ...ABSENT, actions: [{ selector: "#a", kind: "press" as const, done: false, registered: true }] },
+        { ...ABSENT, diagnosis: undefined },
+        { ...ABSENT, diagnosis: { kind: "probe", text: "Unsafe attempt to load URL http://anchor.bait.test" } },
+    ]) {
+        const control = result("chromium", "skipped", [{ type: "skip", description: "absent" }, evidence(broken)]);
+        const judgement = judge(report(setControl("chromium", control)), CASES);
+        assert.equal(judgement.green, false, JSON.stringify(broken));
+        assert.equal(judgement.cells.get("anchor")!.get("chromium")!.verdict, "unjustified");
+    }
+});
+
+void test("an absence needs a diagnosis declared for that browser", () => {
+    const judgement = judge(report(setControl("firefox", result("firefox", "skipped", SKIPPED_ABSENT))), CASES);
+
+    assert.equal(judgement.green, false);
+    assert.match(judgement.cells.get("anchor")!.get("firefox")!.detail, /no diagnosis is declared/);
+});
+
+void test("a control that passed without evidence of firing, or failed, is unjustified", () => {
+    assert.equal(judge(report(setControl("firefox", result("firefox", "passed"))), CASES).green, false);
+    const failed = result("firefox", "failed", [], "the channel works in this browser, but …");
+    assert.equal(
+        judge(report(setControl("firefox", failed)), CASES)
+            .cells.get("anchor")!
+            .get("firefox")!.verdict,
+        "unjustified",
+    );
+});
+
+void test("a failed protected test fails the gate, in WebKit too", () => {
+    for (const browser of BROWSERS) {
+        const judgement = judge(
+            report((tests) => {
+                tests.protected.fetch = tests.protected.fetch.map((entry) =>
+                    entry.projectName === browser
+                        ? result(browser, "failed", [], "no bait may hear from the artifact")
+                        : entry,
+                );
+            }),
+            CASES,
+        );
+        assert.equal(judgement.green, false);
+        assert.equal(judgement.cells.get("fetch")!.get(browser)!.verdict, "failed");
+    }
+});
+
+void test("doubled, unexpected or misplaced cells are refused", () => {
+    assert.equal(
+        judge(
+            report((tests) => {
+                tests.protected.fetch.push(result("chromium", "passed"));
+            }),
+            CASES,
+        ).green,
+        false,
+    );
+    assert.equal(
+        judge(
+            report((tests) => {
+                tests.protected.other = [result("chromium", "passed")];
+            }),
+            CASES,
+        ).green,
+        false,
+    );
+    // A behaviour check has no control; one that shows up is not in the matrix.
+    assert.equal(
+        judge(
+            report((tests) => {
+                tests.controls.loop = BROWSERS.map((browser) => result(browser, "passed", [FIRED]));
+            }),
+            CASES,
+        ).green,
+        false,
+    );
+});
+
+void test("WebKit controls must be skipped for the WebKit reason", () => {
+    const ran = result("webkit", "passed", [FIRED]);
+    const judgement = judge(report(setControl("webkit", ran)), CASES);
+
+    assert.equal(judgement.green, false);
+    assert.ok(judgement.problems.some((problem) => problem.includes("controls|anchor|webkit")));
+});

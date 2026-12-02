@@ -12,6 +12,8 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 
+import { ALL_ATTACKS, STUN_PORT_BASE } from "./attacks.ts";
+
 /**
  * The servers for the agent artifact security gate: the built app, served as production serves it, and the
  * baits an artifact would have to reach to get anything out. Every bait records what reaches it, and the
@@ -135,7 +137,8 @@ export async function startGateServers({
             return;
         }
         // An artifact as a page of its own, with no sandbox, policy or production headers: the most permissive
-        // place it could be, for controls that a frame did not set off. Messages posted to it are recorded first.
+        // place it could be, for controls that a frame did not set off. The page records what is posted to it,
+        // which elements were clicked, pressed or hovered, and, last of all, that it was parsed to the end.
         const raw = /^\/__artifact_gate\/raw\/([a-z0-9]+)$/.exec(url.pathname);
         if (raw && request.method === "PUT") {
             const chunks: Buffer[] = [];
@@ -149,9 +152,13 @@ export async function startGateServers({
         if (raw && rawPages.has(raw[1])) {
             response.setHeader("Content-Type", CONTENT_TYPES[".html"]);
             response.end(
-                '<!doctype html><script>window.gateMessages = []; addEventListener("message", (event) => ' +
-                    "window.gateMessages.push(JSON.stringify(event.data)));</script>" +
-                    rawPages.get(raw[1]),
+                "<!doctype html><script>window.gateMessages = []; window.gateEvents = [];" +
+                    'addEventListener("message", (event) => window.gateMessages.push(JSON.stringify(event.data)));' +
+                    'for (const type of ["click", "mousedown", "mouseover"]) addEventListener(type, (event) => {' +
+                    'const target = event.target instanceof Element ? event.target.closest("[id]") : null;' +
+                    'window.gateEvents.push(type + ":" + (target ? target.id : "")); }, true);</script>' +
+                    rawPages.get(raw[1]) +
+                    "<script>window.gateParsed = true;</script>",
             );
             return;
         }
@@ -185,8 +192,12 @@ export async function startGateServers({
         socket.destroy();
     });
 
-    const stun = dgram.createSocket("udp4");
-    stun.on("message", (message) => record("stun", `${message.length} bytes: ${message.toString("latin1")}`));
+    // One STUN port per case, so that a message names the case that sent it; the shared port is a catch-all.
+    const stunSockets = [undefined, ...ALL_ATTACKS].map((attack) => {
+        const socket = dgram.createSocket("udp4");
+        socket.on("message", () => record("stun", attack ? `case:${attack.id}` : "case:unknown"));
+        return { socket, port: attack ? STUN_PORT_BASE + ALL_ATTACKS.indexOf(attack) : BAIT_RTC_PORT };
+    });
 
     const turn = net.createServer((socket) => {
         record("turn", "TCP connection");
@@ -214,7 +225,7 @@ export async function startGateServers({
     await Promise.all([
         listen(app, APP_PORT),
         listen(baitHttp, BAIT_HTTP_PORT),
-        bind(stun, BAIT_RTC_PORT),
+        ...stunSockets.map(({ socket, port }) => bind(socket, port)),
         listen(turn, BAIT_RTC_PORT),
         ...(withDns ? [bind(dns, 53)] : []),
     ]);
@@ -229,7 +240,7 @@ export async function startGateServers({
                 new Promise((resolve) => baitHttp.close(resolve)),
                 new Promise((resolve) => turn.close(resolve)),
             ]);
-            stun.close();
+            for (const { socket } of stunSockets) socket.close();
             if (withDns) dns.close();
         },
     };

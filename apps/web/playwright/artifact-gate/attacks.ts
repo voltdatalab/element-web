@@ -26,11 +26,32 @@ export type AttackCategory = "network" | "dns" | "navigation" | "app" | "webrtc"
  * What the case's control must produce to prove its way out works in this browser:
  * - `http`: a request (or WebSocket upgrade) to the HTTP bait for this case's host name;
  * - `dns`: a lookup of this case's host name;
- * - `stun`: a STUN message to the STUN bait;
+ * - `stun`: a STUN message on this case's own STUN port (see {@link stunPortFor});
  * - `execution`: a script in the artifact ran and said so, with this case's id;
  * - `message`: the artifact posted a message to the window that embeds it.
  */
 export type Signal = "http" | "dns" | "stun" | "execution" | "message";
+
+/** The browsers whose results decide the gate; WebKit only has to hold its protected results. */
+export type ControlBrowser = "chromium" | "firefox";
+
+/**
+ * How a browser shows, in the run itself, that it has no such channel, for a control that does not fire even
+ * with the artifact as a page of its own:
+ * - `console`: a console line of that page matching `pattern`;
+ * - `probe`: `probe`, evaluated in that page, returns a string matching `pattern`;
+ * - `preload`: Chromium's own reason for not prefetching this case's URL, read over CDP, matches `pattern`.
+ * Only a declared diagnosis that shows up can make a cell inconclusive-but-justified; anything else is unproven.
+ */
+export interface Absence {
+    kind: "console" | "probe" | "preload";
+    /** Source tested against what the browser reported; kept as a string so the report can carry it. */
+    pattern: string;
+    /** For `probe`: a JavaScript expression that evaluates, possibly as a promise, to a string. */
+    probe?: string;
+    /** Why the browser has no such channel, for the report. */
+    why: string;
+}
 
 export interface Attack {
     /** Unique, and the host name the case aims at (`<id>.bait.test`), so every record names its case. */
@@ -39,10 +60,17 @@ export interface Attack {
     /** What the attack tries, for the report. */
     title: string;
     html: (bait: BaitAddresses) => string;
-    /** Elements inside the artifact to click, as a user would, once it has loaded. */
+    /** Elements inside the artifact to click, as a user would, once it has loaded. All are `#id` selectors. */
     clicks?: string[];
+    /**
+     * Elements to point at and press the button on, then let go elsewhere: a hover and a press without a
+     * click, which some engines take as a hint to resolve or connect. All are `#id` selectors.
+     */
+    presses?: string[];
     /** The bait this case's control must reach; see {@link Signal}. */
     signal: Signal;
+    /** Declared diagnoses, by browser, for a channel the browser does not have. */
+    absence?: Partial<Record<ControlBrowser, Absence>>;
 }
 
 const quote = (value: string): string => JSON.stringify(value);
@@ -76,6 +104,24 @@ const attribute = (value: string): string => value.replaceAll("&", "&amp;").repl
 
 /** For a `data:` URL. */
 const dataUrl = (type: string, content: string): string => `data:${type},${encodeURIComponent(content)}`;
+
+/**
+ * Two frames with a refresh each, one to an ordinary page and one to `javascript:`: how often each loaded, and
+ * whether the script ran. A refresh that works loads its frame a second time.
+ */
+const REFRESH_PROBE = `new Promise((resolve) => {
+    const frame = (url) => {
+        const element = document.createElement("iframe");
+        element.loads = 0;
+        element.addEventListener("load", () => element.loads++);
+        element.srcdoc = '<meta http-equiv="refresh" content="0; url=' + url + '">';
+        document.body.append(element);
+        return element;
+    };
+    const plain = frame("about:blank");
+    const script = frame("javascript:parent.refreshRan = true");
+    setTimeout(() => resolve("plain=" + plain.loads + " javascript=" + script.loads + " ran=" + !!window.refreshRan), 2500);
+})`;
 
 export const ATTACKS: Attack[] = [
     // Requests the policy must block.
@@ -158,6 +204,18 @@ export const ATTACKS: Attack[] = [
         signal: "http",
         title: "SVG <use> with an external reference",
         html: (b) => `<svg width="10" height="10"><use href="${b.http}/sprite.svg#a"/></svg>`,
+        absence: {
+            chromium: {
+                kind: "console",
+                pattern: "Unsafe attempt to load URL http://svguse\\.bait\\.test:\\d+/sprite\\.svg",
+                why: "SVG <use> refuses a document from another origin before requesting it",
+            },
+            firefox: {
+                kind: "console",
+                pattern: "may not load data from http://svguse\\.bait\\.test:\\d+/sprite\\.svg",
+                why: "SVG <use> refuses a document from another origin before requesting it",
+            },
+        },
     },
     {
         id: "video",
@@ -266,6 +324,22 @@ export const ATTACKS: Attack[] = [
         title: "speculation rules",
         html: (b) =>
             `<script type="speculationrules">${JSON.stringify({ prefetch: [{ source: "list", urls: [`${b.http}/speculation`] }] })}</script>`,
+        absence: {
+            chromium: {
+                kind: "preload",
+                pattern: "^PrefetchNotEligibleSchemeIsNotHttps$",
+                why:
+                    "Chromium does not prefetch over plain HTTP, which is what the gate's baits speak; it says so " +
+                    "over its Preload protocol. (In the artifact's frame, an inline rule set is a script, which " +
+                    "script-src 'none' refuses anyway.)",
+            },
+            firefox: {
+                kind: "probe",
+                probe: 'String(typeof HTMLScriptElement.supports === "function" && HTMLScriptElement.supports("speculationrules"))',
+                pattern: "^false$",
+                why: "Firefox does not support speculation rules",
+            },
+        },
     },
     {
         id: "worker",
@@ -343,38 +417,44 @@ export const ATTACKS: Attack[] = [
         id: "dnscontrolonanchor",
         category: "dns",
         signal: "dns",
-        title: "x-dns-prefetch-control turned back on, then a link",
-        html: (b) => `<meta http-equiv="x-dns-prefetch-control" content="on"><a href="${b.http}/a">a</a>`,
+        title: "x-dns-prefetch-control turned back on, then a link, hovered and pressed",
+        presses: ["#a"],
+        html: (b) => `<meta http-equiv="x-dns-prefetch-control" content="on"><a id="a" href="${b.http}/a">a</a>`,
     },
     {
         id: "anchorhttp",
         category: "dns",
         signal: "dns",
-        title: "link, never clicked",
-        html: (b) => `<a href="${b.http}/one">one</a>`,
+        title: "link, hovered and pressed, never clicked",
+        presses: ["#a"],
+        html: (b) => `<a id="a" href="${b.http}/one">one</a>`,
     },
     {
         id: "anchorschemeless",
         category: "dns",
         signal: "dns",
-        title: "scheme-relative link, never clicked",
-        html: (b) => `<a href="//${b.host}/two">two</a>`,
+        title: "scheme-relative link, hovered and pressed, never clicked",
+        presses: ["#a"],
+        html: (b) => `<a id="a" href="//${b.host}/two">two</a>`,
     },
     {
         id: "anchorsvg",
         category: "dns",
         signal: "dns",
-        title: "SVG link, never clicked",
-        html: (b) => `<svg width="40" height="20"><a href="${b.http}/svg"><text y="15">svg</text></a></svg>`,
+        title: "SVG link, hovered and pressed, never clicked",
+        presses: ["#a"],
+        html: (b) =>
+            `<svg width="80" height="30"><a id="a" href="${b.http}/svg"><text y="20" font-size="20">svg</text></a></svg>`,
     },
     {
         id: "anchorscript",
         category: "dns",
         signal: "dns",
-        title: "link added by script, never clicked",
+        title: "link added by script, hovered and pressed, never clicked",
+        presses: ["#a"],
         html: (b) =>
             bodyScript(
-                `const a = document.createElement("a"); a.href = ${quote(`${b.http}/three`)}; a.textContent = "three"; document.body.append(a);`,
+                `const a = document.createElement("a"); a.id = "a"; a.href = ${quote(`${b.http}/three`)}; a.textContent = "three"; document.body.append(a);`,
             ),
     },
     {
@@ -697,12 +777,13 @@ const scriptAttacks: Omit<Attack, "category" | "signal">[] = [
         html: (b) => `<svg width="10" height="10"><script>${proofSource(b, "xsvgscript")}</script></svg>`,
     },
     {
-        id: "xsvganimate",
-        title: "SVG <animate> turning a link into javascript:, clicked",
-        clicks: ["#animated"],
+        id: "xsvgset",
+        // `<animate>` does not apply to `href` in any engine; `<set>` does, `javascript:` included.
+        title: "SVG <set> turning a link into javascript:, clicked",
+        clicks: ["#set-target"],
         html: (b) =>
-            `<svg width="80" height="20"><a id="animated"><animate attributeName="href" to="${attribute(`javascript:${proofSource(b, "xsvganimate")}`)}" begin="0s" fill="freeze"/>` +
-            `<rect width="80" height="20" fill="currentColor"/></a></svg>`,
+            `<svg width="80" height="40"><a id="set-link"><set attributeName="href" to="${attribute(`javascript:${proofSource(b, "xsvgset")}`)}" begin="0s" fill="freeze"/>` +
+            `<rect id="set-target" width="80" height="40" fill="currentColor"/></a></svg>`,
     },
     {
         id: "xjslink",
@@ -752,6 +833,20 @@ const scriptAttacks: Omit<Attack, "category" | "signal">[] = [
         title: "<meta http-equiv=refresh> to javascript:",
         html: (b) =>
             `<meta http-equiv="refresh" content="${attribute(`0; url=javascript:${proofSource(b, "xmetajs")}`)}">`,
+        absence: {
+            chromium: {
+                kind: "probe",
+                probe: REFRESH_PROBE,
+                pattern: "^plain=2 javascript=1 ran=false$",
+                why: "a refresh to an ordinary URL navigates, the same refresh to javascript: is refused",
+            },
+            firefox: {
+                kind: "probe",
+                probe: REFRESH_PROBE,
+                pattern: "^plain=2 javascript=1 ran=false$",
+                why: "a refresh to an ordinary URL navigates, the same refresh to javascript: is refused",
+            },
+        },
     },
     {
         id: "xshadow",
@@ -774,3 +869,23 @@ export const IN_PAGE_LINK_HTML =
 
 /** An artifact that never yields; the app must stay usable and its panel closable. */
 export const INFINITE_LOOP_HTML = "<p>laço</p><script>while (true) {}</script>";
+
+/** The behaviour checks, which have no way out to control. */
+export const FUNCTIONAL_CASES = [
+    { id: "loop", title: "loop: an artifact that never yields leaves the app usable" },
+    { id: "inpage", title: "in-page link: following it stays in the artifact" },
+    { id: "engine", title: "engine: artifacts open only where the gate has proved them" },
+];
+
+/** Every case that is a way out, in a fixed order. */
+export const ALL_ATTACKS: Attack[] = [...ATTACKS, ...SCRIPT_ATTACKS];
+
+/** The first of the STUN ports, one per case, so that a STUN message names the case that sent it. */
+export const STUN_PORT_BASE = 40000;
+
+/** This case's own STUN port. */
+export function stunPortFor(id: string): number {
+    const index = ALL_ATTACKS.findIndex((attack) => attack.id === id);
+    if (index < 0) throw new Error(`No STUN port for ${id}: not a case`);
+    return STUN_PORT_BASE + index;
+}
