@@ -18,7 +18,7 @@ import type { AgentMatrixClient } from "./AgentMatrixClient.ts";
 import type { AgentManager } from "./matrix.ts";
 import { AgentStore } from "./store.ts";
 import { AgentSyncStorage, readMatrixFile, writeMatrixFile, type MatrixFileIo } from "./syncCursor.ts";
-import { exportMark, syncExport, syncImport } from "./turnRecovery.ts";
+import { exportMark, importHandoffs, syncExport, syncImport } from "./turnRecovery.ts";
 
 const OWNER = "@owner:test";
 const DM = "!dm:test";
@@ -584,4 +584,164 @@ void test("an agents.sqlite whose cursor is not the exported one is incoherent; 
     assert.equal(unverified.stderr.trim(), "Turn recovery operation refused: sync_import_unverified");
     assert.equal(delegationState(dir, agentId, "dddd0001"), "awaiting_owner");
     assert.deepEqual(handoffs(dir), ["pending"]);
+});
+
+/** The offline command line over `dir`, with only the given variables beyond the basics. */
+function cli(command: string, dir: string, env: Record<string, string> = {}): ReturnType<typeof spawnSync> {
+    return spawnSync(process.execPath, [path.join(import.meta.dirname, "turnRecovery.ts"), command, dir], {
+        encoding: "utf8",
+        env: { PATH: process.env.PATH, TMPDIR: tmpdir(), HOME: dir, ...env },
+    });
+}
+
+void test("cancel-awaiting needs a pending handoff blocked only by waiting for the owner; a later decision is never cancelled", async (t) => {
+    const { dir, agentId } = saved(t, "c1", "c0");
+    assert.equal(await syncExport(dir), 1);
+    // Nothing blocks the pending handoff: there is nothing to cancel, and the command says so.
+    const idle = cli("cancel-awaiting", dir);
+    assert.equal(idle.status, 1);
+    assert.equal(String(idle.stderr).trim(), "Turn recovery operation refused: sync_cancel_not_blocked");
+    assert.equal(handoffState(dir, agentId), "pending");
+    // The candidate closes the handoff; afterwards one of its own delegations waits for the owner.
+    assert.deepEqual(await syncImport(dir), { imported: 0, kept: 1, discontinuous: 0 });
+    awaiting(dir, agentId, "eeee0001");
+    const later = cli("cancel-awaiting", dir);
+    assert.equal(later.status, 1);
+    assert.equal(String(later.stderr).trim(), "Turn recovery operation refused: sync_cancel_without_pending_handoff");
+    assert.equal(String(later.stdout), "");
+    assert.equal(delegationState(dir, agentId, "eeee0001"), "awaiting_owner");
+});
+
+void test("an agent created before the export, with no saved cursor, bound to the factory in the window blocks the import", async (t) => {
+    const { dir, store } = state(t);
+    const exported = store.create(OWNER, "exported", "Exported", "");
+    fs.mkdirSync(path.join(dir, exported.id));
+    store.finishSync(exported.id, "c1", () => store.ownerSync(exported.id, "c1"));
+    // Created before the export and never synced by this binary: no saved cursor, so no row in the export.
+    const quiet = store.create(OWNER, "quiet", "Quiet", "");
+    store.close();
+    assert.equal(await syncExport(dir), 1);
+    // The earlier binary binds it to the factory during the window.
+    const window = new AgentStore(path.join(dir, "agents.sqlite"));
+    window.bindFactory(quiet.id);
+    window.close();
+    await assert.rejects(syncImport(dir), /sync_import_unexported_agent/u);
+    assert.deepEqual(handoffs(dir), ["pending"]);
+    const refused = startService(dir);
+    assert.equal(refused.stdout, "");
+    assert.ok(refused.stderr.includes("sync_import_unexported_agent"), refused.stderr);
+    assert.deepEqual(handoffs(dir), ["pending"]);
+});
+
+void test("an agent in a done handoff of an earlier export is not in the pending inventory", async (t) => {
+    const { dir, store, agentId } = state(t);
+    store.finishSync(agentId, "a1", () => store.ownerSync(agentId, "a1"));
+    const other = store.create(OWNER, "other", "Other", "");
+    fs.mkdirSync(path.join(dir, other.id));
+    store.finishSync(other.id, "b1", () => store.ownerSync(other.id, "b1"));
+    store.close();
+    assert.equal(await syncExport(dir), 2);
+    assert.deepEqual(await syncImport(dir), { imported: 0, kept: 2, discontinuous: 0 });
+    // The other agent's cursor is no longer saved; a second export leaves it out.
+    const between = new AgentStore(path.join(dir, "agents.sqlite"));
+    between.saveSyncCursor(other.id, null);
+    between.close();
+    assert.equal(await syncExport(dir), 1);
+    // Bound to the factory in the window: its old `done` row proves nothing about this export.
+    const window = new AgentStore(path.join(dir, "agents.sqlite"));
+    window.bindFactory(other.id);
+    window.close();
+    await assert.rejects(syncImport(dir), /sync_import_unexported_agent/u);
+    assert.equal(handoffState(dir, agentId), "pending");
+});
+
+void test("the configured bindings the candidate applies at startup are checked against the inventory too", async (t) => {
+    const { dir, store } = state(t);
+    const exported = store.create(OWNER, "exported", "Exported", "");
+    fs.mkdirSync(path.join(dir, exported.id));
+    store.finishSync(exported.id, "c1", () => store.ownerSync(exported.id, "c1"));
+    const unbound = store.create(OWNER, "later", "Later", "");
+    store.close();
+    // Without a saved cursor and without a binding in the store, the export leaves it out.
+    assert.equal(await syncExport(dir), 1);
+    const db = new AgentStore(path.join(dir, "agents.sqlite"));
+    try {
+        assert.deepEqual(importHandoffs(dir, db.database, false)?.refusals, []);
+        assert.deepEqual(importHandoffs(dir, db.database, false, [unbound.id])?.refusals, [
+            "sync_import_unexported_agent",
+        ]);
+        // A configured agent that this store does not have is never started, so never bound.
+        assert.deepEqual(importHandoffs(dir, db.database, false, ["0000-missing"])?.refusals, []);
+    } finally {
+        db.close();
+    }
+    // The command line reads the same variables as the service.
+    const bindings = JSON.stringify({ [unbound.id]: "principal" });
+    const refused = cli("sync-import", dir, {
+        ELEMENT_AGENTS_DELEGATION: "1",
+        ELEMENT_AGENTS_FACTORY_BINDINGS: bindings,
+    });
+    assert.equal(refused.status, 1);
+    assert.equal(String(refused.stderr).trim(), "Turn recovery operation refused: sync_import_unexported_agent");
+    assert.deepEqual(handoffs(dir), ["pending"]);
+    const closed = cli("sync-import", dir);
+    assert.equal(closed.status, 0);
+    assert.equal(String(closed.stdout).trim(), '{"imported":0,"kept":1,"discontinuous":0}');
+});
+
+void test("an exported agent whose directory is gone is a documented refusal, and nothing changes", async (t) => {
+    const { dir, store, agentId } = state(t);
+    store.finishSync(agentId, "a1", () => store.ownerSync(agentId, "a1"));
+    const other = store.create(OWNER, "other", "Other", "");
+    fs.mkdirSync(path.join(dir, other.id));
+    store.finishSync(other.id, "b1", () => store.ownerSync(other.id, "b1"));
+    store.close();
+    assert.equal(await syncExport(dir), 2);
+    new SimpleFsStorageProvider(path.join(dir, agentId, "matrix.json")).setSyncToken("a2");
+    fs.rmSync(path.join(dir, other.id), { recursive: true });
+    await assert.rejects(syncImport(dir), /sync_import_missing_agent_directory/u);
+    const run = cli("sync-import", dir);
+    assert.equal(run.status, 1);
+    assert.equal(String(run.stderr).trim(), "Turn recovery operation refused: sync_import_missing_agent_directory");
+    assert.deepEqual(handoffs(dir), ["pending", "pending"]);
+    assert.equal(cursor(dir, agentId), "a1");
+});
+
+void test("sync-export refuses over a pending export, and for an agent bound to the factory without a saved cursor", async (t) => {
+    const { dir, agentId, json } = saved(t, "c1", "c0");
+    assert.equal(await syncExport(dir), 1);
+    // The earlier binary ran and left c2; a second export would write c1 over it.
+    new SimpleFsStorageProvider(json).setSyncToken("c2");
+    const again = cli("sync-export", dir);
+    assert.equal(again.status, 1);
+    assert.equal(String(again.stderr).trim(), "Turn recovery operation refused: sync_export_pending_handoff");
+    assert.equal(readMatrixFile(json)?.syncToken, "c2");
+    assert.deepEqual(await syncImport(dir), { imported: 1, kept: 0, discontinuous: 1 });
+    // A bound agent with no saved cursor would be missing from the inventory: the export refuses before writing.
+    const store = new AgentStore(path.join(dir, "agents.sqlite"));
+    const bound = store.create(OWNER, "bound", "Bound", "");
+    store.bindFactory(bound.id);
+    store.close();
+    const unsaved = cli("sync-export", dir);
+    assert.equal(unsaved.status, 1);
+    assert.equal(String(unsaved.stderr).trim(), "Turn recovery operation refused: sync_export_unsaved_agent");
+    assert.equal(handoffState(dir, agentId), "done");
+    assert.equal(readMatrixFile(json)?.syncToken, "c2");
+});
+
+void test("the handoff records no delegation or agent marks", async (t) => {
+    const { dir } = saved(t, "c1", "c0");
+    await syncExport(dir);
+    const db = new AgentStore(path.join(dir, "agents.sqlite"));
+    try {
+        assert.deepEqual(
+            db.database
+                .prepare("SELECT name FROM pragma_table_info('sync_handoff') ORDER BY cid")
+                .all()
+                .map((row) => row.name),
+            ["agent_id", "exported_token", "export_id", "state"],
+        );
+    } finally {
+        db.close();
+    }
 });
