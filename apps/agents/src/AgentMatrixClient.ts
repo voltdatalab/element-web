@@ -81,6 +81,11 @@ export class AgentMatrixClient extends MatrixClient {
     public decisionsEnabled = false;
     public beforeSync?: (batch: SharingSync) => void | Promise<void>;
     public afterSync?: (batch: SharingSync) => void;
+    /**
+     * Save the cursor and run `afterSync`'s work atomically, in place of the two separate steps below. Without it,
+     * the loop saves the cursor through the storage and then runs `afterSync`.
+     */
+    public finishSync?: (batch: SharingSync) => void;
     /** First wait before a failed batch is fetched again from the saved cursor; it doubles up to the maximum. */
     protected syncRetryMs = 1_000;
     protected syncRetryMaxMs = 60_000;
@@ -150,13 +155,18 @@ export class AgentMatrixClient extends MatrixClient {
                         await this.admit(retained.batch, emit);
                         retained.stage = "save";
                     }
-                    if (retained.stage === "save") {
-                        await Promise.resolve(this.storageProvider.setSyncToken(retained.batch.next_batch));
+                    if (this.finishSync) {
+                        this.finishSync(retained.batch);
                         token = retained.batch.next_batch;
-                        retained.stage = "after";
+                    } else {
+                        if (retained.stage === "save") {
+                            await Promise.resolve(this.storageProvider.setSyncToken(retained.batch.next_batch));
+                            token = retained.batch.next_batch;
+                            retained.stage = "after";
+                        }
+                        // After the save, so the room and owner cursors it records match the saved one.
+                        this.afterSync?.(retained.batch);
                     }
-                    // After the save, so the room and owner cursors it records match the saved one.
-                    this.afterSync?.(retained.batch);
                     retained = undefined;
                     wait = this.syncRetryMs;
                 } catch (error) {

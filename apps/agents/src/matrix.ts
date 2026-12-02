@@ -40,6 +40,40 @@ import { detectSecrets, dmWarning, oversized } from "./secretBarrier.ts";
 import { failedAnswer, matrixTyping, StatusBoard, type TurnObserver, type TypingQueue } from "./TurnStatus.ts";
 import { DmMemory } from "./memory.ts";
 
+/**
+ * The device's file store, except its sync cursor, which lives in agents.sqlite with the owner and room cursors. The
+ * file keeps a best-effort copy for an earlier binary; before the first save here, the file's cursor counts.
+ */
+export class AgentSyncStorage extends SimpleFsStorageProvider {
+    private readonly agents: AgentStore;
+    private readonly agentId: string;
+
+    public constructor(file: string, store: AgentStore, agentId: string) {
+        super(file);
+        this.agents = store;
+        this.agentId = agentId;
+    }
+
+    public override getSyncToken(): string | null {
+        const saved = this.agents.syncCursor(this.agentId);
+        return saved === undefined ? super.getSyncToken() : saved;
+    }
+
+    public override setSyncToken(token: string | null): void {
+        this.agents.saveSyncCursor(this.agentId, token);
+        this.mirror(token);
+    }
+
+    /** The copy in matrix.json, read only by an earlier binary; a failed write never blocks sync. */
+    public mirror(token: string | null): void {
+        try {
+            super.setSyncToken(token);
+        } catch {
+            // agents.sqlite holds the cursor this binary uses.
+        }
+    }
+}
+
 /** Settings kept exclusively in the trusted service. */
 export interface AgentConfig {
     homeserver: string;
@@ -167,11 +201,11 @@ export class AgentManager {
         return socket ? new FirecrackerMachine(socket, agent.id) : undefined;
     }
 
-    protected createClient(token: string, folder: string): AgentMatrixClient {
+    protected createClient(token: string, folder: string, agentId: string): AgentMatrixClient {
         return new AgentMatrixClient(
             this.config.homeserver,
             token,
-            new SimpleFsStorageProvider(path.join(folder, "matrix.json")),
+            new AgentSyncStorage(path.join(folder, "matrix.json"), this.store, agentId),
             new RustSdkCryptoStorageProvider(
                 path.join(folder, "crypto"),
                 0 /* StoreType.Sqlite is an erased const enum in the native SDK. */,
@@ -206,7 +240,7 @@ export class AgentManager {
             this.store.token(agent.id, login.access_token);
             agent = this.store.get(agent.id)!;
         }
-        const bot = this.createClient(agent.bot_token!, folder);
+        const bot = this.createClient(agent.bot_token!, folder, agent.id);
         try {
             if (!agent.room_id) {
                 const alias = `#${localpart}:${this.config.serverName}`;
@@ -394,6 +428,15 @@ export class AgentManager {
             bot.afterSync = (batch) => {
                 sharing.afterSync(batch);
                 if (commands) this.store.ownerSync(agent.id, anchored ? batch.next_batch : null);
+                void sharing.tick();
+            };
+            // The sync loop saves the cursor in agents.sqlite with the room and owner cursors, in one transaction.
+            bot.finishSync = (batch) => {
+                this.store.finishSync(agent.id, batch.next_batch, () => {
+                    sharing.afterSync(batch);
+                    if (commands) this.store.ownerSync(agent.id, anchored ? batch.next_batch : null);
+                });
+                if (bot.storageProvider instanceof AgentSyncStorage) bot.storageProvider.mirror(batch.next_batch);
                 void sharing.tick();
             };
             bot.on("room.decrypted_event", (roomId: string, event: SharedMessage) => {

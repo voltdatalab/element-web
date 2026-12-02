@@ -7,7 +7,7 @@ Please see LICENSE in the repository root for full details.
 
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -1697,4 +1697,116 @@ void test("owner DM: pending notices precede the model answer; exact, scoped dec
         await manager.close();
         rmSync(dir, { recursive: true, force: true });
     }
+});
+
+void test("factory restart after a failed finish: the sync and owner cursors stay together, and the owner's refusal applies", async (t) => {
+    const f = await fixture(t);
+    const dm = "!owner:test";
+    f.store.token(f.agent.id, "offline");
+    f.store.room(f.agent.id, dm);
+    const agent = f.store.get(f.agent.id)!;
+    const self = `@clawdia_${agent.id.replaceAll("-", "")}:test`;
+    const newManager = () =>
+        new AgentManager(
+            {
+                homeserver: "https://invalid.test",
+                serverName: "test",
+                adminToken: "",
+                stateDir: f.dir,
+                model: "faux-1",
+                delegation: new Map([[agent.id, f.binding.factory]]),
+            },
+            f.store,
+        );
+    t.mock.method(AgentMatrixClient.prototype, "start", async function (this: AgentMatrixClient) {
+        Object.defineProperty(this, "crypto", {
+            value: {
+                onRoomEvent: async () => {},
+                updateSyncData: async () => {},
+                isRoomEncrypted: async () => true,
+                decryptRoomEvent: async (encrypted: { raw: { content: unknown } }) => ({
+                    raw: { ...encrypted.raw, type: "m.room.message" },
+                }),
+                encryptRoomEvent: async (_room: string, _type: string, content: unknown) => content,
+            },
+        });
+    });
+    let batches: Record<string, unknown>[] = [];
+    const asked: (string | undefined)[] = [];
+    t.mock.method(
+        AgentMatrixClient.prototype,
+        "doRequest",
+        async (_method: string, endpoint: string, query: { since?: string } | null) => {
+            if (endpoint.endsWith("/joined_members")) return { joined: { [agent.owner]: {}, [self]: {} } };
+            if (endpoint.endsWith("/sync")) {
+                asked.push(query?.since);
+                return batches.shift() ?? new Promise(() => {});
+            }
+            return {};
+        },
+    );
+    t.mock.method(PiConversation, "open", async () => f.conversation);
+    t.mock.method(f.conversation, "close", async () => {});
+    f.store.claimDelegation({
+        agentId: agent.id,
+        id: "aaaa0001",
+        requestEventId: "$turn",
+        taskId: "task-1",
+        factoryId: f.binding.factory.factory,
+        factoryHash: f.binding.factory.hash,
+        role: "analista",
+        station: "entregar",
+        modelTier: "hard",
+        argsSha256: "a".repeat(64),
+        needsOwner: true,
+        preview: "",
+        inputsChars: 1,
+        evidenceChars: 1,
+        maxChildrenPerRequest: 4,
+        maxParallelChildren: 2,
+    });
+    const batch = (next: string, events: Record<string, unknown>[]) => ({
+        next_batch: next,
+        rooms: { join: { [dm]: { timeline: { limited: false, events } } } },
+    });
+    const until = async (condition: () => boolean) => {
+        for (let n = 0; n < 300 && !condition(); n++) await sleep(10);
+        assert.ok(condition());
+    };
+    // First process: an anchoring batch, then one whose finish fails while recording the owner cursor.
+    let manager = newManager();
+    let bot = await manager.ensure(agent);
+    f.store.database.exec(`CREATE TEMP TRIGGER fail_owner_cursor BEFORE INSERT ON owner_sync WHEN NEW.cursor='c1'
+        BEGIN SELECT RAISE(ABORT,'owner cursor write failed'); END`);
+    batches = [batch("c0", []), batch("c1", [])];
+    Reflect.set(bot, "syncRetryMs", 5);
+    await Reflect.get(bot, "startSync").call(bot);
+    await until(() => asked.length === 2 && f.store.ownerCursor(agent.id) === "c0");
+    await sleep(50);
+    assert.equal(f.store.ownerCursor(agent.id), "c0");
+    assert.equal(await bot.storageProvider.getSyncToken(), "c0");
+    // matrix.json keeps a copy of the saved cursor for an earlier binary.
+    assert.equal(JSON.parse(readFileSync(path.join(f.dir, agent.id, "matrix.json"), "utf8")).syncToken, "c0");
+    // The process dies; the bot is recreated from its files.
+    await manager.close();
+    f.reopenStore();
+    manager = newManager();
+    batches = [
+        batch("c2", [
+            {
+                type: "m.room.encrypted",
+                sender: agent.owner,
+                event_id: "$deny",
+                content: { msgtype: "m.text", body: "!clawdia recusar aaaa0001" },
+            },
+        ]),
+    ];
+    bot = await manager.ensure(agent);
+    Reflect.set(bot, "syncRetryMs", 5);
+    await Reflect.get(bot, "startSync").call(bot);
+    // The first /sync is continuous and not limited: the refusal is the owner's decision, not history.
+    await until(() => f.store.delegation(agent.id, "aaaa0001")?.state === "aborted");
+    // Resumed from c0, the cursor saved with the owner cursor; c1 was never finished.
+    assert.equal(asked[2], "c0");
+    await manager.close();
 });

@@ -180,6 +180,8 @@ export class AgentStore {
         });
         // Additive: the previous binary never reads the memory tables.
         this.database.exec(memorySchema);
+        // The Matrix sync cursor of each device, saved with the owner and room cursors of the same batch.
+        this.database.exec("CREATE TABLE IF NOT EXISTS matrix_sync (agent_id TEXT PRIMARY KEY, token TEXT)");
         // Legacy delivered=0 means eligible. Negative receipts are deliberately invisible to old queues:
         // -1 superseded control, -2 execution started without an API result, -3 external delivery reserved, -4 legacy execution without a fence.
         // The old service calls status(preparing) before opening Pi, including on recovery.
@@ -954,6 +956,29 @@ export class AgentStore {
 
     public ownerSync(agent: string, cursor: string | null): void {
         this.database.prepare("INSERT OR REPLACE INTO owner_sync VALUES (?,?)").run(agent, cursor);
+    }
+
+    /** The device's sync cursor saved here; undefined before the first save, when the file copy still counts. */
+    public syncCursor(agentId: string): string | null | undefined {
+        const row = this.database.prepare("SELECT token FROM matrix_sync WHERE agent_id=?").get(agentId);
+        return row ? (row.token as string | null) : undefined;
+    }
+
+    public saveSyncCursor(agentId: string, token: string | null): void {
+        this.database
+            .prepare("INSERT INTO matrix_sync VALUES (?,?) ON CONFLICT(agent_id) DO UPDATE SET token=excluded.token")
+            .run(agentId, token);
+    }
+
+    /**
+     * Finish a sync batch in one transaction: `work` records the room and owner cursors, and the sync cursor is
+     * saved with them. After a crash both are from the same batch: none of it, or all of it.
+     */
+    public finishSync(agentId: string, token: string, work: () => void): void {
+        this.transaction(() => {
+            work();
+            this.saveSyncCursor(agentId, token);
+        });
     }
 
     /** Never retain the sender, supplied command or its target. Even suppressed events cannot alert on replay. */
