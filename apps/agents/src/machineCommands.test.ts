@@ -214,6 +214,23 @@ void test("run_command: run and run_status present the same result; a running co
     assert.equal(f.store.turnBlocked(f.agent.id, "$turn"), false);
 });
 
+void test("run_command: a done the worker recovers from the journal is recorded without blocking the turn", async (t) => {
+    const f = storeFixture(t);
+    f.turn("$turn");
+    const { machine, calls } = fakeMachine({
+        run: async () => ({ state: "uncertain" }),
+        cancel: async () => ({ state: "uncertain" }),
+        runStatus: async () => recorded("feito\n"),
+    });
+    const result = await new MachineCommands(f.store, f.agent.id, machine, () => true).run("$turn", "p", {
+        command: "make",
+    });
+    assert.deepEqual([result.outcome, result.stdout], ["completed", "feito\n"]);
+    assert.equal(f.store.turnBlocked(f.agent.id, "$turn"), false);
+    assert.equal(f.store.command(result.receipt)!.release_state, null);
+    assert.ok(!calls.includes("release"));
+});
+
 void test("run_command: doubt blocks the turn, keeps the release pending and retries it", async (t) => {
     const f = storeFixture(t);
     f.turn("$turn");
