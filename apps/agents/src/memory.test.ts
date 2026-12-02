@@ -653,12 +653,17 @@ void test("memory: only the read of the request that produced the call counts; i
     assert.equal(await write({ requestEventId: undefined }), "memory_turn_unknown");
     assert.equal(await write({ requestEventId: "$unknown" }), "memory_turn_unknown");
     assert.equal(await write(), "ok m1 v1");
-    // A retirement by the owner makes this generation stale, but the recorded call still gets its receipt.
+    // A retirement by the owner makes this generation stale: the generation is checked before the receipt, so even
+    // the recorded call is refused. A generation that read after the retirement gets the recorded receipt.
     await f.owner("$other", "!clawdia memoria lembrar Do dono");
     await f.owner("$forget", "!clawdia memoria esquecer m2");
-    f.memory.reads.delete("pi.sqlite");
-    assert.equal(await write(), "ok m1 v1");
+    assert.equal(await write(), "memory_stale_generation");
     assert.equal(await write({ callId: "call-2" }), "memory_stale_generation");
+    f.memory.reads.set("pi.sqlite", { task: 7, revision: f.memory.revision() });
+    assert.equal(await write(), "ok m1 v1");
+    f.memory.reads.delete("pi.sqlite");
+    assert.equal(await write(), "memory_stale_generation");
+    f.memory.reads.set("pi.sqlite", { task: 7, revision: f.memory.revision() });
     // The same call ID in another turn, or in another Pi file, is another call.
     f.store.answer("$t1", "fim");
     assert.equal(await write(), "memory_turn_unknown");

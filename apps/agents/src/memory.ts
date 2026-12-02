@@ -409,15 +409,9 @@ export class DmMemory {
                     .get(this.agentId, call.requestEventId!, call.piFile)
             )
                 return "memory_turn_unknown";
-            // 2.5 A call already recorded and still authorized gets its receipt back, before the freshness check.
-            const prior = this.db
-                .prepare(
-                    "SELECT line_id,version FROM memory_events WHERE agent_id=? AND event_id=? AND pi_file=? AND call_id=?",
-                )
-                .get(this.agentId, call.requestEventId!, call.piFile, call.callId);
-            if (prior) return `ok m${Number(prior.line_id)} v${Number(prior.version)}`;
             // 2.4 Only a read made by the request that produced this call counts, and it must not predate a
-            // retirement or correction made outside this turn..
+            // retirement or correction made outside this turn. Checked before the receipt (rev. 4 order): a recorded
+            // call replayed by a generation that read an older memory gets the refusal, not its receipt.
             if (!read || call.generationTask === undefined || read.task !== call.generationTask)
                 return "memory_stale_generation";
             const foreign = this.db
@@ -427,6 +421,13 @@ export class DmMemory {
                 )
                 .get(this.agentId, this.room, call.requestEventId!, call.piFile);
             if (read.revision < Number(foreign?.id ?? 0)) return "memory_stale_generation";
+            // 2.5 A call already recorded gets its receipt back, inside the same transaction.
+            const prior = this.db
+                .prepare(
+                    "SELECT line_id,version FROM memory_events WHERE agent_id=? AND event_id=? AND pi_file=? AND call_id=?",
+                )
+                .get(this.agentId, call.requestEventId!, call.piFile, call.callId);
+            if (prior) return `ok m${Number(prior.line_id)} v${Number(prior.version)}`;
             const result = this.write(call.op, {
                 text: call.note,
                 claim: call.claim,
