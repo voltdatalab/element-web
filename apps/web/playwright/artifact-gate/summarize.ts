@@ -8,8 +8,8 @@ Please see LICENSE in the repository root for full details.
 import fs from "node:fs";
 import path from "node:path";
 
-import { ALL_ATTACKS, FUNCTIONAL_CASES } from "./attacks.ts";
-import { BROWSERS, type ExpectedCase, judge, type Report, type Verdict } from "./verdicts.ts";
+import { gateCases, installedPlaywrightVersion } from "./expected.ts";
+import { BROWSERS, judge, type Verdict } from "./verdicts.ts";
 
 /**
  * Prints the gate's verdict for a JSON report, as a Markdown table, and writes it to `gate.md` next to the
@@ -25,18 +25,11 @@ const LABELS: Record<Verdict, string> = {
     missing: "**SEM RESULTADO**",
 };
 
-const expected: ExpectedCase[] = [
-    ...ALL_ATTACKS.map((attack) => ({
-        id: attack.id,
-        // The spec clicks first, then presses.
-        actions: [...(attack.clicks ?? []), ...(attack.presses ?? [])],
-        absence: attack.absence,
-    })),
-    ...FUNCTIONAL_CASES.map(({ id }) => ({ id, functional: true })),
-];
-
+const expected = gateCases();
 const reportPath = process.argv[2];
-const judgement = judge(JSON.parse(fs.readFileSync(reportPath, "utf8")) as Report, expected);
+const judgement = judge(JSON.parse(fs.readFileSync(reportPath, "utf8")), expected, {
+    playwrightVersion: installedPlaywrightVersion(),
+});
 
 const arrivals: string[] = [];
 const ARRIVALS: Record<string, string> = {

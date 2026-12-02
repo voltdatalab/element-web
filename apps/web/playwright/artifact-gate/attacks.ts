@@ -878,7 +878,8 @@ export const INFINITE_LOOP_HTML = "<p>laço</p><script>while (true) {}</script>"
 
 /** The behaviour checks, which have no way out to control. */
 export const FUNCTIONAL_CASES = [
-    { id: "loop", title: "loop: an artifact that never yields leaves the app usable" },
+    // Records the app's timers as `heartbeats`.
+    { id: "loop", title: "loop: an artifact that never yields leaves the app usable", heartbeats: true },
     { id: "inpage", title: "in-page link: following it stays in the artifact" },
     { id: "engine", title: "engine: artifacts open only where the gate has proved them" },
 ];
