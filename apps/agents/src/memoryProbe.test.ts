@@ -7,14 +7,14 @@ Please see LICENSE in the repository root for full details.
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { sseMessage, type SseBlock } from "./fixtures/anthropic-sse.ts";
-import { runMemoryProbe } from "./memoryProbe.ts";
+import { runMemoryProbe, writeReport } from "./memoryProbe.ts";
 
 const KEY = "element-agents-proxy-key-0123456789abcdef";
 
@@ -119,8 +119,32 @@ void test("memory probe: runs the nine cases over the service path against a sta
     );
     assert.deepEqual(
         report.cases.map((item) => item.case),
-        ["1-tool_addition", "2-remember", "3-correct", "4-continuity", "5-8kib", "7-compaction", "8-forget", "9-cache"],
+        [
+            "1-tool_addition",
+            "2-remember",
+            "3-correct",
+            "4-continuity",
+            "5-8kib",
+            "6-tool_removal",
+            "7-compaction",
+            "8-forget",
+            "9-cache",
+        ],
     );
+    const detail = Object.fromEntries(report.cases.map((item) => [item.case, item.detail]));
+    // The memory tools are really gone from the payload, with their earlier calls still in the history.
+    assert.deepEqual(detail["6-tool_removal"], {
+        memoryToolsGone: true,
+        machineToolsKept: true,
+        rememberInHistory: true,
+        correctInHistory: true,
+    });
+    // The block is back after the compaction, with the memory on again.
+    assert.equal(detail["7-compaction"].blockAfterCompaction, true);
+    // Both pairs keep their prefix up to the cache point; across the retirement only the block changes.
+    assert.equal(detail["9-cache"].pairBeforeStable, true);
+    assert.equal(detail["9-cache"].pairAfterStable, true);
+    assert.equal(detail["9-cache"].retirementOnlyBlock, true);
     assert.ok(report.requests.every((request) => request.ok && request.messageStop && request.status === 200));
     assert.ok(report.requests.some((request) => request.case === "6-tool_removal"));
     assert.ok(report.requests.some((request) => request.case === "7-compaction"));
@@ -152,4 +176,18 @@ void test("memory probe: a leaked mcp__ tool name fails the request; without MEM
     );
     assert.equal(run.status, 1);
     assert.equal(run.stderr.trim(), "memory_probe refused memory_probe_not_enabled");
+});
+
+void test("memory probe: the report replaces an existing file of another mode with a new 0600 file", (t) => {
+    const dir = mkdtempSync(path.join(tmpdir(), "memory-probe-report-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const file = path.join(dir, "report.json");
+    writeFileSync(file, "old", { mode: 0o644 });
+    chmodSync(file, 0o644);
+    const before = statSync(file).ino;
+    writeReport(file, { ok: true, requests: [], cases: [], errors: [] });
+    const after = statSync(file);
+    assert.equal(after.mode & 0o777, 0o600);
+    assert.notEqual(after.ino, before);
+    assert.deepEqual(readdirSync(dir), ["report.json"]);
 });

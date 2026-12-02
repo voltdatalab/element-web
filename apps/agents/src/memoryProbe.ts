@@ -17,7 +17,7 @@ Please see LICENSE in the repository root for full details.
  */
 
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, fsyncSync, mkdtempSync, openSync, renameSync, rmSync, unlinkSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -70,6 +70,33 @@ const memoryBlock = /<memoria-dados[\s\S]*?<\/memoria-dados>/gu;
 
 function systemText(body: SentBody | undefined): string {
     return (body?.system ?? []).map((part) => part.text ?? "").join("\n");
+}
+
+/** Tools a request offers: `tools[]`, then the native additions and removals in its transcript, in order. */
+function offeredTools(body: SentBody | undefined): Set<string> {
+    const names = new Set((body?.tools ?? []).map((tool) => String((tool as { name?: unknown }).name)));
+    for (const message of (body?.messages ?? []) as { role?: string; content?: unknown }[]) {
+        if (message.role !== "system" || !Array.isArray(message.content)) continue;
+        for (const block of message.content as {
+            type?: string;
+            tool?: { name?: string; definition?: { name?: string } };
+        }[]) {
+            if (block.type === "tool_addition" && block.tool?.definition?.name) names.add(block.tool.definition.name);
+            if (block.type === "tool_removal" && block.tool?.name) names.delete(block.tool.name);
+        }
+    }
+    return names;
+}
+
+/** Names of the tool calls already in a request's history. */
+function historyCalls(body: SentBody | undefined): string[] {
+    return ((body?.messages ?? []) as { role?: string; content?: unknown }[]).flatMap((message) =>
+        message.role === "assistant" && Array.isArray(message.content)
+            ? (message.content as { type?: string; name?: string }[])
+                  .filter((block) => block.type === "tool_use")
+                  .map((block) => String(block.name))
+            : [],
+    );
 }
 
 /** Without cache breakpoints, and with text content in one form: the request moves its breakpoint each turn. */
@@ -357,6 +384,15 @@ async function conversationA(model: string, dir: string, observer: Observer, che
         // 6. The memory tools removed, with their calls in the history.
         await dm.open({ memory: false, machine: true });
         await dm.turn("6-tool_removal", "Responda apenas: ok.");
+        const removal = observer.bodies.find((item) => item.case === "6-tool_removal")?.body;
+        const offered = offeredTools(removal);
+        const calls = historyCalls(removal);
+        check("6-tool_removal", {
+            memoryToolsGone: !offered.has("remember") && !offered.has("correct_memory"),
+            machineToolsKept: offered.has("read_file") && offered.has("write_file"),
+            rememberInHistory: calls.includes("remember"),
+            correctInHistory: calls.includes("correct_memory"),
+        });
         // 7. A real manual compaction (the summarizer runs), then another request.
         observer.label = "7-compaction";
         // Keep almost nothing verbatim, so this short history is really summarized.
@@ -373,8 +409,15 @@ async function conversationA(model: string, dir: string, observer: Observer, che
         } finally {
             pi.close();
         }
+        // With the memory on again, the block still leads the system prompt after the compaction.
+        await dm.open({ memory: true, machine: true });
         await dm.turn("7-after", "Responda apenas: ok.");
-        check("7-compaction", { compactions, compacted: compactions > 0 });
+        const after = systemText(observer.bodies.find((item) => item.case === "7-after")?.body);
+        check("7-compaction", {
+            compactions,
+            compacted: compactions > 0,
+            blockAfterCompaction: after.includes("<memoria-dados>") && after.includes(b2),
+        });
     } finally {
         await dm.close();
     }
@@ -420,6 +463,7 @@ async function conversationB(model: string, dir: string, observer: Observer, che
         });
         // 9. Cache: two equal dispatches, a retirement, then two more.
         await dm.turn("9-cache-1", "Responda apenas: ok.");
+        const first = observer.bodies.at(-1)?.body;
         await dm.turn("9-cache-2", "Responda apenas: ok.");
         const second = observer.bodies.at(-1)?.body;
         const filler = dm.store.database
@@ -429,10 +473,9 @@ async function conversationB(model: string, dir: string, observer: Observer, che
         await dm.turn("9-cache-3", "Responda apenas: ok.");
         const third = observer.bodies.at(-1)?.body;
         await dm.turn("9-cache-4", "Responda apenas: ok.");
+        const fourth = observer.bodies.at(-1)?.body;
         const last = (label: string): ProbeRequest | undefined =>
             observer.requests.findLast((request) => request.case === label);
-        const previous = withoutCacheMarks(second?.messages) as unknown[] | null;
-        const following = withoutCacheMarks(third?.messages) as unknown[] | null;
         check("9-cache", {
             secondRead: last("9-cache-2")?.cacheRead ?? 0,
             secondReads: (last("9-cache-2")?.cacheRead ?? 0) > 0,
@@ -440,16 +483,12 @@ async function conversationB(model: string, dir: string, observer: Observer, che
             afterRetirementCreates: (last("9-cache-3")?.cacheCreation ?? 0) > 0,
             nextRead: last("9-cache-4")?.cacheRead ?? 0,
             nextReads: (last("9-cache-4")?.cacheRead ?? 0) > 0,
-            // The retirement changed only the memory block: same tools, same system outside it, same history.
-            blockChanged: systemText(second) !== systemText(third),
-            systemOutsideBlockSame:
-                systemText(second).replace(memoryBlock, "") === systemText(third).replace(memoryBlock, ""),
-            toolsSame:
-                JSON.stringify(withoutCacheMarks(second?.tools)) === JSON.stringify(withoutCacheMarks(third?.tools)),
-            historyPrefixSame:
-                !!previous &&
-                !!following &&
-                JSON.stringify(following.slice(0, previous.length)) === JSON.stringify(previous),
+            // Before and after the retirement, each pair keeps the whole earlier request, up to its cache point, as
+            // the prefix of the next one.
+            pairBeforeStable: samePrefix(first, second, false),
+            pairAfterStable: samePrefix(third, fourth, false),
+            // Across the retirement, only the memory block changed: same tools, system outside it and history.
+            retirementOnlyBlock: samePrefix(second, third, true),
         });
     } finally {
         await dm.close();
@@ -457,6 +496,52 @@ async function conversationB(model: string, dir: string, observer: Observer, che
 }
 
 type Check = (name: string, detail: Record<string, boolean | number>) => void;
+
+/**
+ * The earlier request, up to its cache point (its last message), is the prefix of the later one: same tools, same
+ * system (or, with `blockMayChange`, a system that differs only inside the memory block) and the same history.
+ */
+function samePrefix(earlier: SentBody | undefined, later: SentBody | undefined, blockMayChange: boolean): boolean {
+    if (!earlier || !later) return false;
+    const system = blockMayChange
+        ? systemText(earlier) !== systemText(later) &&
+          systemText(earlier).replace(memoryBlock, "") === systemText(later).replace(memoryBlock, "")
+        : systemText(earlier) === systemText(later);
+    const before = withoutCacheMarks(earlier.messages) as unknown[] | null;
+    const after = withoutCacheMarks(later.messages) as unknown[] | null;
+    return (
+        system &&
+        JSON.stringify(withoutCacheMarks(earlier.tools)) === JSON.stringify(withoutCacheMarks(later.tools)) &&
+        !!before &&
+        !!after &&
+        after.length > before.length &&
+        JSON.stringify(after.slice(0, before.length)) === JSON.stringify(before)
+    );
+}
+
+/**
+ * Write the report readable by its owner only: a new temporary file created exclusively with mode 0600 in the same
+ * directory, then renamed over the path, so an existing file of any mode is replaced, never reused.
+ */
+export function writeReport(file: string, report: ProbeReport): void {
+    const temporary = path.join(path.dirname(file), `.${path.basename(file)}.${randomBytes(6).toString("hex")}.tmp`);
+    const fd = openSync(temporary, "wx", 0o600);
+    try {
+        writeSync(fd, JSON.stringify(report, null, 2) + "\n");
+        fsyncSync(fd);
+    } catch (error) {
+        closeSync(fd);
+        unlinkSync(temporary);
+        throw error;
+    }
+    closeSync(fd);
+    try {
+        renameSync(temporary, file);
+    } catch (error) {
+        unlinkSync(temporary);
+        throw error;
+    }
+}
 
 /** A fixed code only: provider error text may quote the request. */
 function errorCode(error: unknown): string {
@@ -507,6 +592,7 @@ export async function runMemoryProbe(
         "3-correct",
         "4-continuity",
         "5-8kib",
+        "6-tool_removal",
         "7-compaction",
         "8-forget",
         "9-cache",
@@ -519,9 +605,7 @@ export async function runMemoryProbe(
             expected.every((name) =>
                 report.cases.some((item) => item.model === model && item.case === name && item.ok),
             ),
-        ) &&
-        // Case 6 has no own check: its request must exist and be accepted.
-        report.requests.some((request) => request.case === "6-tool_removal");
+        );
     return report;
 }
 
@@ -530,7 +614,7 @@ async function main(): Promise<void> {
     try {
         if (!file) throw new Error("memory_probe_report_path_required");
         const report = await runMemoryProbe({ models: models.length ? models : probeModels });
-        writeFileSync(file, JSON.stringify(report, null, 2) + "\n", { mode: 0o600 });
+        writeReport(file, report);
         console.log(`memory_probe ok=${report.ok} requests=${report.requests.length} errors=${report.errors.length}`);
         process.exitCode = report.ok ? 0 : 1;
     } catch (error) {
