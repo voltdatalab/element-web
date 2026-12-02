@@ -197,17 +197,15 @@ void test("rollback: sync-export lets :7 apply a new owner refusal; sync-import 
         oldStore.close();
     }
     assert.ok(fs.statSync(path.join(dir, agentId, "matrix.json")).mtimeMs > exported);
-    // Back to this binary: the advanced cursor comes into agents.sqlite before it starts.
-    assert.equal(await syncImport(dir), 1);
+    // Back to this binary: the pending handoff takes the advanced cursor, coherent with :7's owner cursor.
+    assert.deepEqual(await syncImport(dir), { imported: 1, kept: 0, discontinuous: 0, unreadable: 0 });
     const back = new AgentStore(path.join(dir, "agents.sqlite"));
     t.after(() => back.close());
     assert.equal(back.syncCursor(agentId), "c2");
     assert.equal(new AgentSyncStorage(path.join(dir, agentId, "matrix.json"), back, agentId).getSyncToken(), "c2");
-    // A matrix.json older than the last save here never wins.
+    // Repeated, the closed handoff changes nothing.
     back.finishSync(agentId, "c3", () => back.ownerSync(agentId, "c3"));
-    const json = path.join(dir, agentId, "matrix.json");
-    fs.utimesSync(json, new Date(Date.now() - 60_000), new Date(Date.now() - 60_000));
-    assert.equal(await syncImport(dir), 0);
+    assert.deepEqual(await syncImport(dir), { imported: 0, kept: 0, discontinuous: 0, unreadable: 0 });
     assert.equal(back.syncCursor(agentId), "c3");
     // The command line prints counts only.
     const run = spawnSync(process.execPath, [path.join(import.meta.dirname, "turnRecovery.ts"), "sync-export", dir], {
@@ -215,5 +213,68 @@ void test("rollback: sync-export lets :7 apply a new owner refusal; sync-import 
     });
     assert.equal(run.status, 0);
     assert.equal(run.stdout.trim(), '{"exported":1}');
-    assert.equal(readMatrixFile(json)?.syncToken, "c3");
+    assert.equal(readMatrixFile(path.join(dir, agentId, "matrix.json"))?.syncToken, "c3");
+});
+
+/** A store with one agent whose cursor this binary saved, its owner cursor and matrix.json beside it. */
+function saved(t: { after: (fn: () => void) => void }, cursor: string, json: string) {
+    const s = state(t);
+    s.store.finishSync(s.agentId, cursor, () => s.store.ownerSync(s.agentId, cursor));
+    writeMatrixFile(path.join(s.dir, s.agentId, "matrix.json"), { syncToken: json, filter: null, kvStore: {} });
+    s.store.close();
+    return { ...s, json: path.join(s.dir, s.agentId, "matrix.json") };
+}
+
+function cursor(dir: string, agentId: string): string | null | undefined {
+    const store = new AgentStore(path.join(dir, "agents.sqlite"));
+    try {
+        return store.syncCursor(agentId);
+    } finally {
+        store.close();
+    }
+}
+
+void test("sync-import without an export refuses and changes nothing, even with a newer-looking matrix.json (restored store)", async (t) => {
+    // A restore put agents.sqlite back at c2 with a matrix.json copy at c1 whose mtime the copy renewed.
+    const { dir, agentId, json } = saved(t, "c2", "c1");
+    const future = new Date(Date.now() + 3_600_000);
+    fs.utimesSync(json, future, future);
+    await assert.rejects(syncImport(dir), /sync_import_without_export/u);
+    assert.equal(cursor(dir, agentId), "c2");
+    const run = spawnSync(process.execPath, [path.join(import.meta.dirname, "turnRecovery.ts"), "sync-import", dir], {
+        encoding: "utf8",
+    });
+    assert.equal(run.status, 1);
+    assert.equal(run.stderr.trim(), "Turn recovery operation refused: sync_import_without_export");
+    assert.equal(cursor(dir, agentId), "c2");
+});
+
+void test("sync-import uses the handoff, not the clock: an advance with an older mtime is taken, no advance keeps the store", async (t) => {
+    // The earlier binary advanced to c3 after the clock moved back: the file looks older than the export.
+    const advanced = saved(t, "c1", "c0");
+    assert.equal(await syncExport(advanced.dir), 1);
+    writeMatrixFile(advanced.json, { syncToken: "c3", filter: null, kvStore: {} });
+    const past = new Date(Date.now() - 3_600_000);
+    fs.utimesSync(advanced.json, past, past);
+    // That binary saved its owner cursor too.
+    const owner = new AgentStore(path.join(advanced.dir, "agents.sqlite"));
+    owner.ownerSync(advanced.agentId, "c3");
+    owner.close();
+    assert.deepEqual(await syncImport(advanced.dir), { imported: 1, kept: 0, discontinuous: 0, unreadable: 0 });
+    assert.equal(cursor(advanced.dir, advanced.agentId), "c3");
+    // An owner cursor that stayed behind (the earlier binary stopped between its two saves) is reported.
+    const behind = saved(t, "c1", "c0");
+    await syncExport(behind.dir);
+    writeMatrixFile(behind.json, { syncToken: "c4", filter: null, kvStore: {} });
+    assert.deepEqual(await syncImport(behind.dir), { imported: 1, kept: 0, discontinuous: 1, unreadable: 0 });
+    // The earlier binary did not advance: the store keeps its cursor, whatever the file's mtime.
+    const idle = saved(t, "c5", "c0");
+    await syncExport(idle.dir);
+    const later = new Date(Date.now() + 3_600_000);
+    fs.utimesSync(idle.json, later, later);
+    assert.deepEqual(await syncImport(idle.dir), { imported: 0, kept: 1, discontinuous: 0, unreadable: 0 });
+    assert.equal(cursor(idle.dir, idle.agentId), "c5");
+    // Idempotent: the handoffs are closed.
+    for (const item of [advanced, behind, idle])
+        assert.deepEqual(await syncImport(item.dir), { imported: 0, kept: 0, discontinuous: 0, unreadable: 0 });
 });

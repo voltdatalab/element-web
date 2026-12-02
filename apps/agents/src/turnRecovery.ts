@@ -7,6 +7,7 @@ Please see LICENSE in the repository root for full details.
 
 import { DatabaseSync } from "node:sqlite";
 import { lstatSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { pulseInterval, turnSample } from "./TurnActivity.ts";
 import { childConversationFileName, conversationFileNames, finalPiAnswer, recordedConversationFile } from "./pi.ts";
@@ -262,79 +263,127 @@ async function offline<T>(folder: string, work: (db: DatabaseSync) => Promise<T>
 }
 
 /** An agent's matrix.json, inside its checked directory; never a link or other file type. */
-async function matrixFile(folder: string, agentId: unknown): Promise<string> {
+function matrixFile(folder: string, agentId: unknown): string {
     if (typeof agentId !== "string" || !/^[a-z0-9-]+$/i.test(agentId)) throw new Error("invalid_agent_directory");
-    if (!(await lstat(path.join(folder, agentId))).isDirectory()) throw new Error("invalid_agent_directory");
+    if (!lstatSync(path.join(folder, agentId), { throwIfNoEntry: false })?.isDirectory())
+        throw new Error("invalid_agent_directory");
     const file = path.join(folder, agentId, "matrix.json");
-    const stat = await lstat(file).catch((error: NodeJS.ErrnoException) => {
-        if (error.code !== "ENOENT") throw error;
-    });
+    const stat = lstatSync(file, { throwIfNoEntry: false });
     if (stat && !stat.isFile()) throw new Error("unsafe_matrix_json");
     return file;
 }
 
-function savedCursors(db: DatabaseSync): { agent_id: unknown; token: unknown; saved_at: unknown }[] {
+function savedCursors(db: DatabaseSync): { agent_id: unknown; token: unknown }[] {
     if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='matrix_sync'").get()) return [];
-    const timed = !!db.prepare("SELECT 1 FROM pragma_table_info('matrix_sync') WHERE name='saved_at'").get();
-    return db.prepare(`SELECT agent_id,token,${timed ? "saved_at" : "NULL AS saved_at"} FROM matrix_sync`).all() as {
-        agent_id: unknown;
-        token: unknown;
-        saved_at: unknown;
-    }[];
+    return db.prepare("SELECT agent_id,token FROM matrix_sync").all() as { agent_id: unknown; token: unknown }[];
 }
 
+const handoffSchema = `CREATE TABLE IF NOT EXISTS sync_handoff (
+    agent_id TEXT PRIMARY KEY, exported_token TEXT NOT NULL, export_id TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('pending','done')))`;
+
 /**
- * Before running an earlier binary, which reads the sync cursor only from matrix.json: copy each cursor saved in
- * agents.sqlite (with the owner and room cursors of the same batch) to its matrix.json, by atomic replacement, then
- * read it back. Offline, under the service's lock. Returns how many files were written.
+ * Before running an earlier binary, which reads the sync cursor only from matrix.json: for each cursor saved in
+ * agents.sqlite (with the owner and room cursors of the same batch), record a pending handoff with the exported
+ * cursor and write it to matrix.json by atomic replacement, read back, in one transaction: a failed write leaves no
+ * handoff. Offline, under the service's lock, never as root. Returns how many were exported.
  */
 export async function syncExport(folder: string): Promise<number> {
-    return offline(folder, async (db) => {
-        let written = 0;
-        for (const row of savedCursors(db)) {
-            if (typeof row.token !== "string") continue;
-            const file = await matrixFile(folder, row.agent_id);
-            let data: Record<string, unknown> | undefined;
-            try {
-                data = readMatrixFile(file);
-            } catch {
-                // An unreadable copy is replaced whole.
-            }
-            writeMatrixFile(file, { ...matrixFileDefaults(), ...data, syncToken: row.token });
-            if (readMatrixFile(file)?.syncToken !== row.token) throw new Error("sync_export_unverified");
-            written += 1;
-        }
-        return written;
-    });
-}
-
-/**
- * After an earlier binary ran, before this one starts: take each matrix.json cursor that differs from the one in
- * agents.sqlite and was written after that one was saved (the earlier binary advanced it, with the owner and room
- * cursors it keeps beside it). Offline, under the service's lock, in one transaction. Returns how many were taken.
- */
-export async function syncImport(folder: string): Promise<number> {
-    return offline(folder, async (db) => {
-        const updates: { token: string; at: number; agent: string }[] = [];
-        for (const row of savedCursors(db)) {
-            const file = await matrixFile(folder, row.agent_id);
-            const stat = await lstat(file).catch(() => undefined);
-            if (!stat) continue;
-            const token = readMatrixFile(file)?.syncToken;
-            if (typeof token !== "string" || token === row.token) continue;
-            if (stat.mtimeMs <= Number(row.saved_at ?? 0)) continue;
-            updates.push({ token, at: Math.ceil(stat.mtimeMs), agent: String(row.agent_id) });
-        }
+    return offline(folder, (db) => {
+        db.exec(handoffSchema);
+        const exportId = randomUUID();
         db.exec("BEGIN IMMEDIATE");
         try {
-            for (const { token, at, agent } of updates)
-                db.prepare("UPDATE matrix_sync SET token=?,saved_at=? WHERE agent_id=?").run(token, at, agent);
+            let written = 0;
+            for (const row of savedCursors(db)) {
+                if (typeof row.token !== "string") continue;
+                const file = matrixFile(folder, row.agent_id);
+                let data: Record<string, unknown> | undefined;
+                try {
+                    data = readMatrixFile(file);
+                } catch {
+                    // An unreadable copy is replaced whole.
+                }
+                db.prepare(
+                    `INSERT INTO sync_handoff VALUES (?,?,?,'pending') ON CONFLICT(agent_id) DO UPDATE SET
+                    exported_token=excluded.exported_token,export_id=excluded.export_id,state='pending'`,
+                ).run(String(row.agent_id), row.token, exportId);
+                writeMatrixFile(file, { ...matrixFileDefaults(), ...data, syncToken: row.token });
+                if (readMatrixFile(file)?.syncToken !== row.token) throw new Error("sync_export_unverified");
+                written += 1;
+            }
             db.exec("COMMIT");
+            return written;
         } catch (error) {
             db.exec("ROLLBACK");
             throw error;
         }
-        return updates.length;
+    });
+}
+
+/** What an import did: cursors taken from matrix.json, cursors kept, and imports whose owner cursor differs. */
+export interface SyncImport {
+    imported: number;
+    kept: number;
+    discontinuous: number;
+    /** matrix.json unreadable (an earlier binary's write cut short): the exported cursor is kept. */
+    unreadable: number;
+}
+
+/**
+ * Close every pending handoff in one transaction, with no clock: a matrix.json cursor equal to the exported one means
+ * the earlier binary did not advance it, and agents.sqlite is kept; a different one is the earlier binary's, and
+ * replaces the cursor in agents.sqlite. That binary saves its owner cursor before its sync cursor; when the two
+ * differ (it stopped between them), the cursor is still taken and the import counts as discontinuous: the DM then
+ * treats its next batch as history, as the earlier binary would have. Room boundaries (`room_grants.sync_token`) are
+ * set once per revision and need no check. Returns undefined when there was never an export.
+ */
+export function importHandoffs(folder: string, db: DatabaseSync): SyncImport | undefined {
+    db.exec(handoffSchema);
+    const handoffs = db.prepare("SELECT agent_id,exported_token,state FROM sync_handoff").all();
+    if (!handoffs.length) return undefined;
+    const result: SyncImport = { imported: 0, kept: 0, discontinuous: 0, unreadable: 0 };
+    db.exec("BEGIN IMMEDIATE");
+    try {
+        for (const row of handoffs) {
+            if (row.state !== "pending") continue;
+            const agent = String(row.agent_id);
+            let token: unknown;
+            try {
+                token = readMatrixFile(matrixFile(folder, agent))?.syncToken;
+            } catch (error) {
+                if (!(error instanceof Error) || error.message !== "matrix_json_unreadable") throw error;
+                result.unreadable += 1;
+            }
+            if (typeof token === "string" && token !== row.exported_token) {
+                db.prepare(
+                    `INSERT INTO matrix_sync (agent_id,token,saved_at) VALUES (?,?,?)
+                    ON CONFLICT(agent_id) DO UPDATE SET token=excluded.token,saved_at=excluded.saved_at`,
+                ).run(agent, token, Date.now());
+                result.imported += 1;
+                const owner = db.prepare("SELECT cursor FROM owner_sync WHERE agent_id=?").get(agent);
+                if (owner && owner.cursor !== token) result.discontinuous += 1;
+            } else result.kept += 1;
+            db.prepare("UPDATE sync_handoff SET state='done' WHERE agent_id=? AND state='pending'").run(agent);
+        }
+        db.exec("COMMIT");
+        return result;
+    } catch (error) {
+        db.exec("ROLLBACK");
+        throw error;
+    }
+}
+
+/**
+ * After an earlier binary ran, before this one starts (the service also does it at startup, under its lock): close
+ * the pending handoffs. Refused when no export was ever made, for example on a store restored from a backup.
+ * Repeating it after the handoffs are closed changes nothing. Offline, under the service's lock, never as root.
+ */
+export async function syncImport(folder: string): Promise<SyncImport> {
+    return offline(folder, (db) => {
+        const result = importHandoffs(folder, db);
+        if (!result) throw new Error("sync_import_without_export");
+        return result;
     });
 }
 
@@ -482,10 +531,16 @@ async function main(): Promise<void> {
         else if (command === "factory-off") await downgradeTurns(folder, true);
         else if (command === "downgrade") await downgradeTurns(folder);
         else if (command === "sync-export") console.log(JSON.stringify({ exported: await syncExport(folder) }));
-        else if (command === "sync-import") console.log(JSON.stringify({ imported: await syncImport(folder) }));
+        else if (command === "sync-import") console.log(JSON.stringify(await syncImport(folder)));
         else throw new Error("invalid_command");
-    } catch {
-        console.error("Turn recovery operation refused");
+    } catch (error) {
+        // The handoff commands name their fixed refusal; nothing else is ever printed.
+        const code = error instanceof Error ? error.message : "";
+        console.error(
+            /^(sync_import_without_export|sync_handoff_requires_service_user|sync_export_unverified)$/u.test(code)
+                ? `Turn recovery operation refused: ${code}`
+                : "Turn recovery operation refused",
+        );
         process.exitCode = 1;
     }
 }
