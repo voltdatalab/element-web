@@ -287,3 +287,38 @@ void test("sync-export and sync-import refuse to run as root, so matrix.json nev
     assert.equal(readMatrixFile(json)?.syncToken, "c0");
     assert.equal(cursor(dir, agentId), "c1");
 });
+
+void test("the service closes a pending handoff at startup, under its lock, before any device syncs", async (t) => {
+    const { dir, agentId, json } = saved(t, "c1", "c0");
+    await syncExport(dir);
+    writeMatrixFile(json, { syncToken: "c2", filter: null, kvStore: {} });
+    const stub =
+        "import { Server } from 'node:http'; Server.prototype.listen=function(){console.log('LISTEN');throw Error('offline_stop')};";
+    const run = spawnSync(
+        process.execPath,
+        ["--import", "data:text/javascript," + encodeURIComponent(stub), path.join(import.meta.dirname, "server.ts")],
+        {
+            encoding: "utf8",
+            env: {
+                PATH: process.env.PATH,
+                TMPDIR: tmpdir(),
+                HOME: dir,
+                ELEMENT_AGENTS_STATE_DIR: dir,
+                ELEMENT_AGENTS_ALLOWED_USERS: OWNER,
+                MATRIX_ADMIN_TOKEN: "fixture",
+                MATRIX_SERVER_NAME: "test",
+                MATRIX_HOMESERVER: "https://invalid.test",
+                PI_MODEL: "synthetic",
+                OPENAI_API_KEY: "fixture",
+            },
+        },
+    );
+    assert.equal(run.stdout.trim(), "LISTEN");
+    assert.ok(
+        run.stderr.includes('sync_import_on_start {"imported":1,"kept":0,"discontinuous":1,"unreadable":0}'),
+        run.stderr,
+    );
+    assert.equal(cursor(dir, agentId), "c2");
+    // Closed at startup: a manual import afterwards changes nothing.
+    assert.deepEqual(await syncImport(dir), { imported: 0, kept: 0, discontinuous: 0, unreadable: 0 });
+});

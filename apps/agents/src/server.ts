@@ -16,6 +16,7 @@ import { AgentManager } from "./matrix.ts";
 import { createInstallationModels, delegationProviders } from "./pi.ts";
 import { assertTierModels, readModelTiers } from "./modelTiers.ts";
 import { secretBarrierEnabled } from "./secretBarrier.ts";
+import { importHandoffs } from "./turnRecovery.ts";
 import { ServiceCodexCredentials } from "./ServiceCodexCredentials.ts";
 import { describeStartupError, loadDelegationFactories, readDelegationConfig } from "./delegationConfig.ts";
 
@@ -172,6 +173,10 @@ export async function main(): Promise<void> {
         stale: 10_000,
     });
     const store = new AgentStore(path.join(stateDir, "agents.sqlite"));
+    // A pending handoff from `sync-export` (a rollback to an earlier binary) is closed under this lock, before any
+    // device syncs: the earlier binary has stopped, since it held the same lock.
+    const handoff = importHandoffs(stateDir, store.database);
+    if (handoff && Object.values(handoff).some(Boolean)) console.error("sync_import_on_start", JSON.stringify(handoff));
     const manager = new AgentManager(
         {
             homeserver,
