@@ -54,6 +54,7 @@ async function fixture(
     const encrypted: { room: string; content: Record<string, unknown> }[] = [];
     const attempts: { endpoint: string; body: unknown }[] = [];
     const accepted = new Map<string, unknown>();
+    const typing: [string, boolean][] = [];
     let aborts = 0;
     let serial = 0;
     const hooks = {
@@ -68,6 +69,7 @@ async function fixture(
         ownerPower: 100,
     };
     const bot = {
+        setTyping: async (id: string, value: boolean) => void typing.push([id, value]),
         getJoinedRoomMembers: async () => hooks.privateMembers,
         getJoinedRooms: async () => [...joined],
         joinRoom: async (id: string) => {
@@ -180,6 +182,7 @@ async function fixture(
         encrypted,
         attempts,
         accepted,
+        typing,
         hooks,
         message,
         command,
@@ -1023,4 +1026,47 @@ void test("secret barrier: room turns with a secret in any inspected field are a
     );
     f.store.database.exec("PRAGMA wal_checkpoint(PASSIVE)");
     assert.deepEqual(await storedCopies(f.folder, secretToken), []);
+});
+
+void test("room typing: renewed while the turn runs; after revocation only false, never a positive signal", async (t) => {
+    const f = await fixture(t);
+    await f.activate();
+    t.mock.timers.enable({ apis: ["setInterval"] });
+    const flush = async (): Promise<void> => {
+        for (let i = 0; i < 20; i++) await new Promise<void>((resolve) => setImmediate(resolve));
+    };
+    const started = deferred();
+    const gate = deferred<string>();
+    f.hooks.reply = async () => {
+        started.resolve();
+        return gate.promise;
+    };
+    f.sharing.receive(room, f.message("$long"));
+    const work = f.sharing.tick();
+    // Release the pending reply even when an assertion fails, so closing the fixture never waits for it.
+    try {
+        await Promise.race([started.promise, work]);
+        await flush();
+        assert.deepEqual(f.typing, [[room, true]]);
+        t.mock.timers.tick(20_000);
+        await flush();
+        assert.deepEqual(f.typing, [
+            [room, true],
+            [room, true],
+        ]);
+        f.command("$revoke", "revogar");
+        t.mock.timers.tick(20_000);
+        await flush();
+    } finally {
+        gate.resolve("tarde demais");
+    }
+    await work;
+    await flush();
+    assert.deepEqual(f.typing, [
+        [room, true],
+        [room, true],
+        [room, false],
+        [room, false],
+    ]);
+    assert.equal(f.roomSends().length, 0);
 });

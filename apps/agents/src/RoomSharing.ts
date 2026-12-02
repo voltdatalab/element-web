@@ -28,6 +28,7 @@ import {
     secretKinds,
     type SecretKind,
 } from "./secretBarrier.ts";
+import { matrixTyping, type TypingQueue } from "./TurnStatus.ts";
 import type {
     RoomGrant,
     RoomControl,
@@ -59,6 +60,7 @@ export class RoomSharing {
     private readonly reconciled = new Set<string>();
     private readonly aborted = new Set<string>();
     private readonly work = new Map<string, Promise<void>>();
+    private readonly typing = new Map<string, TypingQueue>();
     private closing = false;
 
     public constructor(
@@ -408,6 +410,10 @@ export class RoomSharing {
                 const conversation = await this.conversation(grant);
                 await this.authorize(grant);
                 if (!this.store.beginRoomExecution(message, conversationFileName())) continue;
+                // Positive typing signals need the room's current authorization; clearing never does.
+                let typing = this.typing.get(grant.room_id);
+                if (!typing) this.typing.set(grant.room_id, (typing = matrixTyping(this.bot, grant.room_id)));
+                const endTyping = typing.begin(() => this.authorize(grant));
                 try {
                     answer = await conversation.reply(message.event_id, this.prompt(message));
                 } catch (error) {
@@ -418,6 +424,8 @@ export class RoomSharing {
                         throw error;
                     // Persist terminal failures so replaying this event cannot block later room messages.
                     answer = "Agent response failed. Please send your message again to try another turn.";
+                } finally {
+                    endTyping();
                 }
                 if (!this.current(grant)) return;
                 this.store.roomAnswer(message, answer);

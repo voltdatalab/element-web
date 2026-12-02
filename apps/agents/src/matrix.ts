@@ -37,6 +37,7 @@ import {
 } from "./DelegationCommands.ts";
 import type { ResolvedFactory } from "./factoryTypes.ts";
 import { detectSecrets, dmWarning, oversized } from "./secretBarrier.ts";
+import { matrixTyping, type TypingQueue } from "./TurnStatus.ts";
 
 /** Settings kept exclusively in the trusted service. */
 export interface AgentConfig {
@@ -64,6 +65,8 @@ export class AgentManager {
     private readonly children = new Map<string, FactoryChildren>();
     private readonly draining = new Map<string, Promise<void>>();
     private readonly notifying = new Map<string, Promise<void>>();
+    /** DM typing queue, per agent. */
+    private readonly typing = new Map<string, TypingQueue>();
     private closing = false;
 
     private readonly config: AgentConfig;
@@ -250,6 +253,7 @@ export class AgentManager {
             // Rows admitted before the barrier existed: before any sync can tick the room queue or drain the DM.
             if (this.config.secretBarrier !== false) this.store.reinspectPending(agent.id);
             if (children) await children.recover();
+            this.typing.set(agent.id, matrixTyping(bot, agent.room_id!));
             const machine = this.machine(agent);
             if (machine && !recoveryOnly && !this.store.machineProvisioned(agent.id))
                 await this.prepareMachine(agent.id, machine);
@@ -486,6 +490,15 @@ export class AgentManager {
         }
     }
 
+    /** Typing in the DM while a turn runs; positive signals only while the DM is private. */
+    private beginTyping(agent: Agent, bot: MatrixClient): () => void {
+        return (
+            this.typing.get(agent.id)?.begin(async () => {
+                if (this.closing || !(await this.privateAudience(agent, bot))) throw new Error("owner_dm_unavailable");
+            }) ?? (() => {})
+        );
+    }
+
     /** Drain a single device once; startup, sync and timer share the same single-flight claim. */
     public drain(agent: Agent, bot: MatrixClient): Promise<void> {
         if (this.closing) return Promise.resolve();
@@ -515,7 +528,12 @@ export class AgentManager {
                 const children = this.children.get(agent.id);
                 const approval = children?.approval(message.event_id);
                 if (answer === null && children && approval) {
-                    answer = await children.run(approval, message.event_id);
+                    const endTyping = this.beginTyping(agent, bot);
+                    try {
+                        answer = await children.run(approval, message.event_id);
+                    } finally {
+                        endTyping();
+                    }
                 }
                 if (answer === null) {
                     let conversation = this.conversations.get(agent.id);
@@ -531,6 +549,7 @@ export class AgentManager {
                     if (!this.store.beginExecution(message.event_id, conversationFileName())) continue;
                     this.executing.set(agent.id, message.event_id);
                     const endActivity = beginTurnActivity(this.config.stateDir, agent.id, message.event_id);
+                    const endTyping = this.beginTyping(agent, bot);
                     try {
                         answer = await conversation.reply(message.event_id, message.body);
                     } catch (error) {
@@ -541,6 +560,8 @@ export class AgentManager {
                             throw error;
                         answer = "Agent response failed. Please send your message again to try another turn.";
                     } finally {
+                        // Typing stops before the answer is encrypted and sent, without waiting for the request.
+                        endTyping();
                         endActivity?.();
                         this.executing.delete(agent.id);
                     }
