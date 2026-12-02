@@ -49,7 +49,7 @@ export async function readCreation(
 
 /** Serve authenticated, idempotent provisioning through the installation's Matrix identity. */
 export function createAgentHttpServer(
-    manager: Pick<AgentManager, "matrixRequest" | "ensure" | "store">,
+    manager: Pick<AgentManager, "matrixRequest" | "ensure" | "store"> & Partial<Pick<AgentManager, "syncHealth">>,
     allowed: ReadonlySet<string>,
     serverName: string,
 ): ReturnType<typeof createServer> {
@@ -59,7 +59,20 @@ export function createAgentHttpServer(
         response.end(JSON.stringify(body));
     };
     return createServer(async (request, response) => {
-        if (request.url === "/health" && request.method === "GET") return send(response, 200, { status: "ready" });
+        if (request.url === "/health" && request.method === "GET") {
+            // Still 200: a device stuck on a retained batch is a degraded state to report, not a process to restart.
+            const sync = manager.syncHealth?.();
+            return send(
+                response,
+                200,
+                sync?.retained
+                    ? {
+                          status: "degraded",
+                          sync: { retained: sync.retained, oldest_seconds: sync.oldestSeconds, stages: sync.stages },
+                      }
+                    : { status: "ready" },
+            );
+        }
         if (request.url !== "/clawdia/agents" || request.method !== "POST")
             return send(response, 404, { error: "not_found" });
         const authorization = request.headers.authorization;

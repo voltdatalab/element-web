@@ -8,7 +8,7 @@ Please see LICENSE in the repository root for full details.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { once } from "node:events";
+import { EventEmitter, once } from "node:events";
 import { readFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -16,7 +16,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { AgentStore } from "./store.ts";
 import { createAgentHttpServer, agentEnvironment } from "./server.ts";
-import type { AgentManager } from "./matrix.ts";
+import type { AgentMatrixClient } from "./AgentMatrixClient.ts";
+import { AgentManager } from "./matrix.ts";
 
 void test("element-agents deployment settings override legacy settings without widening an empty allowlist", () => {
     const config = agentEnvironment({
@@ -165,4 +166,58 @@ void test("validates the creation body and bounds request size", async () => {
     } finally {
         await f.close();
     }
+});
+
+void test("/health stays 200 and reports a degraded sync, without IDs, while a device retains a batch", async (t) => {
+    const dir = await mkdtemp(path.join(tmpdir(), "agents-health-"));
+    const store = new AgentStore(path.join(dir, "agents.sqlite"));
+    t.after(async () => {
+        store.close();
+        await rm(dir, { recursive: true, force: true });
+    });
+    const created = store.create("@owner:test", "key", "Agent", "");
+    store.token(created.id, "fixture");
+    store.room(created.id, "!dm:test");
+    const sync: { retained?: { stage: string; seconds: number } } = {};
+    const client = Object.assign(new EventEmitter(), {
+        start: async () => {},
+        stop: () => {},
+        getJoinedRoomMembers: async () => [],
+        syncRetained: () => sync.retained,
+    });
+    class Manager extends AgentManager {
+        protected override createClient(): AgentMatrixClient {
+            return client as unknown as AgentMatrixClient;
+        }
+        protected override machine(): undefined {
+            return undefined;
+        }
+    }
+    const manager = new Manager(
+        { homeserver: "https://invalid.test", serverName: "test", adminToken: "", stateDir: dir, model: "faux-1" },
+        store,
+    );
+    t.after(() => manager.close());
+    await manager.recover(store.get(created.id)!);
+    const server = createAgentHttpServer(manager, new Set(["@owner:test"]), "test");
+    const socketPath = path.join(dir, "api.sock");
+    server.listen(socketPath);
+    await once(server, "listening");
+    t.after(() => new Promise<void>((done) => server.close(() => done())));
+    const health = () =>
+        new Promise<{ status: number; body: unknown }>((resolve, reject) => {
+            const req = httpRequest({ socketPath, path: "/health", method: "GET" }, (res) => {
+                let data = "";
+                res.on("data", (chunk: Buffer) => (data += chunk.toString()));
+                res.on("end", () => resolve({ status: res.statusCode ?? 0, body: JSON.parse(data) }));
+            });
+            req.on("error", reject);
+            req.end();
+        });
+    assert.deepEqual(await health(), { status: 200, body: { status: "ready" } });
+    sync.retained = { stage: "admission", seconds: 130 };
+    assert.deepEqual(await health(), {
+        status: 200,
+        body: { status: "degraded", sync: { retained: 1, oldest_seconds: 130, stages: ["admission"] } },
+    });
 });

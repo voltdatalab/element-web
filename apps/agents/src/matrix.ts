@@ -111,6 +111,7 @@ export class AgentManager {
     private readonly statuses = new Map<string, StatusBoard>();
     private readonly typing = new Map<string, TypingQueue>();
     private readonly observing = new Map<string, TurnObserver>();
+    private readonly clients = new Map<string, Partial<AgentMatrixClient>>();
     private closing = false;
 
     private readonly config: AgentConfig;
@@ -241,6 +242,7 @@ export class AgentManager {
             agent = this.store.get(agent.id)!;
         }
         const bot = this.createClient(agent.bot_token!, folder, agent.id);
+        this.clients.set(agent.id, bot);
         try {
             if (!agent.room_id) {
                 const alias = `#${localpart}:${this.config.serverName}`;
@@ -514,6 +516,18 @@ export class AgentManager {
             this.conversations.delete(agent.id);
             throw error;
         }
+    }
+
+    /** Devices with a sync batch retained past the alert age: how many, the oldest age and their steps. No IDs. */
+    public syncHealth(): { retained: number; oldestSeconds: number; stages: string[] } {
+        const stuck = [...this.clients.values()]
+            .map((bot) => bot.syncRetained?.())
+            .filter((item) => item !== undefined);
+        return {
+            retained: stuck.length,
+            oldestSeconds: Math.max(0, ...stuck.map((item) => item.seconds)),
+            stages: [...new Set(stuck.map((item) => item.stage))].sort(),
+        };
     }
 
     /** Drain control notices even while the originating model turn is blocked. */

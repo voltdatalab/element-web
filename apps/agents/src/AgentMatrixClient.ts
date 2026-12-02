@@ -86,6 +86,8 @@ export class AgentMatrixClient extends MatrixClient {
      * the loop saves the cursor through the storage and then runs `afterSync`.
      */
     public finishSync?: (batch: SharingSync) => void;
+    /** From this age on, a retained batch is logged at each retry and reported by `syncRetained()`. */
+    public retainedAlertMs = 120_000;
     /** First wait before a failed batch is fetched again from the saved cursor; it doubles up to the maximum. */
     protected syncRetryMs = 1_000;
     protected syncRetryMaxMs = 60_000;
@@ -94,6 +96,15 @@ export class AgentMatrixClient extends MatrixClient {
     private held: Promise<boolean>[] = [];
     private batchStarted = 0;
     private halted = false;
+    private retainedStage?: "admission" | "cursor" | "after_sync" | "finish";
+    private retainedSince = 0;
+
+    /** The step a retained batch is stuck in and its age in seconds, once past `retainedAlertMs`. No IDs. */
+    public syncRetained(): { stage: string; seconds: number } | undefined {
+        const age = Date.now() - this.retainedSince;
+        if (!this.retainedStage || age < this.retainedAlertMs) return undefined;
+        return { stage: this.retainedStage, seconds: Math.floor(age / 1000) };
+    }
 
     /**
      * Keep the batch being processed, and so its cursor, waiting for `work`, such as an owner command whose commit
@@ -150,28 +161,37 @@ export class AgentMatrixClient extends MatrixClient {
                         if (this.halted) return;
                         noteLimited(batch);
                         retained = { batch, stage: "admit" };
+                        this.retainedSince = Date.now();
                     }
                     if (retained.stage === "admit") {
+                        this.retainedStage = "admission";
                         await this.admit(retained.batch, emit);
                         retained.stage = "save";
                     }
                     if (this.finishSync) {
+                        this.retainedStage = "finish";
                         this.finishSync(retained.batch);
                         token = retained.batch.next_batch;
                     } else {
                         if (retained.stage === "save") {
+                            this.retainedStage = "cursor";
                             await Promise.resolve(this.storageProvider.setSyncToken(retained.batch.next_batch));
                             token = retained.batch.next_batch;
                             retained.stage = "after";
                         }
                         // After the save, so the room and owner cursors it records match the saved one.
+                        this.retainedStage = "after_sync";
                         this.afterSync?.(retained.batch);
                     }
                     retained = undefined;
+                    this.retainedStage = undefined;
                     wait = this.syncRetryMs;
                 } catch (error) {
                     if (this.halted) return;
                     logMatrixError("MatrixHttpClient", "sync", error);
+                    // A batch retained past the alert age is reported at every retry, with its step and age only.
+                    const stuck = retained && this.syncRetained();
+                    if (stuck) console.error(`sync_batch_retained ${stuck.stage} ${stuck.seconds}`);
                     await new Promise((resolve) => setTimeout(resolve, wait));
                     wait = Math.min(wait * 2, this.syncRetryMaxMs);
                 }

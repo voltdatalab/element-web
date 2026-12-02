@@ -239,3 +239,40 @@ void test("a cursor whose write failed is written again before any /sync; the in
     assert.equal(JSON.parse(readFileSync(file, "utf8")).syncToken, "next");
     assert.deepEqual(after, ["next"]);
 });
+
+void test("a batch retained past the alert age reports its step and age, logs a fixed line at each retry, and clears", async (t) => {
+    const storage = new MemoryStorageProvider();
+    storage.setSyncToken("saved");
+    const bot = new LoopClient("https://test.invalid", "not-a-real-token", storage);
+    bot.retainedAlertMs = 20;
+    const lines: string[] = [];
+    t.mock.method(console, "error", (...parts: unknown[]) => void lines.push(parts.join(" ")));
+    let admission = false;
+    let finish = false;
+    bot.beforeSync = () => {
+        if (!admission) throw new Error("sqlite_failure");
+    };
+    bot.finishSync = () => {
+        if (!finish) throw new Error("sqlite_failure");
+    };
+    const asked: string[] = [];
+    bot.sync = async (token) => {
+        asked.push(token);
+        return asked.length === 1 ? { next_batch: "next" } : new Promise(() => {});
+    };
+    assert.equal(bot.syncRetained(), undefined);
+    await bot.begin();
+    await until(() => bot.syncRetained()?.stage === "admission");
+    await until(() => lines.some((line) => /^sync_batch_retained admission \d+$/u.test(line)));
+    admission = true;
+    await until(() => bot.syncRetained()?.stage === "finish");
+    await until(() => lines.some((line) => /^sync_batch_retained finish \d+$/u.test(line)));
+    finish = true;
+    await until(() => asked.length === 2);
+    bot.halt();
+    assert.equal(bot.syncRetained(), undefined);
+    // Only the step and the age: no cursor, room or event.
+    assert.ok(
+        lines.filter((line) => line.startsWith("sync_batch_retained")).every((line) => !/next|saved|!|\$/u.test(line)),
+    );
+});
