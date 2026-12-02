@@ -410,7 +410,7 @@ export const PLAYWRIGHT_FIELDS_UNUSED = [
         "updateSnapshots, updateSourceMethod",
     "config.argv[0..1] (the paths of node and of Playwright's command line)",
     "config.projects[].outputDir, testDir; config.filteredProjects[].outputDir, testDir, snapshotDir, " +
-        "ignoreSnapshots, use.userAgent, viewport, screen, deviceScaleFactor",
+        "ignoreSnapshots, use.userAgent, viewport, screen, deviceScaleFactor, and use.baseURL beyond its form",
     "config.reporter's output file",
     "suites, specs: line, column; specs: id",
     "tests: timeout",
