@@ -483,7 +483,7 @@ export const PLAYWRIGHT_FIELDS_UNUSED = [
     "config.configFile, rootDir, globalSetup, argv[0..1], reporter's output file: paths, which only have a form",
     "config.projects[].outputDir, testDir; config.filteredProjects[].outputDir, testDir, snapshotDir, and use.baseURL " +
         "beyond its form: paths and the app's port",
-    "results[].duration: more than zero, and bounded by the start of the next test, the test's own evidence and " +
-        "the end of the run, otherwise free",
+    "results[].duration: more than zero, and bounded by the start of the next test and the end of the run, " +
+        "otherwise free: it leaves out part of a test's setup, so the test's evidence is bound by the next start",
     "results[].stdout, stderr, attachments: what the test printed or attached, which the gate does not read",
 ] as const;

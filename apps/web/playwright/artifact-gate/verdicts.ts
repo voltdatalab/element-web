@@ -48,7 +48,8 @@ import {
  *   anew for each run, so that no test, nor a whole project, can come from another report;
  * - one run in time: every attempt lasted more than nothing, within the run's own window (`stats`); the tests
  *   started one after the other in the order they run (project, group, case), none before the previous one ended;
- *   a worker belongs to one project; every time a test's evidence gives falls within that test's own run; and the
+ *   a worker belongs to one project; every time a test's evidence gives falls within that test's own run (after it
+ *   started, before the next test did); and the
  *   tests of one `test()` call, and the skips of one `test.skip()` call, share its location, which no other call
  *   has.
  *
@@ -375,9 +376,9 @@ const parsedAnnotation = (annotation: ReportAnnotation): unknown =>
  * Why the report is not of one run in time; empty if it is. Every attempt lasted more than nothing, and began and
  * ended within the run (`stats`). In the order the tests run (by project, then group, then case), each starts no
  * earlier than the previous one ended, a worker is never reused by another project nor after a later one, and
- * every time a test's evidence gives falls within its own run. The tests of one `test()`
- * call share its location, as the skips of one `test.skip()` call share theirs, and no two calls share one; the
- * groups come one after the other in the file, each before its tests.
+ * every time a test's evidence gives falls within its own run: after it started, before the next one did. The
+ * tests of one `test()` call share its location, as the skips of one `test.skip()` call share theirs, and no two
+ * calls share one; the groups come one after the other in the file, each before its tests.
  */
 function timelineProblems(stats: ReportStats, tests: readonly Placed[], wanted: readonly Slot[]): string[] {
     const problems: string[] = [];
@@ -400,11 +401,16 @@ function timelineProblems(stats: ReportStats, tests: readonly Placed[], wanted: 
     let previous: { key: string; end: number; start: number } | undefined;
     const workers = new Map<number, string>();
     let lastWorker = -1;
-    for (const { slot, placed: entry } of run) {
+    for (const [index, { slot, placed: entry }] of run.entries()) {
         const key = slotKey(slot);
         const [attempt] = entry.test.results;
         const start = Date.parse(attempt.startTime);
         const end = start + attempt.duration;
+        // Playwright's duration leaves out part of a test's setup (most of all the first of a project, while its
+        // browser starts), so it is no bound on when the test's body ended; the next test's start, or the end of
+        // the run, is.
+        const next = run[index + 1]?.placed.test.results[0];
+        const until = next ? Date.parse(next.startTime) : runEnd;
         if (!(attempt.duration > 0)) problems.push(`${key} lasted ${attempt.duration} ms`);
         if (start < runStart - TOLERANCE_MS || end > runEnd + TOLERANCE_MS) {
             problems.push(`${key} ran outside the run's own window`);
@@ -421,7 +427,7 @@ function timelineProblems(stats: ReportStats, tests: readonly Placed[], wanted: 
         lastWorker = Math.max(lastWorker, attempt.workerIndex);
 
         const times = entry.test.annotations.flatMap((annotation) => timesIn(parsedAnnotation(annotation)));
-        if (times.some((time) => time < start - TOLERANCE_MS || time > end + TOLERANCE_MS)) {
+        if (times.some((time) => time < start - TOLERANCE_MS || time > until + TOLERANCE_MS)) {
             problems.push(`${key} gives a time outside its own run`);
         }
     }
