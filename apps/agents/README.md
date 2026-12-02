@@ -237,6 +237,12 @@ O [README do worker](./firecracker/README.md) descreve instalação, recursos, i
 
 O override `compose.firecracker.yaml` conecta o container sem privilégios ao socket do worker host. A variável `FIRECRACKER_LAB_SOCKET` ativa o provisionamento de uma máquina por cadastro e as ferramentas Pi de arquivo e reinício. A configuração base preserva a execução da primeira fatia. O worker deve ser instalado e validado antes de ativar esse override.
 
+## Artefatos HTML
+
+Todo arquivo que o agente grava com `write_file` chega à DM como `m.file` cifrado e `text/plain`. Um arquivo `.html` também leva a chave `org.voltdatalab.agent_artifact` (`{"v": 1, "kind": "html", "name": "<nome>.html"}`) e chega como `<nome>.html.txt`. O Element Web com o laboratório `feature_agent_artifacts` ligado usa a chave para abrir o arquivo num painel isolado, sem rede; qualquer outro cliente, e um download aberto com duplo clique, mostra texto em vez de executar o HTML num navegador comum.
+
+`ELEMENT_AGENTS_ARTIFACTS=1` acrescenta às instruções das **conversas novas com workspace** um parágrafo que pede um único `.html` autocontido, com as variáveis de tema `--ea-*` e cerca de 380 px de largura. Qualquer outro valor, ou a ausência, mantém as instruções de hoje. As DMs existentes não ganham o parágrafo, nem quando são reconfiguradas na abertura (delegação); uma conversa criada com ele o perde se a variável for desligada e a DM for reconfigurada. Ligue a variável só junto com o laboratório no cliente do dono: antes disso, ele só consegue baixar o arquivo.
+
 ## Compartilhar uma sala somente com texto
 
 O dono pode convidar o bot usando o Element e autorizar uma sala privada criptografada pela DM original:
