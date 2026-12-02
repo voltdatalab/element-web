@@ -131,6 +131,7 @@ export default (env: string, argv: Record<string, any>): webpack.Configuration =
             "jitsi": "./src/vector/jitsi/index.ts",
             "usercontent": "./src/usercontent/index.ts",
             "usercontent-pdf": "./src/usercontent/pdf/index.ts",
+            "usercontent-artifact": "./src/usercontent/artifact/index.ts",
             "serviceworker": {
                 import: "./src/serviceworker/index.ts",
                 filename: "sw.js", // update WebPlatform if this changes
@@ -625,6 +626,7 @@ export default (env: string, argv: Record<string, any>): webpack.Configuration =
                     "mobileguide",
                     "usercontent",
                     "usercontent-pdf",
+                    "usercontent-artifact",
                     "jitsi",
                     "serviceworker",
                     "maplibre.worker",
@@ -680,6 +682,14 @@ export default (env: string, argv: Record<string, any>): webpack.Configuration =
                 filename: "usercontent/pdf/index.html",
                 minify: false,
                 chunks: ["usercontent-pdf"],
+            }),
+
+            // This is the agent artifact viewer's usercontent target (see docs/usercontent.md)
+            new HtmlWebpackPlugin({
+                template: "./src/usercontent/artifact/index.html",
+                filename: "usercontent/artifact/index.html",
+                minify: false,
+                chunks: ["usercontent-artifact"],
             }),
 
             new HtmlWebpackInjectPreload({
