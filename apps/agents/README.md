@@ -266,12 +266,12 @@ Os testes `RoomSharing.test.ts`, `AgentMatrixClient.test.ts`, `store.test.ts` e 
 
 ### Controle de conversa entre agentes (modo sombra)
 
-Fatia 1 do desenho 1.6. Um bot por sala com vínculo ativo, o **cronista**, dá a cada evento do próprio sync uma posição e uma época fixas em `agents.sqlite`. Para cada turno de sala que o fluxo atual admitiu de um agente (bots desta instalação e `ELEMENT_AGENTS_OTHER_BOTS`, separados por vírgula), um recibo registra o que a fatia 2 decidiria. Nada muda na admissão, na entrega ou no prompt. O livro nunca interrompe o sync. Um erro vira a linha de log fixa `room_ledger_error <rótulo>` e um contador, e o lote seguinte abre uma pausa. Se o próprio contador não puder ser gravado, ele fica em memória até a próxima escrita bem-sucedida. Enquanto isso, o arquivo `room-ledger-retained.json`, ao lado de `agents.sqlite`, avisa o relatório. A coluna `room_turns.sender_kind` (`'pessoa'` ou `'agente'`) é preenchida logo depois da admissão.
+Fatia 1 do desenho 1.6. Um bot por sala com vínculo ativo, o **cronista**, dá a cada evento do próprio sync uma posição e uma época fixas em `agents.sqlite`. Para cada turno de sala que o fluxo atual admitiu de um agente (bots desta instalação e `ELEMENT_AGENTS_OTHER_BOTS`, separados por vírgula), um recibo registra o que a fatia 2 decidiria. Nada muda na admissão, na entrega ou no prompt. O livro nunca interrompe o sync. Um erro vira a linha de log fixa `room_ledger_error <rótulo>` e um contador, e o lote seguinte abre uma pausa. Se o próprio contador não puder ser gravado, ele fica na memória do processo até a próxima escrita bem-sucedida. Um erro perdido antes disso, por exemplo num reinício, fica registrado só na linha de log. O livro não cria arquivos em `/data` além de `agents.sqlite`. A coluna `room_turns.sender_kind` (`'pessoa'` ou `'agente'`) é preenchida logo depois da admissão.
 
 **Relatório.** `node src/turnRecovery.ts agents <diretório-de-estado>` imprime um JSON só com contagens, sem IDs nem textos. Todas as consultas rodam numa única transação de leitura, então um `tick` concorrente não desloca uma observação entre duas delas:
 
 - `schema`: `ok`, `ausente` (o livro nunca criou o esquema) ou `falhou`, com a última mensagem de erro e o horário. Com `falhou`, ou com uma coluna que o relatório lê ausente (`schema_incompatible`), o relatório traz só esse diagnóstico, sem métricas;
-- `retained_errors`: contadores de erro que o serviço ainda não conseguiu gravar, com o início da retenção; `null` quando não há nenhum;
+- `generated_at`: o horário da leitura, usado para delimitar a busca no log;
 - `rooms`: salas com cronista, divididas em `valid`, `revoked` (vínculo do cronista não está mais ativo na revisão gravada) e `expired` (arrendamento vencido pelo relógio de parede), e quantas estão em pausa ou em época de pessoa;
 - `contexts.normal`, `contexts.retomada` e `contexts.troca`: medições separadas por contexto. `normal` é tráfego com cronista válido fora de pausa; `retomada` é lacuna, retomada forçada por `agents-off` e suas reapresentações; `troca` é termo novo ou sala sem cronista válido. Cada contexto traz `covered`, `expired`, `pending`, `coverage`, `latency` (baldes até 5, 30, 60 e 600 s), `receipts` (decisões por estado e motivo), `simulated_notices` e `window_person`;
 - `pending`: observações ainda sem posição e recibos aguardando, com a idade da mais antiga em segundos;
@@ -292,14 +292,31 @@ Fatia 1 do desenho 1.6. Um bot por sala com vínculo ativo, o **cronista**, dá 
 
 O critério exige:
 
-- `schema.state = ok` e `retained_errors = null` nas duas leituras;
+- `schema.state = ok` nas duas leituras;
 - `Δledger_errors = 0` e `Δschema_errors = 0`;
-- **zero linhas `room_ledger_error` no log do serviço no período**, por exemplo `docker service logs --since 168h <serviço> | grep -c room_ledger_error`. Uma falha antes de o contador ser gravado só aparece no log;
+- **zero linhas `room_ledger_error` no log do serviço entre os dois `generated_at`**. Essa é a evidência dos erros que não chegaram ao contador (o livro escreve em stderr). Veja o comando abaixo;
 - cobertura do período igual a 1, com `fim.pending = 0`;
 - `Δle_5s + Δle_30s + Δle_60s ≥ 0,95 ×` a soma das diferenças dos baldes (95% das posições em até 60 s);
 - toda diferença em `receipts` explicada.
 
+Se a soma das diferenças dos baldes de latência for zero, o resultado é **sem amostra**, não aprovação.
+
 `retomada` e `troca` mostram quanto tempo o serviço passou em pausa ou sem cronista e não entram no critério.
+
+**Busca no log.** No host, com o nome do serviço do Swarm (no CapRover, `srv-captain--<app>`), captando stdout e stderr do serviço e falhando se a coleta não funcionou:
+
+```sh
+INICIO=$(node -p 'require("./inicio.json").generated_at')
+FIM=$(node -p 'require("./fim.json").generated_at')
+docker service logs --raw --timestamps --since "$INICIO" <serviço> > bruto.log 2>&1 \
+  || { echo "coleta falhou"; exit 1; }
+# `docker service logs` não tem --until: corta pelo timestamp UTC no início de cada linha.
+awk -v fim="$FIM" '$1 <= fim' bruto.log > periodo.log
+test -s periodo.log || { echo "nenhuma linha de log no período: coleta inconclusiva"; exit 1; }
+grep -c room_ledger_error periodo.log   # precisa dar 0 (grep sai com código 1 quando não acha)
+```
+
+O `2>&1` dentro do arquivo é necessário, porque `docker service logs` repete o stderr do serviço no próprio stderr. Os horários `generated_at` e os timestamps do Docker estão em UTC no formato RFC 3339, então a comparação de texto no `awk` respeita a ordem. Um período sem nenhuma linha de log não prova ausência de erro: a leitura fica inconclusiva.
 
 **Volta ao `:7`.** Com o serviço parado, rode `node src/turnRecovery.ts agents-off <diretório-de-estado>` **antes** de `factory-off`. O comando usa a mesma trava do serviço e:
 
