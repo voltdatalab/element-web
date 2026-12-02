@@ -6,55 +6,68 @@ Please see LICENSE in the repository root for full details.
 */
 
 // Run with `node --test apps/web/playwright/artifact-gate/mutations.test.ts`; run-in-docker.sh does before the
-// gate. ARTIFACT_GATE_MUTATE_ALL=1 mutates every test of the report, not one of each kind (slower).
+// gate. ARTIFACT_GATE_MUTATE_ALL=1 mutates every test of the reports, not one of each kind (slower).
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { gateCases, installedPlaywrightVersion } from "./expected.ts";
-import { realReport } from "./fixture.ts";
-import { generateMutations } from "./mutations.ts";
+import { FIXTURES, realReports } from "./fixture.ts";
+import { generateMutations, type Mutation } from "./mutations.ts";
+import { FREE_FIELDS, generateSemanticMutations } from "./semanticMutations.ts";
 import { judge } from "./verdicts.ts";
 
 const cases = gateCases();
 const options = { playwrightVersion: installedPlaywrightVersion() };
-const report = realReport();
+const reports = realReports();
+const all = process.env.ARTIFACT_GATE_MUTATE_ALL === "1";
 
 /**
- * The only mutations that may leave the report green: deleting a field that Playwright's format has as
- * optional, each with the reason it does not bear on the verdict. None, so far: the optional fields of the
- * format (a suite's `suites`, an annotation's `location`, a result's `error`, `errorLocation`, `steps` and
- * `shardIndex`) are either required where the gate's run writes them, or absent from a green report.
+ * The only mutations that may leave a report green: deleting a field that Playwright's format has as optional,
+ * each with the reason it does not bear on the verdict. None: the optional fields of the format (a suite's
+ * `suites`, an annotation's `location`, a result's `error`, `errorLocation`, `steps` and `shardIndex`) are either
+ * required where the gate's run writes them, or absent from a green report. The semantic mutations have no such
+ * list; the fields they leave alone are in `FREE_FIELDS`, and are not mutated at all.
  */
 const OPTIONAL_DELETIONS: readonly { name: RegExp; reason: string }[] = [];
 
-void test("the real report is green", () => {
-    const judgement = judge(report, cases, options);
-
-    assert.deepEqual(judgement.problems, []);
-    assert.equal(judgement.green, true);
-});
-
-void test("no mutation of the real report is green", (t) => {
-    const mutations = generateMutations(report, cases, { all: process.env.ARTIFACT_GATE_MUTATE_ALL === "1" });
-    const allowed: string[] = [];
+/** How many mutations of each kind, and those that left the report green. */
+function tally(mutations: readonly Mutation[]): { kinds: Record<string, number>; green: string[] } {
+    const kinds: Record<string, number> = {};
     const green: string[] = [];
     for (const mutation of mutations) {
+        kinds[mutation.kind] = (kinds[mutation.kind] ?? 0) + 1;
         if (!judge(mutation.apply(), cases, options).green) continue;
         const optional = OPTIONAL_DELETIONS.find(({ name }) => mutation.kind === "delete" && name.test(mutation.name));
-        (optional ? allowed : green).push(mutation.name);
+        if (!optional) green.push(`${mutation.kind}: ${mutation.name}`);
     }
+    return { kinds, green };
+}
 
-    t.diagnostic(`${mutations.length} mutations, ${allowed.length} allowed to stay green`);
-    assert.deepEqual(green, []);
-});
+for (const [index, report] of reports.entries()) {
+    const name = FIXTURES[index];
+
+    void test(`${name}: no structural mutation is green`, (t) => {
+        const { kinds, green } = tally(generateMutations(report, cases, { all }));
+        t.diagnostic(`structural mutations by kind: ${JSON.stringify(kinds)}; green: ${green.length}`);
+        assert.deepEqual(green, []);
+    });
+
+    void test(`${name}: no semantic mutation is green`, (t) => {
+        const { kinds, green } = tally(generateSemanticMutations(report, cases, { ...options, all }));
+        t.diagnostic(`semantic mutations by kind: ${JSON.stringify(kinds)}; green: ${green.length}`);
+        assert.deepEqual(green, []);
+    });
+}
 
 void test("the mutations cover every kind, and leave the report as it was", () => {
+    const [report] = reports;
     const before = JSON.stringify(report);
-    const mutations = generateMutations(report, cases);
-    for (const mutation of mutations) mutation.apply();
+    const structural = generateMutations(report, cases);
+    const semantic = generateSemanticMutations(report, cases, options);
+    for (const mutation of [...structural, ...semantic]) mutation.apply();
 
-    const kinds = new Set(mutations.map((mutation) => mutation.kind));
+    const kinds = new Set([...structural, ...semantic].map((mutation) => mutation.kind));
     for (const kind of [
         "delete",
         "retype",
@@ -67,21 +80,41 @@ void test("the mutations cover every kind, and leave the report as it was", () =
         "json null",
         "not json",
         "incoherent status",
+        "swap",
+        "exchange",
+        "enum",
+        "error on pass",
+        "gesture",
+        "absent target",
+        "marker",
+        "time",
     ]) {
         assert.ok(kinds.has(kind), kind);
     }
-    // Inside the evidence, down to its diagnosis and actions.
-    for (const name of [
+    for (const pattern of [
+        // Inside the evidence, down to its diagnosis, actions and record.
         /description\(json\)\.diagnosis\.kind: delete$/,
-        /description\(json\)\.actions: unknown key$|description\(json\)\.actions: append null$/,
+        /description\(json\)\.actions: append null$/,
+        /description\(json\)\.actions\[0\]: unknown key$/,
         /description\(json\)\.arrival: delete$/,
+        /description\(json\)\.record\.at: time /,
         /^config\.version: delete$/,
         /^config\.projects: append null$/,
+        // The reviewer's: a title exchanged with the next case's, a test's projects with another browser's.
+        /\.title: exchange with protected\|/,
+        /\.projectName: exchange with protected\|fetch\|firefox$/,
+        /\.kind: enum "press"$/,
     ]) {
         assert.ok(
-            mutations.some((mutation) => name.test(mutation.name)),
-            String(name),
+            [...structural, ...semantic].some((mutation) => pattern.test(mutation.name)),
+            String(pattern),
         );
     }
     assert.equal(JSON.stringify(report), before);
+});
+
+void test("the fields left free are few, and each says why", () => {
+    assert.ok(FREE_FIELDS.length <= 3);
+    assert.ok(FREE_FIELDS.filter((field) => !field.sameCase).every((field) => /results/.test(String(field.role))));
+    for (const field of FREE_FIELDS) assert.ok(field.reason.length > 20, String(field.role));
 });

@@ -27,11 +27,11 @@ import type { CaseRule as ExpectedCase } from "./rules.ts";
  * tests; `all` mutates every test.
  */
 
-type Step = string | number | typeof JSON_STEP;
+export type Step = string | number | typeof JSON_STEP;
 /** A step into the JSON a string holds. */
-const JSON_STEP = Symbol("json");
+export const JSON_STEP = Symbol("json");
 
-type Container = Record<string | number, unknown>;
+export type Container = Record<string | number, unknown>;
 
 export interface Mutation {
     /** Where and what, as `path: operation`. */
@@ -42,10 +42,10 @@ export interface Mutation {
     apply(): unknown;
 }
 
-const isObject = (value: unknown): value is Record<string, unknown> =>
+export const isObject = (value: unknown): value is Record<string, unknown> =>
     typeof value === "object" && value !== null && !Array.isArray(value);
 
-const pathName = (path: readonly Step[]): string =>
+export const pathName = (path: readonly Step[]): string =>
     path
         .slice(1)
         .map((step) => (step === JSON_STEP ? "(json)" : typeof step === "number" ? `[${step}]` : `.${step}`))
@@ -53,7 +53,7 @@ const pathName = (path: readonly Step[]): string =>
         .replace(/^\./, "");
 
 /** A copy of `node` with `change` made to the container `path` leads to, copying only what is on the way. */
-function edit(
+export function edit(
     node: unknown,
     path: readonly Step[],
     change: (container: Container, key: string | number) => void,
@@ -82,8 +82,16 @@ function retyped(value: unknown): unknown {
     return [];
 }
 
-/** The annotations whose description is JSON the spec wrote. */
-const JSON_ANNOTATIONS = new Set(["evidence", "gestures", "stray messages"]);
+/** The annotations whose description is JSON the spec wrote: all but `test.skip()`'s. */
+export const JSON_ANNOTATIONS = new Set([
+    "evidence",
+    "gestures",
+    "stray messages",
+    "outcome",
+    "heartbeats",
+    "in-page",
+    "engine",
+]);
 
 interface Walked {
     /** From the box around the report, so that the report itself has a container. */
@@ -124,7 +132,7 @@ interface ReportSpec {
     ok: boolean;
     tests: ReportTest[];
 }
-interface Report {
+export interface Report {
     suites: { suites: { title: string; specs: ReportSpec[] }[] }[];
     stats: Record<string, unknown>;
 }
@@ -142,16 +150,17 @@ function kindOf(group: string, spec: ReportSpec, test: ReportTest, cases: Map<st
         test.annotations.map((entry) => entry.type),
         parsed && Object.keys(parsed).sort(),
         (parsed?.diagnosis as { kind?: string } | undefined)?.kind,
-        expected?.functional ? id : "",
-        Boolean(expected?.actions?.length),
+        expected?.check ? id : "",
+        expected?.gestures.map((gesture) => gesture.kind),
         Boolean(expected?.scriptMadeTargets),
         Boolean(expected?.arrival),
+        expected?.signal,
         spec.title.includes("@"),
     ]);
 }
 
 /** The paths of the specs whose fields are mutated: one for each kind of test, or all of them. */
-function chosenSpecs(report: Report, cases: readonly ExpectedCase[], all: boolean): Set<string> {
+export function chosenSpecs(report: Report, cases: readonly ExpectedCase[], all: boolean): Set<string> {
     const known = new Map(cases.map((expected) => [expected.id, expected]));
     const kinds = new Set<string>();
     const chosen = new Set<string>();
@@ -169,7 +178,7 @@ function chosenSpecs(report: Report, cases: readonly ExpectedCase[], all: boolea
 }
 
 /** Make the statistics and each spec's `ok` agree with the tests again. */
-function recount(report: Report): void {
+export function recount(report: Report): void {
     const counts: Record<string, number> = { expected: 0, skipped: 0, unexpected: 0, flaky: 0 };
     for (const file of report.suites) {
         for (const group of file.suites) {
