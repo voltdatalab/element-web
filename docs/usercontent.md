@@ -129,38 +129,72 @@ fails. Otherwise it may be skipped as a channel the browser does not have, but o
 for that case and browser in `attacks.ts` (a console line, a probe run in the page, or, for Chromium's
 speculation rules, the reason Chromium gives for not prefetching), and only if the browser shows it.
 
-`summarize.ts` judges the JSON report (`verdicts.ts`, tested by `verdicts.test.ts` and `mutations.test.ts`).
-Before any verdict, the report must be, whole, of a closed schema (`reportSchema.ts`): every object has only the
-keys listed there, each of exactly its type, and the JSON the spec writes in its annotations (evidence, its
-actions and diagnosis, gestures, stray messages) is part of it. Fields of Playwright's format that the verdict
-does not use are accepted with their type, and listed in `PLAYWRIGHT_FIELDS_UNUSED`. The report must also be
-coherent: one attempt per test, the test's status the one Playwright gives that attempt (so a failure cannot
-hide behind a pass on a retry), no flaky test, specs `ok` and tagged as their tests and titles say, and
-statistics that add up.
+The rules the gate applies are in one module, `rules.ts`: which gestures each case makes, which targets must be
+absent, which messages fail a case whatever window or origin they came from, which signal is a case's own, how
+its arrival is told against the first pointer event, and what the behaviour checks must show. The spec asserts
+with these functions as it runs, and records what it saw as JSON annotations, with times: each gesture with the
+moment the pointer reached its element, each message with its origin and time, everything the baits recorded,
+where the app's page ended up and what it accepted, the beats of the app's timer while an artifact loops, the
+engine detected. `summarize.ts` judges the JSON report (`verdicts.ts`, tested by `verdicts.test.ts` and
+`mutations.test.ts`) by applying the very same functions to those records: a cell's verdict is computed again
+from the case and its evidence, and no label of the report (a spec's `ok`, a classification, an arrival, a
+title) is taken as it is.
+
+Before any verdict, the report must be, whole:
+
+- of a closed schema (`reportSchema.ts`): every object has only the keys listed there, each of exactly its type,
+  with the JSON the spec writes in its annotations part of it. The configuration is the gate's own, down to the
+  devices, which must be Playwright's own descriptors. Fields of Playwright's format that the verdict neither pins
+  nor binds are listed in `PLAYWRIGHT_FIELDS_UNUSED`. A report of an interrupted run can hold a `workerIndex` of
+  -1, which the schema refuses: such a run is not green anyway;
+- coherent: one attempt per test, the test's status the one Playwright gives that attempt (so a failure cannot
+  hide behind a pass on a retry), no flaky test, no attempt that passed or was skipped with an error, specs `ok`
+  as their tests say, and statistics that add up;
+- the cases' own tests: exactly the tests the cases make, in the order Playwright lists them, each with the
+  canonical title its case gives and the `id` Playwright 1.64 derives from the spec's file, the test's group, its
+  title and its project. A test moved to another case's or browser's place, whole or by its project fields, is
+  refused;
+- one run in time: in the order the tests run (by project, then group, then case), each starts no earlier than
+  the previous one ended; a worker belongs to one project; every time a test's evidence gives falls within that
+  test's own run, so evidence moved from another test is refused; and the tests of one `test()` call, and the
+  skips of one `test.skip()` call, share its location, which no other call has.
 
 The gate accepts only the raw report of one run, by the Playwright installed in the repository (its version is
 read from the package, not written in the code), with the gate's own configuration: `run-in-docker.sh`'s command
 line with nothing added, no retries (`retries: 0`) and flaky tests failing the run (`failOnFlakyTests`), no
 shard, no filter, and the browser settings below. A merged report (`playwright merge-reports`) is refused: its
-results carry a shard, and its configuration is not the gate's. Its uniqueness rules are the raw report's: each
-project appears exactly once, in order (`chromium`, `firefox`, `webkit`), in `projects` and `filteredProjects`;
-each case has exactly one test per group and project; and each test has each annotation at most once.
+results carry a shard, and its configuration is not the gate's.
 
-The report is then judged against the matrix the cases define, not the report's own: a missing, doubled or
-unexpected cell refuses the report; each cell is passed, failed, or inconclusive, justified only when the
-control's evidence shows it ran and the declared diagnosis matches. A protected test that passed must also
-carry the record of what it did (its gestures, the case's own and reaching their elements, and the messages that
-reached the app), and a control's evidence must say when its signal arrived exactly when the case can have one.
-The gate is green only with nothing refused, failed or unjustified. In WebKit, where artifacts do not open (see
-below), only the protected tests and the engine check count, and the controls are skipped for that reason.
+Each cell is then passed, failed, or inconclusive. A protected test that passed must have recorded that nothing
+got out: its gestures the case's own (by selector and kind) and reaching their elements, or, for a target only a
+script makes, never reaching it; no message from the target, and no script's marker from any window; no bait
+record, no window, no navigation, and only the protocol between the app and the target. A control passes only by
+reaching its bait from a frame: its evidence must give the case's own signal (the bait's record naming the case on
+the channel the control needs, or the case's own message), after the case's own gestures, with the first pointer
+event and the arrival the times give. A control is inconclusive, but justified, only when its evidence shows it
+ran as a page of its own and the declared diagnosis matches, and it was skipped for that very reason. The gate is
+green only with nothing refused, failed or unjustified. In WebKit, where artifacts do not open (see below), only
+the protected tests and the engine check count, and the controls are skipped for that reason.
 
-`mutations.test.ts` checks the verdict against a real green report (`fixtures/report.json.gz`), mutated in every
-way that can be generated: every field deleted, given another type and made `null`; a key added to every object;
-`null` added to every list, its first entry repeated and its entries deleted; the same inside the annotations'
-JSON; and, for tests, the combinations of status and attempts that do not go together. No mutation may leave the
-report green; the only exceptions allowed would be deletions of fields Playwright's format has as optional, each
-listed with its reason, and there are none. It mutates one test of each kind; `ARTIFACT_GATE_MUTATE_ALL=1`
-mutates every test. When the cases change, the fixture has to be replaced with the report of a new run.
+`mutations.test.ts` checks the verdict against the reports of two real green runs (`fixtures/`), mutated in every
+way that can be generated, of two families:
+
+- structural (`mutations.ts`): every field deleted, given another type and made `null`; a key added to every
+  object; `null` added to every list, its first entry repeated and its entries deleted; the same inside the
+  annotations' JSON; and, for tests, the combinations of status and attempts that do not go together;
+- semantic (`semanticMutations.ts`), which keep the format and change the meaning: each value replaced by, or
+  exchanged with, the same field's value in a neighbouring test (the next case, the same case in the other
+  projects, the same case in the other group) or between the configuration's projects and the groups; every
+  other value of every enumerated field; errors on attempts that passed; each gesture made every other gesture of
+  the cases, or one added; a target only a script makes marked as reached; a script's marker from every kind of
+  window and origin; and every time moved across the first pointer event or the signal's arrival, and out of its
+  test's run.
+
+No mutation may leave a report green. A mutation that leaves the report as it was is not generated. The semantic
+family leaves alone the fields in `FREE_FIELDS`, each with its reason: a result's duration, what a test printed
+or attached, and the detail of a control's bait record when it comes from the same case in another browser.
+Mutations go through one test of each kind; `ARTIFACT_GATE_MUTATE_ALL=1` goes through every test. When the cases
+or the records change, the fixtures have to be replaced with the reports of two new runs.
 
 Browsers run with what users have: Chromium as Chrome itself rather than the headless shell, with a regular
 profile and network prediction on (Playwright's default profile makes no DNS prefetch or preconnect); Firefox
