@@ -12,6 +12,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
@@ -571,6 +572,31 @@ void test("run_command store: additive tables; the :7 binary delivers a settled 
     assert.equal(reopened.command(callId)?.state, "uncertain");
     assert.ok(reopened.turnBlocked(f.agent.id, "$turn"));
     reopened.close();
+});
+
+void test("run_command store: a first-round store gains ack_state once, pending for commands that ran", (t) => {
+    const dir = mkdtempSync(path.join(tmpdir(), "run-command-r1-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const file = path.join(dir, "agents.sqlite");
+    const old = new DatabaseSync(file);
+    old.exec(`CREATE TABLE machine_commands (
+        call_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, event_id TEXT NOT NULL, pi_call_id TEXT NOT NULL,
+        state TEXT NOT NULL CHECK(state IN ('reserved','completed','timed_out','not_started','uncertain')),
+        release_state TEXT CHECK(release_state IN ('pending','done')), deadline INTEGER NOT NULL,
+        result_json TEXT, created INTEGER NOT NULL)`);
+    const insert = old.prepare("INSERT INTO machine_commands VALUES (?,'a','$e','p',?,NULL,0,NULL,?)");
+    ["completed", "timed_out", "not_started", "uncertain", "reserved"].forEach((state, i) =>
+        insert.run(state, state, i),
+    );
+    old.close();
+    let store = new AgentStore(file);
+    assert.deepEqual(store.pendingAcks("a"), ["completed", "timed_out"]);
+    store.ackDone(["completed"]);
+    store.close();
+    store = new AgentStore(file);
+    t.after(() => store.close());
+    assert.deepEqual(store.pendingAcks("a"), ["timed_out"]);
+    assert.equal(store.command("not_started")?.ack_state, null);
 });
 
 void test("run_command store: only the full downgrade waits for open commands and pending releases", async (t) => {

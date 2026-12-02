@@ -205,6 +205,23 @@ export class AgentStore {
         // -1 superseded control, -2 execution started without an API result, -3 external delivery reserved, -4 legacy execution without a fence.
         // The old service calls status(preparing) before opening Pi, including on recovery.
         // A connection-local function makes that entrypoint fail closed for an old binary.
+        // Stores written by the first run_command round have no ack_state: their ran commands still need one.
+        this.database.exec("BEGIN IMMEDIATE");
+        try {
+            if (
+                !this.database
+                    .prepare("SELECT 1 FROM pragma_table_info('machine_commands') WHERE name='ack_state'")
+                    .get()
+            )
+                this.database
+                    .exec(`ALTER TABLE machine_commands ADD COLUMN ack_state TEXT CHECK(ack_state IN ('pending','done'));
+                    UPDATE machine_commands SET ack_state='pending' WHERE state IN ('completed','timed_out');`);
+            this.database.exec("COMMIT");
+        } catch (error) {
+            this.database.exec("ROLLBACK");
+            this.close();
+            throw error;
+        }
         this.database.exec("BEGIN IMMEDIATE");
         try {
             const migrated = this.database
