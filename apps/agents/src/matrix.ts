@@ -9,7 +9,7 @@ import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { setInterval, clearInterval } from "node:timers";
 import { createHash } from "node:crypto";
-import { type MatrixClient, SimpleFsStorageProvider, RustSdkCryptoStorageProvider } from "matrix-bot-sdk";
+import { type MatrixClient, RustSdkCryptoStorageProvider } from "matrix-bot-sdk";
 import type { AgentStore, Agent } from "./store.ts";
 import { FirecrackerMachine } from "./FirecrackerMachine.ts";
 import { FactoryChildren } from "./FactoryChildren.ts";
@@ -39,40 +39,7 @@ import type { ResolvedFactory } from "./factoryTypes.ts";
 import { detectSecrets, dmWarning, oversized } from "./secretBarrier.ts";
 import { failedAnswer, matrixTyping, StatusBoard, type TurnObserver, type TypingQueue } from "./TurnStatus.ts";
 import { DmMemory } from "./memory.ts";
-
-/**
- * The device's file store, except its sync cursor, which lives in agents.sqlite with the owner and room cursors. The
- * file keeps a best-effort copy for an earlier binary; before the first save here, the file's cursor counts.
- */
-export class AgentSyncStorage extends SimpleFsStorageProvider {
-    private readonly agents: AgentStore;
-    private readonly agentId: string;
-
-    public constructor(file: string, store: AgentStore, agentId: string) {
-        super(file);
-        this.agents = store;
-        this.agentId = agentId;
-    }
-
-    public override getSyncToken(): string | null {
-        const saved = this.agents.syncCursor(this.agentId);
-        return saved === undefined ? super.getSyncToken() : saved;
-    }
-
-    public override setSyncToken(token: string | null): void {
-        this.agents.saveSyncCursor(this.agentId, token);
-        this.mirror(token);
-    }
-
-    /** The copy in matrix.json, read only by an earlier binary; a failed write never blocks sync. */
-    public mirror(token: string | null): void {
-        try {
-            super.setSyncToken(token);
-        } catch {
-            // agents.sqlite holds the cursor this binary uses.
-        }
-    }
-}
+import { AgentSyncStorage } from "./syncCursor.ts";
 
 /** Settings kept exclusively in the trusted service. */
 export interface AgentConfig {
