@@ -53,4 +53,12 @@ describe("ArtifactViewerView", () => {
         expect(screen.getByRole("alert")).toHaveTextContent("Unable to load this file.");
         expect(screen.getByRole("note")).toBeInTheDocument();
     });
+
+    it("says the browser cannot show artifacts yet, in place of the frame", () => {
+        renderView({ unsupported: true });
+
+        expect(screen.getByRole("status")).toHaveTextContent("Artifact preview is not available in this browser yet.");
+        expect(screen.queryByTitle("artifact")).not.toBeInTheDocument();
+        expect(screen.getByRole("note")).toBeInTheDocument();
+    });
 });

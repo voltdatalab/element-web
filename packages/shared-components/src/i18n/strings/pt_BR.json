@@ -45,6 +45,7 @@
         "retry_error": "Não foi possível abrir a conversa. Tente novamente para continuar criando o mesmo agente."
     },
     "artifact_viewer": {
-        "notice": "Artefato gerado pelo agente %(agentName)s. Conteúdo não verificado."
+        "notice": "Artefato gerado pelo agente %(agentName)s. Conteúdo não verificado.",
+        "unsupported_browser": "Visualização de artefatos ainda não disponível neste navegador."
     }
 }

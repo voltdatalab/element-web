@@ -26,7 +26,10 @@ import {
     type ArtifactUsercontentMessage,
 } from "../../../usercontent/artifact/protocol";
 import SettingsStore from "../../../settings/SettingsStore";
+import { canShowAgentArtifacts } from "../../../utils/agentArtifactEngine";
 import { SettingLevel } from "../../../settings/SettingLevel";
+
+vi.mock("../../../utils/agentArtifactEngine", () => ({ canShowAgentArtifacts: vi.fn(() => true) }));
 
 const HTML = '<!doctype html><h1 style="color: var(--ea-destaque)">Painel</h1>';
 
@@ -99,6 +102,19 @@ describe("ArtifactViewer", () => {
         await SettingsStore.setValue("theme", null, SettingLevel.DEVICE, null);
         await SettingsStore.setValue("feature_agent_artifacts", null, SettingLevel.DEVICE, null);
         await SettingsStore.setValue("feature_agent_artifacts_scripts", null, SettingLevel.DEVICE, null);
+    });
+
+    it("shows nothing of the artifact in a browser it cannot open in yet", async () => {
+        vi.mocked(canShowAgentArtifacts).mockReturnValueOnce(false);
+        const artifact = media();
+
+        render(<ArtifactViewer media={artifact} mxEvent={mkEvent()} />);
+        await settle();
+
+        expect(screen.getByRole("status")).toHaveTextContent("Artifact preview is not available in this browser yet.");
+        expect(screen.queryByTestId("artifact-iframe")).not.toBeInTheDocument();
+        expect(artifact.blob).not.toHaveBeenCalled();
+        expect(screen.getByRole("note")).toBeInTheDocument();
     });
 
     describe("scripts", () => {

@@ -22,6 +22,7 @@ import { useTheme } from "../../../hooks/useTheme";
 import { useSettingValue } from "../../../hooks/useSettings";
 import { getCustomTheme } from "../../../theme";
 import { _t } from "../../../languageHandler";
+import { canShowAgentArtifacts } from "../../../utils/agentArtifactEngine";
 
 const loggerArtifact = logger.getChild("ArtifactViewer");
 
@@ -60,11 +61,13 @@ export function ArtifactViewer({ media, mxEvent }: DocumentViewerProps): JSX.Ele
     const theme = artifactThemeFor(useTheme().effectiveTheme);
     // Off unless both labs are on: the setting's controller forces it off without `feature_agent_artifacts`.
     const scripts = useSettingValue("feature_agent_artifacts_scripts");
+    // Only in engines the security gate has proved; elsewhere the attachment is never fetched or shown here.
+    const [supported] = useState(() => canShowAgentArtifacts());
     const agentName = mxEvent?.sender?.name ?? mxEvent?.getSender() ?? "";
 
     useEffect(() => {
         const iframe = iframeRef.current;
-        if (!iframe) return;
+        if (!supported || !iframe) return;
 
         setStatus("loading");
 
@@ -143,7 +146,11 @@ export function ArtifactViewer({ media, mxEvent }: DocumentViewerProps): JSX.Ele
             window.removeEventListener("message", onWindowMessage);
             port?.close();
         };
-    }, [media, theme, scripts]);
+    }, [media, theme, scripts, supported]);
+
+    if (!supported) {
+        return <ArtifactViewerView status="ready" agentName={agentName} unsupported />;
+    }
 
     return (
         <ArtifactViewerView status={status} agentName={agentName}>

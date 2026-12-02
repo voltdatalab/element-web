@@ -27,3 +27,16 @@ Please see LICENSE in the repository root for full details.
     inset: 0;
     background: var(--cpd-color-bg-canvas-default);
 }
+
+/* Where the frame would be, in a browser that cannot show artifacts yet. */
+.unsupported {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: var(--cpd-space-6x) var(--cpd-space-4x);
+    text-align: center;
+    color: var(--cpd-color-text-secondary);
+    background: var(--cpd-color-bg-subtle-secondary);
+}

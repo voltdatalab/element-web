@@ -70,3 +70,9 @@ export const ErrorState: Story = {
         status: "error",
     },
 };
+
+export const UnsupportedBrowser: Story = {
+    args: {
+        unsupported: true,
+    },
+};

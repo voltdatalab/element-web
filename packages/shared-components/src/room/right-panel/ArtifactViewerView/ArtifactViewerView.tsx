@@ -24,6 +24,11 @@ export interface ArtifactViewerViewProps {
     agentName: string;
     /** The sandboxed frame the host renders the artifact into. */
     children?: ReactNode;
+    /**
+     * Whether this browser cannot show artifacts yet. The view then says so in place of the frame; the host
+     * renders no frame at all.
+     */
+    unsupported?: boolean;
     /** Optional CSS class for host-level styling, applied to the outer element. */
     className?: string;
 }
@@ -39,6 +44,7 @@ export function ArtifactViewerView({
     status,
     agentName,
     children,
+    unsupported,
     className,
 }: Readonly<ArtifactViewerViewProps>): JSX.Element {
     const { translate: _t } = useI18n();
@@ -54,9 +60,17 @@ export function ArtifactViewerView({
 
     return (
         <DocumentViewerView status={status} toolbar={notice} className={className}>
-            <div className={styles.surface} data-testid="artifact-surface">
-                {children}
-            </div>
+            {unsupported ? (
+                <div className={styles.unsupported} role="status">
+                    <Text as="p" size="md">
+                        {_t("artifact_viewer|unsupported_browser")}
+                    </Text>
+                </div>
+            ) : (
+                <div className={styles.surface} data-testid="artifact-surface">
+                    {children}
+                </div>
+            )}
         </DocumentViewerView>
     );
 }
