@@ -73,6 +73,7 @@ function report(change: (tests: Record<string, Record<string, FakeTest[]>>) => v
     };
     change(tests);
     return {
+        errors: [],
         suites: [
             {
                 title: "artifact-gate.spec.ts",
@@ -226,4 +227,57 @@ void test("WebKit controls must be skipped for the WebKit reason", () => {
 
     assert.equal(judgement.green, false);
     assert.ok(judgement.problems.some((problem) => problem.includes("controls|anchor|webkit")));
+});
+
+void test('tampered: a control that passed with fired as the string "false" is not evidence', () => {
+    const stringly = result("firefox", "passed", [
+        { type: EVIDENCE_ANNOTATION, description: JSON.stringify({ phase: "frame", fired: "false" }) },
+    ]);
+    const judgement = judge(report(setControl("firefox", stringly)), CASES);
+
+    assert.equal(judgement.green, false);
+    assert.equal(judgement.cells.get("anchor")!.get("firefox")!.verdict, "unjustified");
+});
+
+void test("tampered: a justification whose evidence has no fired is not evidence", () => {
+    const { fired: _fired, ...withoutFired } = ABSENT;
+    const control = result("chromium", "skipped", [
+        { type: "skip", description: "absent" },
+        { type: EVIDENCE_ANNOTATION, description: JSON.stringify(withoutFired) },
+    ]);
+    const judgement = judge(report(setControl("chromium", control)), CASES);
+
+    assert.equal(judgement.green, false);
+    assert.match(judgement.cells.get("anchor")!.get("chromium")!.detail, /well-formed evidence/);
+});
+
+void test("tampered: a report with a global error is refused", () => {
+    const withError = { ...report(), errors: [{ message: "Error: globalSetup failed" }] };
+    const judgement = judge(withError, CASES);
+
+    assert.equal(judgement.green, false);
+    assert.ok(judgement.problems.some((problem) => problem.includes("global error")));
+});
+
+void test("evidence with fields of the wrong type, and reports of the wrong shape, are refused", () => {
+    for (const broken of [
+        { ...ABSENT, navigated: "true" },
+        { ...ABSENT, phase: "elsewhere" },
+        { ...ABSENT, actions: [{ selector: "#a", kind: "press", done: "yes", registered: true }] },
+        { ...ABSENT, diagnosis: { kind: "console", text: 42 } },
+        { ...ABSENT, signalAt: "sometime" },
+    ]) {
+        const control = result("chromium", "skipped", [
+            { type: "skip", description: "absent" },
+            { type: EVIDENCE_ANNOTATION, description: JSON.stringify(broken) },
+        ]);
+        assert.equal(judge(report(setControl("chromium", control)), CASES).green, false, JSON.stringify(broken));
+    }
+
+    const { errors: _errors, ...withoutErrors } = report();
+    for (const shape of [withoutErrors, { errors: [], suites: "none" }, { errors: [], suites: [{ title: 1 }] }]) {
+        const judgement = judge(shape as unknown as Report, CASES);
+        assert.equal(judgement.green, false);
+        assert.ok(judgement.problems.some((problem) => problem.startsWith("malformed report")));
+    }
 });

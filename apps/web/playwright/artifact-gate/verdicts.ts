@@ -49,6 +49,8 @@ export interface ControlEvidence {
     parsed?: boolean;
     actions?: { selector: string; kind: "click" | "press"; done: boolean; registered: boolean }[];
     diagnosis?: { kind: string; text: string };
+    /** For a case with clicks or presses: whether the bait first heard from it as it loaded, or after the gesture. */
+    signalAt?: "load" | "gesture";
 }
 
 export const EVIDENCE_ANNOTATION = "evidence";
@@ -73,6 +75,8 @@ interface ReportSuite {
 }
 export interface Report {
     suites: ReportSuite[];
+    /** Errors outside any test, such as a failed global setup; a report with any is refused. */
+    errors: unknown[];
 }
 
 export type Verdict = "passed" | "failed" | "justified" | "unjustified" | "missing";
@@ -107,13 +111,81 @@ const status = (test: ReportTest): string => test.results.at(-1)?.status ?? "mis
 const annotation = (test: ReportTest, type: string): string | undefined =>
     test.annotations?.find((entry) => entry.type === type)?.description;
 
-function evidenceOf(test: ReportTest): ControlEvidence | undefined {
-    const raw = annotation(test, EVIDENCE_ANNOTATION);
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null;
+const isOptional = (value: unknown, check: (value: unknown) => boolean): boolean => value === undefined || check(value);
+const isBoolean = (value: unknown): value is boolean => typeof value === "boolean";
+const isString = (value: unknown): value is string => typeof value === "string";
+
+function isAction(value: unknown): boolean {
+    return (
+        isRecord(value) &&
+        isString(value.selector) &&
+        (value.kind === "click" || value.kind === "press") &&
+        isBoolean(value.done) &&
+        isBoolean(value.registered)
+    );
+}
+
+/**
+ * The control's evidence, if it is well formed: every field of the type it must be, and nothing taken on its
+ * word. A string `"false"` or a missing `fired` is not evidence of anything.
+ */
+export function parseEvidence(raw: string | undefined): ControlEvidence | undefined {
     if (!raw) return;
+    let value: unknown;
     try {
-        return JSON.parse(raw) as ControlEvidence;
+        value = JSON.parse(raw);
     } catch {
         return;
+    }
+    if (!isRecord(value)) return;
+    if (value.phase !== "frame" && value.phase !== "top") return;
+    if (!isBoolean(value.fired)) return;
+    if (!isOptional(value.navigated, isBoolean) || !isOptional(value.parsed, isBoolean)) return;
+    if (!isOptional(value.actions, (actions) => Array.isArray(actions) && actions.every(isAction))) return;
+    if (!isOptional(value.signalAt, (at) => at === "load" || at === "gesture")) return;
+    if (
+        !isOptional(
+            value.diagnosis,
+            (diagnosis) => isRecord(diagnosis) && isString(diagnosis.kind) && isString(diagnosis.text),
+        )
+    ) {
+        return;
+    }
+    return value as unknown as ControlEvidence;
+}
+
+const evidenceOf = (test: ReportTest): ControlEvidence | undefined =>
+    parseEvidence(annotation(test, EVIDENCE_ANNOTATION));
+
+/** Why the report is not one Playwright's JSON reporter writes, if it is not. */
+function malformed(report: unknown): string | undefined {
+    if (!isRecord(report)) return "the report is not an object";
+    if (!Array.isArray(report.errors)) return "the report has no list of global errors";
+    if (!Array.isArray(report.suites)) return "the report has no suites";
+    const suites: unknown[] = [...report.suites];
+    while (suites.length) {
+        const suite = suites.pop();
+        if (!isRecord(suite) || !isString(suite.title)) return "a suite has no title";
+        if (!isOptional(suite.suites, Array.isArray) || !isOptional(suite.specs, Array.isArray)) {
+            return `suite ${suite.title} is malformed`;
+        }
+        suites.push(...((suite.suites as unknown[]) ?? []));
+        for (const spec of (suite.specs as unknown[]) ?? []) {
+            if (!isRecord(spec) || !isString(spec.title) || !Array.isArray(spec.tests)) {
+                return `a test of ${suite.title} is malformed`;
+            }
+            for (const test of spec.tests as unknown[]) {
+                const ok =
+                    isRecord(test) &&
+                    isString(test.projectName) &&
+                    isOptional(test.annotations, Array.isArray) &&
+                    Array.isArray(test.results) &&
+                    test.results.length > 0 &&
+                    test.results.every((result) => isRecord(result) && isString(result.status));
+                if (!ok) return `${spec.title} has a malformed result`;
+            }
+        }
     }
 }
 
@@ -124,7 +196,7 @@ export function unjustifiedAbsence(expected: ExpectedCase, browser: Browser, tes
     if (!annotation(test, "skip")) return "skipped without a reason";
 
     const evidence = evidenceOf(test);
-    if (!evidence) return "skipped without evidence";
+    if (!evidence) return "skipped without well-formed evidence";
     if (evidence.fired) return "the evidence says the control fired";
     if (evidence.phase !== "top") return "the control was not tried as a page of its own";
     if (evidence.navigated !== true) return "the page of its own did not load";
@@ -149,6 +221,15 @@ export function unjustifiedAbsence(expected: ExpectedCase, browser: Browser, tes
 
 export function judge(report: Report, cases: readonly ExpectedCase[]): Judgement {
     const problems: string[] = [];
+    const wrongShape = malformed(report);
+    if (wrongShape) {
+        problems.push(`malformed report: ${wrongShape}`);
+        report = { suites: [], errors: [] };
+    } else if (report.errors.length) {
+        const first =
+            isRecord(report.errors[0]) && isString(report.errors[0].message) ? firstLine(report.errors[0].message) : "";
+        problems.push(`Playwright reported ${report.errors.length} global error(s)${first ? `: ${first}` : ""}`);
+    }
     const tests = new Map<string, ReportTest>();
     const titles = new Map<string, string>();
     const known = new Map(cases.map((expected) => [expected.id, expected]));
@@ -235,9 +316,9 @@ function judgeCell(
     switch (status(control)) {
         case "passed": {
             const evidence = evidenceOf(control);
-            return evidence?.fired
-                ? { verdict: "passed", detail: "" }
-                : { verdict: "unjustified", detail: "the control passed without evidence that it fired" };
+            return evidence?.fired === true
+                ? { verdict: "passed", detail: evidence.signalAt ? `signal at ${evidence.signalAt}` : "" }
+                : { verdict: "unjustified", detail: "the control passed without well-formed evidence that it fired" };
         }
         case "skipped": {
             const reason = unjustifiedAbsence(expected, browser, control);
