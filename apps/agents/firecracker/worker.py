@@ -300,12 +300,13 @@ class Worker:
             self.write('INSERT INTO machines (id,generation,token,desired,observed) VALUES (?,?,?,?,?)',
                        (agent, str(uuid.uuid4()), secrets.token_hex(32), 'running', 'preparing'))
             row = self.get(agent)
+        # A lease of this agent freezes its VM: neither a status nor a new generation until it is given back.
+        self.check_generation_free(agent)
         row = self.recover(row)
         if self.alive(row):
             result = self.guest(row, 'status', 'status-' + str(uuid.uuid4()))
             self.confirm(row, result)
             return self.status(self.get(agent), result)
-        self.check_generation_free(agent)
         if row['observed'] in ('ready', 'stopped'):
             self.write("UPDATE machines SET generation=?,token=?,desired='running',observed='preparing',"
                        "protocol_generation=NULL WHERE id=?", (str(uuid.uuid4()), secrets.token_hex(32), agent))
@@ -527,6 +528,36 @@ class Worker:
                                 'WHERE id=1 AND call_id=?', (key,))
         return changed == 1
 
+    def recover_from_journal(self, agent, key, timeout=10):
+        """A `done` the guest recorded but whose answer was lost: read it from the journal of the generation the
+        command was dispatched to, and conclude through the same transition a release takes. True if concluded."""
+        request = self.request_row(key)
+        if not request or request['agent'] != agent or request['state'] not in ('dispatched', 'uncertain'):
+            return None
+        machine = self.recover(self.get(agent))
+        if not machine or machine['generation'] != request['vm_generation'] or not self.alive(machine):
+            return None
+        try:
+            journal = self.guest(machine, 'run_status', key, timeout=timeout)
+        except (OSError, ValueError):
+            return None
+        if journal.get('state') != 'done' or journal.get('outcome') not in ('completed', 'timed_out'):
+            return None
+        meta = {k: journal[k] for k in ('outcome', 'exit_code', 'run_ms', 'stdout_meta', 'stderr_meta',
+                                        'output_pruned') if k in journal}
+        with self.tx():
+            lease = self.db.execute('SELECT * FROM run_lease WHERE id=1').fetchone()
+            if lease['call_id'] != key or lease['vm_generation'] != request['vm_generation']:
+                return None
+            changed = self.db.execute("UPDATE run_requests SET state='concluded',result=? WHERE call_id=? "
+                                      "AND state IN ('dispatched','uncertain')", (json.dumps(meta), key)).rowcount
+            if not changed:
+                return None
+            self.db.execute('UPDATE run_lease SET call_id=NULL,agent=NULL,vm_generation=NULL,since=NULL '
+                            'WHERE id=1 AND call_id=?', (key,))
+            self.db.execute('DELETE FROM quarantine WHERE agent=? AND call_id=?', (agent, key))
+        return journal
+
     def mark_uncertain(self, agent, key):
         with self.tx():
             changed = self.db.execute("UPDATE run_requests SET state='uncertain' WHERE call_id=? AND state='dispatched'",
@@ -644,6 +675,12 @@ class Worker:
                     described.update(stdout=response.get('stdout', ''), stderr=response.get('stderr', ''))
                 return described
             return self.describe(key)
+        # The answer was lost, not necessarily the result: the journal of the bound generation decides first.
+        journal = self.recover_from_journal(agent, key, timeout=min(10, max(1, deadline - time.time())))
+        if journal:
+            described = self.describe(key)
+            described.update(stdout=journal.get('stdout', ''), stderr=journal.get('stderr', ''))
+            return described
         self.mark_uncertain(agent, key)
         return self.describe(key)
 
@@ -661,6 +698,13 @@ class Worker:
 
     def run_status(self, agent, key):
         described = self.describe(key, agent)
+        row = self.request_row(key)
+        if described['state'] == 'uncertain' and row['state'] == 'uncertain':
+            journal = self.recover_from_journal(agent, key)
+            if journal:
+                described = self.describe(key, agent)
+                described.update(stdout=journal.get('stdout', ''), stderr=journal.get('stderr', ''))
+                return described
         if described['state'] != 'recorded':
             return described
         row = self.recover(self.get(agent))
@@ -716,8 +760,19 @@ class Worker:
                     # Corrupt state only: the VM is left alone, quarantine and lease stay for an operator.
                     self.db.execute('INSERT OR IGNORE INTO quarantine VALUES (?,?,?)', (agent, key, now))
                     return {'release': 'release_conflict'}
+            # Before any stop: a `done` in the journal of the bound generation concludes instead.
+            if row['state'] != 'releasing' and self.recover_from_journal(agent, key, timeout=5):
+                done = {'release': 'released', 'effect': 'none'}
+                self.write('UPDATE run_requests SET release_result=? WHERE call_id=?', (json.dumps(done), key))
+                return done
+            with self.tx():
                 # The transition a late conclusion loses, before any stop.
-                self.db.execute("UPDATE run_requests SET state='releasing' WHERE call_id=?", (key,))
+                changed = self.db.execute("UPDATE run_requests SET state='releasing' WHERE call_id=? "
+                                          "AND state IN ('dispatched','uncertain','releasing')", (key,)).rowcount
+                if not changed:
+                    done = {'release': 'released', 'effect': 'none'}
+                    self.db.execute('UPDATE run_requests SET release_result=? WHERE call_id=?', (json.dumps(done), key))
+                    return done
                 self.db.execute('INSERT OR IGNORE INTO quarantine VALUES (?,?,?)', (agent, key, now))
             row = self.recover(self.get(agent))
             if self.alive(row):

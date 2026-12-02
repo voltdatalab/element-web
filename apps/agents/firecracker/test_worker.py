@@ -402,6 +402,44 @@ class RunTests(unittest.TestCase):
         self.assertEqual(self.w.run_status(self.other, 'call-2')['state'], 'uncertain')
         self.assertEqual(self.w.run_status(self.agent, 'missing')['state'], 'absent')
 
+    def test_lost_answer_with_done_in_the_journal_concludes_without_uncertainty(self):
+        def lost(key, args):
+            self.w.journal[key] = {'outcome': 'completed', 'exit_code': 0, 'stdout': 'feito', 'stderr': ''}
+            raise OSError('connection reset')
+        self.w.run_result = lost
+        result = self.w.run(self.agent, 'call-1', run_request())
+        self.assertEqual((result['state'], result['stdout']), ('recorded', 'feito'))
+        self.assertIsNone(self.w.lease()['call_id'])
+        self.assertIsNone(self.w.one('SELECT 1 FROM quarantine'))
+
+    def test_run_status_recovers_a_done_left_uncertain_and_release_finds_it_concluded(self):
+        self.hold_lease('call-1', self.agent, 'uncertain')
+        self.w.db.execute('INSERT INTO quarantine VALUES (?,?,0)', (self.agent, 'call-1'))
+        self.w.journal['call-1'] = {'outcome': 'completed', 'exit_code': 0, 'stdout': 'feito', 'stderr': ''}
+        status = self.w.run_status(self.agent, 'call-1')
+        self.assertEqual((status['state'], status['stdout']), ('recorded', 'feito'))
+        self.assertEqual(self.w.release(self.agent, 'call-1'), {'release': 'released', 'effect': 'none'})
+        self.assertEqual(self.w.stops, 0)
+        # Release first: the journal is read before any stop.
+        self.hold_lease('call-2', self.other, 'uncertain')
+        self.w.journal['call-2'] = {'outcome': 'timed_out', 'stdout': '', 'stderr': ''}
+        self.assertEqual(self.w.release(self.other, 'call-2'), {'release': 'released', 'effect': 'none'})
+        self.assertEqual((self.state('call-2'), self.w.stops), ('concluded', 0))
+        self.assertIsNone(self.w.lease()['call_id'])
+
+    def test_journal_of_another_generation_never_concludes(self):
+        self.hold_lease('call-1', self.agent, 'uncertain')
+        self.w.db.execute("UPDATE run_requests SET vm_generation='older' WHERE call_id='call-1'")
+        self.w.journal['call-1'] = {'outcome': 'completed', 'exit_code': 0}
+        self.assertEqual(self.w.run_status(self.agent, 'call-1')['state'], 'uncertain')
+
+    def test_ensure_refuses_a_live_vm_with_an_active_lease_before_asking_the_guest(self):
+        self.hold_lease('call-1', self.agent)
+        self.w.ops.clear()
+        with self.assertRaisesRegex(ValueError, 'vm_busy'):
+            self.w.ensure(self.agent)
+        self.assertEqual(self.w.ops, [])
+
     def test_ack_is_forwarded_to_the_guest_once(self):
         self.w.run(self.agent, 'call-1', run_request())
         self.w.ack(self.agent, ['call-1'])
