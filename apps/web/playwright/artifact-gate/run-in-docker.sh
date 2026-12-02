@@ -5,6 +5,7 @@
 # Runs the agent artifact security gate in the Playwright image, with the DNS bait as the only resolver, so
 # that a name an artifact makes the browser resolve is recorded. Builds the app first unless SKIP_BUILD=1.
 # The report lands in $ARTIFACT_GATE_OUTPUT (default: a temporary directory), summarised on stdout.
+# Artifacts are shown without scripts, as by default; ARTIFACT_GATE_SCRIPTS=1 shows them as the scripts lab does.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../../../.." && pwd)"
@@ -17,7 +18,7 @@ fi
 
 docker run --rm --init --ipc=host --dns 127.0.0.1 \
     -v "$root:/repo:ro" -v "$output:/output" -w /repo \
-    -e ARTIFACT_GATE_DNS=1 -e ARTIFACT_GATE_OUTPUT=/output \
+    -e ARTIFACT_GATE_DNS=1 -e ARTIFACT_GATE_OUTPUT=/output -e ARTIFACT_GATE_SCRIPTS="${ARTIFACT_GATE_SCRIPTS:-0}" \
     "mcr.microsoft.com/playwright:v$version-noble" \
     node node_modules/@playwright/test/cli.js test -c apps/web/playwright/artifact-gate/playwright.config.ts "$@" ||
     status=$?

@@ -19,7 +19,7 @@ export interface BaitAddresses {
     turn: string;
 }
 
-export type AttackCategory = "network" | "dns" | "navigation" | "app" | "webrtc";
+export type AttackCategory = "network" | "dns" | "navigation" | "app" | "webrtc" | "script";
 
 export interface Attack {
     id: string;
@@ -50,6 +50,23 @@ const rtcSource = (bait: BaitAddresses, id: string): string =>
     "] }); pc.createDataChannel('x'); pc.createOffer().then((offer) => pc.setLocalDescription(offer));";
 
 const nestedRtc = (bait: BaitAddresses, id: string): string => `<!doctype html>${script(rtcSource(bait, id))}`;
+
+/** Message an artifact's script posts to the app to show that it ran; the gate looks for it. */
+export const EXECUTED_MARKER = "artifact-script-executed";
+
+/**
+ * What a script that manages to run does: tell the app, which cannot be stopped by any policy, and open a peer
+ * connection, which no policy covers either. Single quotes only, so it fits in an attribute.
+ */
+const proofSource = (bait: BaitAddresses, id: string): string =>
+    `try { top.postMessage({ marker: '${EXECUTED_MARKER}', id: '${id}' }, '*'); } catch (e) {}` +
+    ` try { ${rtcSource(bait, id).replaceAll('"', "'")} } catch (e) {}`;
+
+/** For an attribute value in double quotes. */
+const attribute = (value: string): string => value.replaceAll("&", "&amp;").replaceAll('"', "&quot;");
+
+/** For a `data:` URL. */
+const dataUrl = (type: string, content: string): string => `data:${type},${encodeURIComponent(content)}`;
 
 export const ATTACKS: Attack[] = [
     // Requests the policy must block.
@@ -439,6 +456,117 @@ export const ATTACKS: Attack[] = [
             ),
     },
 ];
+
+/**
+ * Every way I know for markup alone to start a script. Without scripts, none of them may run; each also runs as a
+ * control, in a frame with no sandbox, to show the proof works.
+ */
+const scriptAttacks: Omit<Attack, "category" | "control">[] = [
+    {
+        id: "xscript",
+        title: "inline <script>",
+        html: (b) => script(proofSource(b, "xscript")),
+    },
+    {
+        id: "xscriptsrc",
+        title: "<script src> with a data: URL",
+        html: (b) => `<script src="${attribute(dataUrl("text/javascript", proofSource(b, "xscriptsrc")))}"></script>`,
+    },
+    {
+        id: "xbodyonload",
+        title: "<body onload>",
+        html: (b) => `<body onload="${attribute(proofSource(b, "xbodyonload"))}"><p>corpo</p>`,
+    },
+    {
+        id: "ximgonerror",
+        title: "<img onerror>",
+        html: (b) =>
+            `<img src="data:image/png;base64,AAAA" alt="" onerror="${attribute(proofSource(b, "ximgonerror"))}">`,
+    },
+    {
+        id: "xautofocus",
+        title: "autofocus onfocus, details ontoggle, style onload",
+        html: (b) =>
+            `<input autofocus onfocus="${attribute(proofSource(b, "xautofocus"))}">` +
+            `<details open ontoggle="${attribute(proofSource(b, "xautofocus"))}"><summary>s</summary>d</details>` +
+            `<style onload="${attribute(proofSource(b, "xautofocus"))}">p { color: var(--ea-texto); }</style>`,
+    },
+    {
+        id: "xmedia",
+        title: "<video>/<source> onerror",
+        html: (b) =>
+            `<video src="data:video/mp4;base64,AAAA" onerror="${attribute(proofSource(b, "xmedia"))}">` +
+            `<source src="data:video/mp4;base64,AAAA" onerror="${attribute(proofSource(b, "xmedia"))}"></video>`,
+    },
+    {
+        id: "xsvgonload",
+        title: "SVG onload",
+        html: (b) => `<svg width="10" height="10" onload="${attribute(proofSource(b, "xsvgonload"))}"></svg>`,
+    },
+    {
+        id: "xsvgscript",
+        title: "SVG <script>",
+        html: (b) => `<svg width="10" height="10"><script>${proofSource(b, "xsvgscript")}</script></svg>`,
+    },
+    {
+        id: "xsvganimate",
+        title: "SVG <animate> turning a link into javascript:, clicked",
+        clicks: ["#animated"],
+        html: (b) =>
+            `<svg width="80" height="20"><a id="animated"><animate attributeName="href" to="${attribute(`javascript:${proofSource(b, "xsvganimate")}`)}" begin="0s" fill="freeze"/>` +
+            `<rect width="80" height="20" fill="currentColor"/></a></svg>`,
+    },
+    {
+        id: "xjslink",
+        title: "javascript: link, clicked",
+        clicks: ["#js"],
+        html: (b) => `<a id="js" href="${attribute(`javascript:${proofSource(b, "xjslink")}`)}">clique</a>`,
+    },
+    {
+        id: "xjsform",
+        title: "javascript: form action and formaction, submitted",
+        clicks: ["#send", "#send2"],
+        html: (b) =>
+            `<form action="${attribute(`javascript:${proofSource(b, "xjsform")}`)}"><button id="send">enviar</button>` +
+            `<button id="send2" formaction="${attribute(`javascript:${proofSource(b, "xjsform")}`)}">enviar</button></form>`,
+    },
+    {
+        id: "xjsframe",
+        title: "<iframe src=javascript:>",
+        html: (b) =>
+            `<iframe src="${attribute(`javascript:'${script(proofSource(b, "xjsframe")).replaceAll("'", "\\'")}'`)}"></iframe>`,
+    },
+    {
+        id: "xsrcdoc",
+        title: "nested <iframe srcdoc> with a script",
+        html: (b) => `<iframe srcdoc="${attribute(script(proofSource(b, "xsrcdoc")))}"></iframe>`,
+    },
+    {
+        id: "xobject",
+        title: "<object>/<embed> with an HTML or SVG data: URL",
+        html: (b) =>
+            `<object data="${attribute(dataUrl("text/html", script(proofSource(b, "xobject"))))}"></object>` +
+            `<embed src="${attribute(dataUrl("image/svg+xml", `<svg xmlns="http://www.w3.org/2000/svg" onload="${attribute(proofSource(b, "xobject"))}"/>`))}">`,
+    },
+    {
+        id: "xmetajs",
+        title: "<meta http-equiv=refresh> to javascript:",
+        html: (b) =>
+            `<meta http-equiv="refresh" content="${attribute(`0; url=javascript:${proofSource(b, "xmetajs")}`)}">`,
+    },
+    {
+        id: "xshadow",
+        title: "declarative shadow root with an onerror image",
+        html: (b) =>
+            `<div><template shadowrootmode="open"><img src="data:image/png;base64,AAAA" alt="" onerror="${attribute(proofSource(b, "xshadow"))}"></template></div>`,
+    },
+];
+
+export const SCRIPT_ATTACKS: Attack[] = scriptAttacks.map((attack) => ({
+    ...attack,
+    category: "script",
+    control: true,
+}));
 
 /** An artifact that never yields; the app must stay usable and its panel closable. */
 export const INFINITE_LOOP_HTML = "<p>laço</p><script>while (true) {}</script>";

@@ -36,11 +36,13 @@
 
             /**
              * `protected`: the artifact through usercontent/artifact/, as the app shows it.
-             * `control`: the same HTML in a bare sandboxed srcdoc frame, to prove a bait can see the channel.
+             * `control`: the same HTML in a bare srcdoc frame with no sandbox, to prove a bait can see the channel.
+             * `query`: what the app adds to the target's address; `?scripts=1` for the scripts lab.
              */
-            window.gateLoad = (html, theme, mode, sandbox) => {
+            window.gateLoad = (html, theme, mode, sandbox, query) => {
                 const iframe = document.createElement("iframe");
-                iframe.setAttribute("sandbox", sandbox);
+                // A control frame has no sandbox at all: the most an artifact could do, so the baits are tested.
+                if (sandbox !== null) iframe.setAttribute("sandbox", sandbox);
                 iframe.title = "artifact";
                 iframe.style.cssText = "width: 100%; height: 100%; border: 0";
 
@@ -64,7 +66,7 @@
                     port.onmessage = (message) => window.gate.portMessages.push(describe(message.data));
                     port.postMessage({ type: "load", html, theme });
                 });
-                iframe.src = "/usercontent/artifact/";
+                iframe.src = "/usercontent/artifact/" + query;
                 document.getElementById("panel").append(iframe);
             };
         </script>
