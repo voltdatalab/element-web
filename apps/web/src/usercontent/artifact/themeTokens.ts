@@ -51,6 +51,7 @@ export function themeStylesheet(theme: ArtifactTheme): string {
 
     return (
         `:root { color-scheme: ${theme}; ${tokens} --ea-fonte: ${FONT_FAMILY}; } ` +
-        ":where(html) { background: var(--ea-fundo); color: var(--ea-texto); font-family: var(--ea-fonte); }"
+        ":where(html) { background: var(--ea-fundo); color: var(--ea-texto); font-family: var(--ea-fonte); } " +
+        ":where(a) { color: var(--ea-destaque); }"
     );
 }
