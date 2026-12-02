@@ -36,6 +36,8 @@ import PinningUtils from "../../utils/PinningUtils";
 import PosthogTrackers from "../../PosthogTrackers";
 import { shouldDisplayReply } from "../../utils/Reply";
 import { MediaEventHelper } from "../../utils/MediaEventHelper";
+import { isAgentArtifactEvent } from "../../utils/agentArtifact";
+import { confirmAgentArtifactDownload } from "../../utils/confirmAgentArtifactDownload";
 import SettingsStore from "../../settings/SettingsStore";
 import { type SettingKey } from "../../settings/Settings";
 import { getMediaVisibility, setMediaVisibility } from "../../utils/media/mediaVisibility";
@@ -430,8 +432,16 @@ export class EventTileActionBarViewModel
     /** Downloads the media content for the current event when available. */
     public onDownloadClick = async (_anchor: HTMLElement | null): Promise<void> => {
         if (this.isDownloadLoading || !this.canDownload) return;
-        const requestId = ++this.downloadRequestId;
         const { mxEvent } = this.props;
+        // With the artifacts lab on, an agent artifact is code about to leave the viewer's sandbox.
+        if (
+            SettingsStore.getValue("feature_agent_artifacts") &&
+            isAgentArtifactEvent(mxEvent) &&
+            !(await confirmAgentArtifactDownload())
+        ) {
+            return;
+        }
+        const requestId = ++this.downloadRequestId;
 
         try {
             if (!this.setDownloadLoading(requestId, mxEvent, true)) return;

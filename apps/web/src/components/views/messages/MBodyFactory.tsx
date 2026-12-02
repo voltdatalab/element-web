@@ -60,6 +60,7 @@ function LegacyFileBody({ mxEvent, mediaEventHelper, forExport, showFileInfo }: 
     const refIFrame = useRef<HTMLIFrameElement>(null) as RefObject<HTMLIFrameElement>;
     const refLink = useRef<HTMLAnchorElement>(null) as RefObject<HTMLAnchorElement>;
     const documentPreviewsEnabled = useSettingValue("feature_pdf_viewer");
+    const agentArtifactsEnabled = useSettingValue("feature_agent_artifacts");
 
     const vm = useCreateAutoDisposedViewModel(
         () =>
@@ -72,6 +73,7 @@ function LegacyFileBody({ mxEvent, mediaEventHelper, forExport, showFileInfo }: 
                 refIFrame,
                 refLink,
                 documentPreviewsEnabled,
+                agentArtifactsEnabled,
             }),
     );
 
@@ -83,8 +85,18 @@ function LegacyFileBody({ mxEvent, mediaEventHelper, forExport, showFileInfo }: 
             showFileInfo,
             timelineRenderingType,
             documentPreviewsEnabled,
+            agentArtifactsEnabled,
         });
-    }, [mxEvent, mediaEventHelper, forExport, showFileInfo, timelineRenderingType, documentPreviewsEnabled, vm]);
+    }, [
+        mxEvent,
+        mediaEventHelper,
+        forExport,
+        showFileInfo,
+        timelineRenderingType,
+        documentPreviewsEnabled,
+        agentArtifactsEnabled,
+        vm,
+    ]);
 
     return <FileBodyView vm={vm} refIFrame={refIFrame} refLink={refLink} className="mx_MFileBody" />;
 }
@@ -97,14 +109,18 @@ interface PreviewFileBodyProps {
 /// the new preview file tile
 function PreviewFileBody({ mxEvent, mediaEventHelper }: PreviewFileBodyProps): JSX.Element {
     const documentPreviewsEnabled = useSettingValue("feature_pdf_viewer");
+    const agentArtifactsEnabled = useSettingValue("feature_agent_artifacts");
     const vm = useCreateAutoDisposedViewModel(
-        () => new MBodyTileViewModel(mxEvent, mediaEventHelper, documentPreviewsEnabled),
+        () => new MBodyTileViewModel(mxEvent, mediaEventHelper, documentPreviewsEnabled, agentArtifactsEnabled),
     );
 
-    // The view model is built once, so turning the lab on has to reach an already-rendered tile.
+    // The view model is built once, so turning a lab on has to reach an already-rendered tile.
     useEffect(() => {
         vm.setDocumentPreviewsEnabled(documentPreviewsEnabled);
     }, [documentPreviewsEnabled, vm]);
+    useEffect(() => {
+        vm.setAgentArtifactsEnabled(agentArtifactsEnabled);
+    }, [agentArtifactsEnabled, vm]);
 
     return (
         <div className="mx_EventTile_content">

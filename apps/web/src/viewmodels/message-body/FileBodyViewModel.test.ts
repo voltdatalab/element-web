@@ -19,6 +19,7 @@ import { type MediaEventHelper } from "../../utils/MediaEventHelper";
 import { FileBodyViewModel } from "./FileBodyViewModel";
 import ErrorDialog from "../../components/views/dialogs/ErrorDialog";
 import { openDocumentViewer } from "../../utils/documentViewer";
+import { confirmAgentArtifactDownload } from "../../utils/confirmAgentArtifactDownload";
 
 const mockDownload = vi.fn();
 
@@ -33,6 +34,16 @@ vi.mock("../../utils/FileDownloader", () => ({
 vi.mock("../../utils/documentViewer", async (importOriginal) => ({
     ...(await importOriginal<typeof import("../../utils/documentViewer")>()),
     openDocumentViewer: vi.fn(),
+}));
+
+vi.mock("../../utils/agentArtifact", async (importOriginal) => ({
+    ...(await importOriginal<typeof import("../../utils/agentArtifact")>()),
+    // The DM checks are covered in agentArtifact.test.ts; here the key alone decides.
+    isAgentArtifactEvent: (mxEvent: MatrixEvent) => "org.voltdatalab.agent_artifact" in mxEvent.getContent(),
+}));
+
+vi.mock("../../utils/confirmAgentArtifactDownload", () => ({
+    confirmAgentArtifactDownload: vi.fn(),
 }));
 
 vi.mock("../../customisations/Media", () => ({
@@ -445,6 +456,92 @@ describe("FileBodyViewModel", () => {
 
                 expect(openDocumentViewer).toHaveBeenCalledWith(mxEvent);
             });
+        });
+    });
+    describe("agent artifacts", () => {
+        const artifact = {
+            body: "painel.html.txt",
+            info: { mimetype: "text/plain" },
+            ["org.voltdatalab.agent_artifact"]: { v: 1, kind: "html", name: "painel.html" },
+        } as Parameters<typeof mkMediaEvent>[0];
+
+        const createArtifactVm = (
+            overrides: Partial<ConstructorParameters<typeof FileBodyViewModel>[0]> = {},
+        ): FileBodyViewModel =>
+            createVm({
+                documentPreviewsEnabled: true,
+                agentArtifactsEnabled: true,
+                mxEvent: mkMediaEvent(artifact),
+                showFileInfo: true,
+                timelineRenderingType: TimelineRenderingType.Room,
+                ...overrides,
+            });
+
+        it("does not offer the artifact viewer while its lab is off, whatever the document lab says", () => {
+            const vm = createArtifactVm({ agentArtifactsEnabled: false });
+
+            expect(vm.getSnapshot().showOpen).toBe(false);
+        });
+
+        it("offers the artifact viewer with its lab on, even with the document lab off", () => {
+            const vm = createArtifactVm({ documentPreviewsEnabled: false });
+
+            expect(vm.getSnapshot()).toMatchObject({ showOpen: true, openLabel: "Open artifact" });
+        });
+
+        it("asks before downloading, and downloads only when the user agrees", async () => {
+            const vm = createArtifactVm();
+
+            vi.mocked(confirmAgentArtifactDownload).mockResolvedValueOnce(false);
+            await vm.onInfoClick();
+            expect(confirmAgentArtifactDownload).toHaveBeenCalledOnce();
+            expect(mockDownload).not.toHaveBeenCalled();
+
+            vi.mocked(confirmAgentArtifactDownload).mockResolvedValueOnce(true);
+            await vm.onInfoClick();
+            expect(mockDownload).toHaveBeenCalledOnce();
+        });
+
+        it("asks before decrypting an encrypted artifact for download", async () => {
+            const mediaEventHelper = mkMediaEventHelper({ encrypted: true });
+            const vm = createArtifactVm({
+                mediaEventHelper,
+                mxEvent: mkMediaEvent({ ...artifact, file: { url: "mxc://server/painel" } }),
+            });
+
+            vi.mocked(confirmAgentArtifactDownload).mockResolvedValueOnce(false);
+            await vm.onDownloadClick();
+            expect(vm.getSnapshot().state).toBe(FileBodyViewState.DECRYPTION_PENDING);
+
+            vi.mocked(confirmAgentArtifactDownload).mockResolvedValueOnce(true);
+            await vm.onDownloadClick();
+            expect(vm.getSnapshot().state).toBe(FileBodyViewState.ENCRYPTED);
+        });
+
+        it("asks before following the plain download link", async () => {
+            const vm = createArtifactVm({ showFileInfo: false, timelineRenderingType: TimelineRenderingType.File });
+            const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+            const event = { preventDefault: vi.fn(), stopPropagation: vi.fn() } as any;
+
+            vi.mocked(confirmAgentArtifactDownload).mockResolvedValueOnce(false);
+            vm.onDownloadLinkClick(event);
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            expect(event.preventDefault).toHaveBeenCalled();
+            expect(click).not.toHaveBeenCalled();
+
+            vi.mocked(confirmAgentArtifactDownload).mockResolvedValueOnce(true);
+            vm.onDownloadLinkClick(event);
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            expect(click).toHaveBeenCalledOnce();
+        });
+
+        it("downloads without asking while the lab is off", async () => {
+            const vm = createArtifactVm({ agentArtifactsEnabled: false });
+
+            await vm.onInfoClick();
+
+            expect(confirmAgentArtifactDownload).not.toHaveBeenCalled();
+            expect(mockDownload).toHaveBeenCalledOnce();
         });
     });
 });

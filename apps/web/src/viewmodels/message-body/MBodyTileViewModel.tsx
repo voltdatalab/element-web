@@ -19,16 +19,26 @@ import { DownloadIcon, ExpandIcon } from "@vector-im/compound-design-tokens/asse
 import { type MediaEventContent } from "matrix-js-sdk/src/types";
 import { FileDownloader } from "../../utils/FileDownloader";
 import { fileSize } from "../../utils/FileUtils";
-import { documentViewerForEvent, openDocumentViewer } from "../../utils/documentViewer";
+import { type DocumentViewerLabs, documentViewerForEvent, openDocumentViewer } from "../../utils/documentViewer";
+import { isAgentArtifactEvent } from "../../utils/agentArtifact";
+import { confirmAgentArtifactDownload } from "../../utils/confirmAgentArtifactDownload";
 
 export class MBodyTileViewModel extends MediaPreviewGroupViewModel {
     private readonly mxEvent: MatrixEvent;
     private readonly mediaEventHelper: MediaEventHelper;
+    private labs: DocumentViewerLabs;
 
-    public constructor(mxEvent: MatrixEvent, mediaEventHelper: MediaEventHelper, documentPreviewsEnabled = false) {
-        super(MBodyTileViewModel.buildSnapshot(mxEvent, mediaEventHelper, documentPreviewsEnabled));
+    public constructor(
+        mxEvent: MatrixEvent,
+        mediaEventHelper: MediaEventHelper,
+        documentPreviewsEnabled = false,
+        agentArtifactsEnabled = false,
+    ) {
+        const labs = { documentPreviews: documentPreviewsEnabled, agentArtifacts: agentArtifactsEnabled };
+        super(MBodyTileViewModel.buildSnapshot(mxEvent, mediaEventHelper, labs));
         this.mxEvent = mxEvent;
         this.mediaEventHelper = mediaEventHelper;
+        this.labs = labs;
     }
 
     /**
@@ -38,19 +48,36 @@ export class MBodyTileViewModel extends MediaPreviewGroupViewModel {
      * @param documentPreviewsEnabled Whether the document previews lab is currently enabled.
      */
     public setDocumentPreviewsEnabled(documentPreviewsEnabled: boolean): void {
-        this.setProps(MBodyTileViewModel.buildSnapshot(this.mxEvent, this.mediaEventHelper, documentPreviewsEnabled));
+        this.setLabs({ ...this.labs, documentPreviews: documentPreviewsEnabled });
+    }
+
+    /**
+     * Re-derive the tile for a new value of the agent artifacts lab, which can also be toggled while the tile is
+     * on screen.
+     *
+     * @param agentArtifactsEnabled Whether the agent artifacts lab is currently enabled.
+     */
+    public setAgentArtifactsEnabled(agentArtifactsEnabled: boolean): void {
+        this.setLabs({ ...this.labs, agentArtifacts: agentArtifactsEnabled });
+    }
+
+    private setLabs(labs: DocumentViewerLabs): void {
+        this.labs = labs;
+        this.setProps(MBodyTileViewModel.buildSnapshot(this.mxEvent, this.mediaEventHelper, labs));
     }
 
     private static buildSnapshot(
         mxEvent: MatrixEvent,
         mediaEventHelper: MediaEventHelper,
-        documentPreviewsEnabled: boolean,
+        labs: DocumentViewerLabs,
     ): MediaPreviewGroupSnapshot {
         const downloader = new FileDownloader();
         const content = mxEvent.getContent<MediaEventContent>();
         const size = content.info?.size;
-        // Behind the same lab as the legacy file body's viewers.
-        const viewer = documentPreviewsEnabled ? documentViewerForEvent(mxEvent) : undefined;
+        // Behind the same labs as the legacy file body's viewers.
+        const viewer = documentViewerForEvent(mxEvent, labs);
+        // With the artifacts lab on, an artifact is code the user is about to take out of the viewer's sandbox.
+        const confirmDownload = labs.agentArtifacts && isAgentArtifactEvent(mxEvent);
         // includes the download buttonn if mediaEventHelper is not undefined
         const buttons: MediaPreviewEntryButton[] | undefined = mediaEventHelper && [
             ...(viewer
@@ -60,6 +87,7 @@ export class MBodyTileViewModel extends MediaPreviewGroupViewModel {
                 label: _t("action|download"),
                 icon: <DownloadIcon />,
                 onClick: async () => {
+                    if (confirmDownload && !(await confirmAgentArtifactDownload())) return;
                     await downloader.download({
                         blob: await mediaEventHelper.sourceBlob.value, // decrypts transparently if E2EE
                         name: mediaEventHelper.fileName || _t("common|attachment"),

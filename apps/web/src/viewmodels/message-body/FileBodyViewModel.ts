@@ -28,6 +28,8 @@ import { type MediaEventHelper } from "../../utils/MediaEventHelper";
 import { TimelineRenderingType } from "../../contexts/RoomContext";
 import ErrorDialog from "../../components/views/dialogs/ErrorDialog";
 import { documentViewerForEvent, openDocumentViewer } from "../../utils/documentViewer";
+import { isAgentArtifactEvent } from "../../utils/agentArtifact";
+import { confirmAgentArtifactDownload } from "../../utils/confirmAgentArtifactDownload";
 
 export interface FileBodyViewModelProps {
     mxEvent: MatrixEvent;
@@ -39,6 +41,8 @@ export interface FileBodyViewModelProps {
     refLink: RefObject<HTMLAnchorElement>;
     /** Whether the document previews lab is on. Read by the view, so this model needs no settings access. */
     documentPreviewsEnabled: boolean;
+    /** Whether the agent artifacts lab is on; read by the view like `documentPreviewsEnabled`. */
+    agentArtifactsEnabled?: boolean;
 }
 
 // Cached copy of the download.svg asset for the sandboxed iframe.
@@ -159,8 +163,11 @@ export class FileBodyViewModel
         // Offer a viewer wherever the file is presented as a file, i.e. not in an export and not in
         // the download-only panels. Needs the media helper, since opening has to fetch the bytes.
         const viewer =
-            showFileInfo && !props.forExport && !!props.mediaEventHelper && props.documentPreviewsEnabled
-                ? documentViewerForEvent(props.mxEvent)
+            showFileInfo && !props.forExport && !!props.mediaEventHelper
+                ? documentViewerForEvent(props.mxEvent, {
+                      documentPreviews: props.documentPreviewsEnabled,
+                      agentArtifacts: props.agentArtifactsEnabled === true,
+                  })
                 : undefined;
         const showOpen = !!viewer;
         const openLabel = viewer?.openLabel();
@@ -235,6 +242,15 @@ export class FileBodyViewModel
         return this.props.mediaEventHelper?.fileName || _t("common|attachment");
     }
 
+    /** Whether a download has to be confirmed first: an agent artifact, with the artifacts lab on. */
+    private get needsDownloadConfirmation(): boolean {
+        return this.props.agentArtifactsEnabled === true && isAgentArtifactEvent(this.props.mxEvent);
+    }
+
+    private async downloadConfirmed(): Promise<boolean> {
+        return !this.needsDownloadConfirmation || confirmAgentArtifactDownload();
+    }
+
     private get linkText(): string {
         return downloadLabelForFile(this.content, true);
     }
@@ -276,6 +292,7 @@ export class FileBodyViewModel
         if (this.props.forExport || !(this.props.showFileInfo ?? true) || !this.props.mediaEventHelper) {
             return;
         }
+        if (!(await this.downloadConfirmed())) return;
 
         if (this.props.mediaEventHelper.media.isEncrypted) {
             await this.decryptFile();
@@ -291,18 +308,32 @@ export class FileBodyViewModel
 
     public onOpenClick = (): void => openDocumentViewer(this.props.mxEvent);
 
-    public onDownloadClick = (): Promise<void> => this.decryptFile();
+    public onDownloadClick = async (): Promise<void> => {
+        if (!(await this.downloadConfirmed())) return;
+        await this.decryptFile();
+    };
 
     public onDownloadLinkClick = (event: MouseEvent<HTMLAnchorElement>): void => {
         event.preventDefault();
         event.stopPropagation();
 
-        if (!this.props.mediaEventHelper) return;
+        const mediaEventHelper = this.props.mediaEventHelper;
+        if (!mediaEventHelper) return;
 
+        if (!this.needsDownloadConfirmation) {
+            this.downloadUnencrypted(mediaEventHelper);
+            return;
+        }
+        void confirmAgentArtifactDownload().then((confirmed) => {
+            if (confirmed) this.downloadUnencrypted(mediaEventHelper);
+        });
+    };
+
+    private downloadUnencrypted(mediaEventHelper: MediaEventHelper): void {
         const fileType = this.content.info?.mimetype ?? "application/octet-stream";
         logger.log(`Downloading ${fileType} as blob (unencrypted)`);
 
-        void this.props.mediaEventHelper.sourceBlob.value.then((blob) => {
+        void mediaEventHelper.sourceBlob.value.then((blob) => {
             const blobUrl = URL.createObjectURL(blob);
             const tempAnchor = document.createElement("a");
             tempAnchor.download = this.fileName;
@@ -311,7 +342,7 @@ export class FileBodyViewModel
             tempAnchor.click();
             tempAnchor.remove();
         });
-    };
+    }
 
     public onDownloadIframeLoad = (): void => {
         this.downloadFile(this.fileName, this.linkText);

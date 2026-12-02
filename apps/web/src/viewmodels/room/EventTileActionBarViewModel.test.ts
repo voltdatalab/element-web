@@ -40,6 +40,8 @@ import { canCancel, canEditContent, editEvent, isContentActionable } from "../..
 import { shouldDisplayReply } from "../../utils/Reply";
 import { MediaEventHelper } from "../../utils/MediaEventHelper";
 import { getMediaVisibility, setMediaVisibility } from "../../utils/media/mediaVisibility";
+import { isAgentArtifactEvent } from "../../utils/agentArtifact";
+import { confirmAgentArtifactDownload } from "../../utils/confirmAgentArtifactDownload";
 
 vi.mock("../../dispatcher/dispatcher", () => ({
     __esModule: true,
@@ -112,6 +114,15 @@ vi.mock("../../utils/Reply", () => ({
 vi.mock("../../utils/media/mediaVisibility", () => ({
     getMediaVisibility: vi.fn(),
     setMediaVisibility: vi.fn(),
+}));
+
+vi.mock("../../utils/agentArtifact", async (importOriginal) => ({
+    ...(await importOriginal<typeof import("../../utils/agentArtifact")>()),
+    isAgentArtifactEvent: vi.fn(() => false),
+}));
+
+vi.mock("../../utils/confirmAgentArtifactDownload", () => ({
+    confirmAgentArtifactDownload: vi.fn(),
 }));
 
 const mockDownload = vi.fn();
@@ -400,6 +411,34 @@ describe("EventTileActionBarViewModel", () => {
             }),
         );
         expect(vm.getSnapshot().isDownloadLoading).toBe(false);
+    });
+
+    it("asks before downloading an agent artifact while the artifacts lab is on", async () => {
+        const blob = new Blob(["<p>painel</p>"]);
+        vi.spyOn(MediaEventHelper, "isEligible").mockReturnValue(true);
+        vi.mocked(isAgentArtifactEvent).mockReturnValue(true);
+        const getValue = SettingsStore.getValue.bind(SettingsStore);
+        vi.spyOn(SettingsStore, "getValue").mockImplementation(((name: string, ...rest: unknown[]) =>
+            name === "feature_agent_artifacts"
+                ? true
+                : (getValue as (...args: unknown[]) => unknown)(name, ...rest)) as typeof SettingsStore.getValue);
+
+        const vm = createVm({
+            mxEvent: createMessageEvent({
+                content: { msgtype: MsgType.File, body: "painel.html.txt", url: "mxc://example.org/painel" },
+            }),
+        });
+        (vm as unknown as { downloadedBlob: Blob }).downloadedBlob = blob;
+
+        vi.mocked(confirmAgentArtifactDownload).mockResolvedValueOnce(false);
+        await vm.onDownloadClick(null);
+        expect(mockDownload).not.toHaveBeenCalled();
+
+        vi.mocked(confirmAgentArtifactDownload).mockResolvedValueOnce(true);
+        await vm.onDownloadClick(null);
+        expect(mockDownload).toHaveBeenCalledWith({ blob, name: "painel.html.txt" });
+
+        vi.mocked(isAgentArtifactEvent).mockReturnValue(false);
     });
 
     it("ignores stale download completion after setProps changes the event", async () => {
