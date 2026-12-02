@@ -120,18 +120,21 @@ const schemeChar = /[A-Za-z0-9+.-]/u;
  * scheme run is read backwards and the credentials forwards with a sticky expression; both stop at a character that
  * a neighbouring `://` contains, so the whole text is read a bounded number of times.
  */
-function urlPassword(text: string): boolean {
+function urlPasswords(text: string): SecretMatch[] {
+    const found: SecretMatch[] = [];
     const credentials = /[^\s/:@]+:([^\s/@]+)@/uy;
     for (let at = text.indexOf("://"); at >= 0; at = text.indexOf("://", at + 3)) {
         let start = at;
         while (start > 0 && schemeChar.test(text[start - 1])) start--;
         // A scheme starts with a letter; any letter in the run can start it.
-        if (!/[A-Za-z]/u.test(text.slice(start, at))) continue;
+        const letter = text.slice(start, at).search(/[A-Za-z]/u);
+        if (letter < 0) continue;
         credentials.lastIndex = at + 3;
         const match = credentials.exec(text);
-        if (match && !passwordMarker(match[1])) return true;
+        if (match && !passwordMarker(match[1]))
+            found.push({ kind: "url_password", start: start + letter, end: credentials.lastIndex });
     }
-    return false;
+    return found;
 }
 
 /**
@@ -139,11 +142,15 @@ function urlPassword(text: string): boolean {
  * would backtrack quadratically over runs such as `eyJ-eyJ-…`; this scan reads each maximal run of the token alphabet
  * once.
  */
-function jwt(text: string): boolean {
+function jwts(text: string): SecretMatch[] {
+    const found: SecretMatch[] = [];
     for (const run of text.matchAll(/[A-Za-z0-9_.-]+/gu)) {
         const segments = run[0].split(".");
+        let offset = run.index;
         for (let i = 0; i + 2 < segments.length; i++) {
             const [first, second, third] = segments.slice(i, i + 3);
+            const here = offset;
+            offset += first.length + 1;
             // In the first segment the header starts at a boundary: the segment start or right after a hyphen.
             let start = first.indexOf("eyJ");
             while (start > 0 && first[start - 1] !== "-") start = first.indexOf("eyJ", start + 1);
@@ -151,27 +158,53 @@ function jwt(text: string): boolean {
             if (!second.startsWith("eyJ") || second.length - 3 < 5) continue;
             if (third.length < 16) continue;
             const token = `${first.slice(start)}.${second}.${third}`;
-            if (!placeholder(token) && random(token)) return true;
+            if (!placeholder(token) && random(token))
+                found.push({ kind: "jwt", start: here + start, end: here + start + token.length });
         }
     }
-    return false;
+    return found;
+}
+
+/** A private key block runs from its BEGIN line to the matching END line; `end` is -1 when it never closes. */
+function privateKeys(text: string): SecretMatch[] {
+    const found: SecretMatch[] = [];
+    for (const match of text.matchAll(/-----BEGIN [A-Z ]{0,40}PRIVATE KEY(?: BLOCK)?-----/g)) {
+        const close = /-----END [A-Z ]{0,40}PRIVATE KEY(?: BLOCK)?-----/g;
+        close.lastIndex = match.index + match[0].length;
+        const end = close.exec(text);
+        found.push({ kind: "private_key", start: match.index, end: end ? end.index + end[0].length : -1 });
+    }
+    return found;
+}
+
+/** Where one detected credential sits in a text. Used to redact command output; never logged. */
+export interface SecretMatch {
+    kind: SecretKind;
+    start: number;
+    /** Exclusive; -1 for a private key block without its END line. */
+    end: number;
+}
+
+/** Every match of the same recognizers the barrier uses, with its position, in text order. */
+export function secretMatches(text: string): SecretMatch[] {
+    const found: SecretMatch[] = privateKeys(text);
+    for (const { kind, regex, entropy } of patterns) {
+        if (kind === "private_key") continue;
+        for (const match of text.matchAll(regex)) {
+            if (placeholder(match[0])) continue;
+            if (entropy && !random(match.groups!.v)) continue;
+            found.push({ kind, start: match.index, end: match.index + match[0].length });
+        }
+    }
+    found.push(...jwts(text), ...urlPasswords(text));
+    return found.sort((a, b) => a.start - b.start);
 }
 
 /** Kinds found in one text, in a stable order. Never returns or logs the matched value. */
 export function secretKinds(text: string): SecretKind[] {
-    const found = new Set<SecretKind>();
-    for (const { kind, regex, entropy } of patterns) {
-        if (found.has(kind)) continue;
-        for (const match of text.matchAll(regex)) {
-            if (placeholder(match[0])) continue;
-            if (entropy && !random(match.groups!.v)) continue;
-            found.add(kind);
-            break;
-        }
-    }
-    if (jwt(text)) found.add("jwt");
-    if (urlPassword(text)) found.add("url_password");
-    return [...found];
+    const found = new Set(secretMatches(text).map((match) => match.kind));
+    const order: SecretKind[] = [...new Set(patterns.map((pattern) => pattern.kind)), "jwt", "url_password"];
+    return order.filter((kind) => found.has(kind));
 }
 
 /** The four text fields of a Matrix message, as sent; absent or non-text fields are skipped. */
