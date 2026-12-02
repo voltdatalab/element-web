@@ -8,23 +8,24 @@ A revisão inicial usa Pi Durable 1.5.2, os providers `openai` (API key), `opena
 
 Usar Node 22.19 ou superior e as dependências do workspace instaladas. Configurar no ambiente do serviço as seguintes variáveis.
 
-| Variável                       | Uso                                                                                        |
-| ------------------------------ | ------------------------------------------------------------------------------------------ |
-| `MATRIX_HOMESERVER`            | URL fixa do Synapse da instalação.                                                         |
-| `MATRIX_SERVER_NAME`           | Domínio dos IDs Matrix desse servidor.                                                     |
-| `MATRIX_ADMIN_TOKEN`           | Credencial de provisionamento de usuários do Synapse, restrita ao backend.                 |
-| `ELEMENT_AGENTS_ALLOWED_USERS` | MXIDs autorizados a criar agentes, separados por vírgula.                                  |
-| `PI_PROVIDER`                  | `openai` (padrão do código), `openai-codex` ou `anthropic`.                                |
-| `OPENAI_API_KEY`               | Credencial para o provider `openai`.                                                       |
-| `PI_ANTHROPIC_AUTH`            | Com `anthropic`: `api_key` (padrão) ou `proxy` (login de assinatura no proxy).             |
-| `ANTHROPIC_API_KEY`            | Chave da API Anthropic, somente no modo `api_key`.                                         |
-| `ANTHROPIC_PROXY_URL`          | Origem do proxy Anthropic no modo `proxy`, no Compose `http://anthropic-proxy:8788`.       |
-| `ANTHROPIC_PROXY_KEY`          | Segredo compartilhado com o proxy no modo `proxy`; nunca um token Anthropic.               |
-| `PI_CODEX_ACCESS_FILE`         | Caminho de arquivo privado com `access` e `expires` em milissegundos, para `openai-codex`. |
-| `PI_MODEL`                     | ID do modelo no catálogo Pi fixado; o coordenador da factory sempre usa este.              |
-| `PI_MODEL_TIERS`               | JSON opcional de faixa da factory para modelo dos filhos; ausente usa `PI_MODEL`.          |
-| `ELEMENT_AGENTS_STATE_DIR`     | Diretório privado persistente, padrão `./state`.                                           |
-| `HOST` / `PORT`                | Bind do serviço, padrão `127.0.0.1:8787`.                                                  |
+| Variável                        | Uso                                                                                        |
+| ------------------------------- | ------------------------------------------------------------------------------------------ |
+| `MATRIX_HOMESERVER`             | URL fixa do Synapse da instalação.                                                         |
+| `MATRIX_SERVER_NAME`            | Domínio dos IDs Matrix desse servidor.                                                     |
+| `MATRIX_ADMIN_TOKEN`            | Credencial de provisionamento de usuários do Synapse, restrita ao backend.                 |
+| `ELEMENT_AGENTS_ALLOWED_USERS`  | MXIDs autorizados a criar agentes, separados por vírgula.                                  |
+| `PI_PROVIDER`                   | `openai` (padrão do código), `openai-codex` ou `anthropic`.                                |
+| `OPENAI_API_KEY`                | Credencial para o provider `openai`.                                                       |
+| `PI_ANTHROPIC_AUTH`             | Com `anthropic`: `api_key` (padrão) ou `proxy` (login de assinatura no proxy).             |
+| `ANTHROPIC_API_KEY`             | Chave da API Anthropic, somente no modo `api_key`.                                         |
+| `ANTHROPIC_PROXY_URL`           | Origem do proxy Anthropic no modo `proxy`, no Compose `http://anthropic-proxy:8788`.       |
+| `ANTHROPIC_PROXY_KEY`           | Segredo compartilhado com o proxy no modo `proxy`; nunca um token Anthropic.               |
+| `PI_CODEX_ACCESS_FILE`          | Caminho de arquivo privado com `access` e `expires` em milissegundos, para `openai-codex`. |
+| `PI_MODEL`                      | ID do modelo no catálogo Pi fixado; o coordenador da factory sempre usa este.              |
+| `PI_MODEL_TIERS`                | JSON opcional de faixa da factory para modelo dos filhos; ausente usa `PI_MODEL`.          |
+| `ELEMENT_AGENTS_STATE_DIR`      | Diretório privado persistente, padrão `./state`.                                           |
+| `ELEMENT_AGENTS_SECRET_BARRIER` | Barreira contra segredo colado no chat; ligada por padrão, `0` só em emergência.           |
+| `HOST` / `PORT`                 | Bind do serviço, padrão `127.0.0.1:8787`.                                                  |
 
 ```sh
 pnpm --filter @voltdatalab/element-agents start
@@ -261,6 +262,16 @@ A criação só confirma `ready` com máquina configurada após um `ensure` bem-
 Para a conferência de drenagem, com o serviço **parado**, em `apps/agents`, use `node src/turnRecovery.ts status <diretório-de-estado>` para ler somente contagens por escopo e classe (lista vazia se drenado). O diagnóstico não contém IDs, caminhos, mensagens, respostas, ciphertext, credenciais ou arquivos. Não representa entregas remotas. Para retornar à base anterior, faça backup consistente do estado inteiro, inclusive bancos Pi e WAL, e use `node src/turnRecovery.ts downgrade <diretório-de-estado>`. O comando adquire o mesmo lock do serviço, exige filas drenadas e verifica nos bancos Pi se há tarefas não terminais ou submissões abertas. Na recusa mantém o bloqueio de startup do binário antigo; nunca converte uma incerteza em pendência. Não remova o gatilho nem edite as filas para forçar o downgrade.
 
 Os testes `RoomSharing.test.ts`, `AgentMatrixClient.test.ts`, `store.test.ts` e `pi.test.ts` cobrem identidade, audiência, fila, revogação concorrente, recuperação e isolamento. O cenário `playwright/e2e/agents/shared-agent.spec.ts` usa Synapse descartável, duas instâncias do Element, E2EE real e Pi/SQLite com provider determinístico. As fixtures `shared-model.ts` e `shared-browser-agent.ts` são importadas explicitamente pelo teste; não usam credenciais reais nem o socket Firecracker. Esse teste local não acessa o laboratório.
+
+## Barreira contra segredo colado no chat
+
+Uma mensagem de pessoa com um segredo em formato conhecido (chave privada, AWS, GitHub, GitLab, Anthropic, OpenAI, Google, Slack, Stripe, Matrix, bot do Telegram, npm, PyPI, DigitalOcean, JWT ou URL com senha) **não é interpretada nem gravada**. Vale para turnos na DM e nas salas compartilhadas e para comandos do dono (`!clawdia …`, decisões de delegação inclusive). O detector (`src/secretBarrier.ts`) examina `body`, `formatted_body` e os dois campos de `m.new_content`, antes de qualquer interpretação; cada campo tem o limite de 20.000 caracteres, e um campo maior faz a mensagem inteira ser ignorada. Nada chega ao Pi nem ao provedor. A resposta é um aviso fixo que nomeia o tipo detectado, nunca o valor, e recomenda trocar a credencial; na sala, o aviso vai à própria sala. Exemplos de documentação (como `AKIAIOSFODNN7EXAMPLE`), valores com `EXAMPLE` e prefixos seguidos de poucos caracteres distintos não bloqueiam; marcadores como `user:password@` ou `user:${SENHA}@` também não. Não há desvio, nem para bloco de código.
+
+No lugar do texto, a fila guarda o marcador `[retida pela barreira de segredo]` com o aviso como resposta pronta, entregue sem abrir o Pi. Um comando de sala bloqueado vira uma linha de `room_controls` com `kind='secret'`, sala vazia, revisão 0 e resposta já gravada: nenhuma concessão é criada ou alterada, e um binário anterior (`:7`) só entrega a resposta. O ID de sala que o comando gravaria é conferido de novo depois de decodificado, porque um link `matrix.to` pode esconder o segredo em caracteres codificados. Uma decisão bloqueada é registrada como comando inválido pela mesma tabela e fila de resposta. A tabela `secret_blocks` registra escopo, sala, tipos e data de cada bloqueio, para medir quais regras disparam demais; `status`, `downgrade` e `factory-off` a ignoram.
+
+Na subida, antes de o dispositivo sincronizar, o serviço reinspeciona o que foi admitido antes da barreira e ainda não foi reservado: turnos da DM com `delivered=0` sem resposta, turnos de sala `pending` sem resposta e comandos de sala sem resposta. Um turno com segredo recebe o marcador e o aviso. Um comando cujo ID de sala gravado contém um segredo recebe o aviso e suspende só a revisão correspondente, se ainda estiver ativa ou em verificação. **Esse ID continua em `room_controls` e `room_grants` como dado legado**: a barreira não apaga nem reescreve o que já foi gravado. Reservas (`-2`, `-3`, `executing`, `delivery_uncertain`) e linhas já respondidas nunca são tocadas.
+
+A barreira não desfaz o que veio antes dela: a mensagem continua no Synapse e nos clientes, linhas já entregues mantêm o corpo, e os backups antigos saem pela rotação. Para contar, por tipo, os corpos antigos que casam com o detector, com o serviço **parado** ou sobre uma cópia: `node src/secretBarrier.ts count <diretório-de-estado>`. A saída tem só tabela, tipo e quantidade, sem valores nem IDs. `ELEMENT_AGENTS_SECRET_BARRIER=0` desliga a detecção e a reinspeção; use só em emergência.
 
 ## Contadores locais por conversa
 
