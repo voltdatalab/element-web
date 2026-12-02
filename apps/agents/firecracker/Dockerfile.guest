@@ -1,7 +1,12 @@
 # Copyright 2026 Volt Data Lab
 # SPDX-License-Identifier: AGPL-3.0-only
 FROM alpine:3.23.2
-RUN apk add --no-cache python3 && mkdir -p /workspace /run /tmp /dev /proc /sys
+# Tools the agent's commands may use; the VM has no network, so nothing here can fetch more.
+RUN apk add --no-cache python3 coreutils findutils grep sed gawk diffutils file jq less tree zip unzip tar gzip xz \
+        bzip2 git sqlite \
+    && mkdir -p /workspace /run /tmp /dev /proc /sys /srv/journal \
+    && chmod 0700 /srv/journal \
+    && addgroup -g 1000 agent && adduser -D -H -u 1000 -G agent -h /workspace -s /bin/sh agent
 COPY guest.py /guest.py
 COPY init.sh /init
 RUN chmod 0755 /init && chmod 0644 /guest.py

@@ -19,6 +19,10 @@ class InitTests(unittest.TestCase):
             mount = root / 'mount'
             mount.write_text("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$MOUNT_LOG\"\nif [ \"$*\" = '-t devtmpfs devtmpfs /dev' ] && [ \"$DEV_PREMOUNTED\" = '1' ]; then exit 32; fi\n")
             mount.chmod(0o755)
+            for tool in ('chown', 'chmod'):
+                fake = root / tool
+                fake.write_text("#!/bin/sh\nprintf '%s %s\\n' \"$0\" \"$*\" >> \"$MOUNT_LOG\"\n")
+                fake.chmod(0o755)
             grep = root / 'grep'
             grep.write_text('#!/bin/sh\n[ \"$DEV_PREMOUNTED\" = \"1\" ]\n')
             grep.chmod(0o755)
@@ -32,6 +36,14 @@ class InitTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn('-t devtmpfs devtmpfs /dev', mounts)
         self.assertIn('-t ext4 -o nodev,nosuid,noexec /dev/vdb /workspace', mounts)
+
+    def test_journal_disk_is_root_only_and_tmp_is_noexec(self):
+        result, mounts = self.run_init(True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('-t tmpfs -o size=32m,nosuid,nodev,noexec tmpfs /tmp', mounts)
+        journal = mounts.index('-t ext4 -o nodev,nosuid,noexec /dev/vdc /srv/journal')
+        self.assertTrue(mounts[journal + 1].endswith('chown 0:0 /srv/journal'))
+        self.assertTrue(mounts[journal + 2].endswith('chmod 0700 /srv/journal'))
 
     def test_missing_devtmpfs_is_mounted_before_workspace(self):
         result, mounts = self.run_init(False)
