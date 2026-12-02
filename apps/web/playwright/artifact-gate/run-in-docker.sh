@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Copyright 2026 Volt Data Lab
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Runs the agent artifact security gate in the Playwright image, with the DNS bait as the only resolver, so
+# that a name an artifact makes the browser resolve is recorded. Builds the app first unless SKIP_BUILD=1.
+# The report lands in $ARTIFACT_GATE_OUTPUT (default: a temporary directory), summarised on stdout.
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/../../../.." && pwd)"
+output="${ARTIFACT_GATE_OUTPUT:-$(mktemp -d)}"
+version="$(node -p "require('$root/node_modules/@playwright/test/package.json').version")"
+
+if [ "${SKIP_BUILD:-0}" != "1" ]; then
+    (cd "$root/apps/web" && pnpm build)
+fi
+
+docker run --rm --init --ipc=host --dns 127.0.0.1 \
+    -v "$root:/repo:ro" -v "$output:/output" -w /repo \
+    -e ARTIFACT_GATE_DNS=1 -e ARTIFACT_GATE_OUTPUT=/output \
+    "mcr.microsoft.com/playwright:v$version-noble" \
+    node node_modules/@playwright/test/cli.js test -c apps/web/playwright/artifact-gate/playwright.config.ts "$@" ||
+    status=$?
+
+node "$root/apps/web/playwright/artifact-gate/summarize.ts" "$output/report.json"
+echo "Report: $output/report.json"
+exit "${status:-0}"

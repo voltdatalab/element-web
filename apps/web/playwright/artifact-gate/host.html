@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8" />
+        <title>Artifact gate host</title>
+        <!--
+    Stands in for the app: embeds usercontent/artifact/ the way ArtifactViewer.tsx does, and records every
+    message that reaches this window, so the gate can tell what an artifact got through.
+    --></head>
+    <body>
+        <button id="close" type="button">Fechar</button>
+        <output id="beats">0</output>
+        <div id="panel" style="width: 380px; height: 480px"></div>
+        <script>
+            "use strict";
+            window.gate = { accepted: [], stray: [], portMessages: [], beats: 0 };
+
+            // A heartbeat on this window, to tell whether an artifact can stall the app.
+            setInterval(() => {
+                window.gate.beats++;
+                document.getElementById("beats").textContent = String(window.gate.beats);
+            }, 50);
+
+            document.getElementById("close").addEventListener("click", () => {
+                document.getElementById("panel").replaceChildren();
+                window.gate.closed = true;
+            });
+
+            const describe = (data) => {
+                try {
+                    return JSON.stringify(data).slice(0, 200);
+                } catch {
+                    return String(data).slice(0, 200);
+                }
+            };
+
+            /**
+             * `protected`: the artifact through usercontent/artifact/, as the app shows it.
+             * `control`: the same HTML in a bare sandboxed srcdoc frame, to prove a bait can see the channel.
+             */
+            window.gateLoad = (html, theme, mode, sandbox) => {
+                const iframe = document.createElement("iframe");
+                iframe.setAttribute("sandbox", sandbox);
+                iframe.title = "artifact";
+                iframe.style.cssText = "width: 100%; height: 100%; border: 0";
+
+                if (mode === "control") {
+                    iframe.srcdoc = html;
+                    document.getElementById("panel").append(iframe);
+                    return;
+                }
+
+                let port;
+                window.addEventListener("message", (event) => {
+                    // The same checks as ArtifactViewer.tsx: only our iframe, only its opaque origin, once.
+                    const fromTarget = event.source === iframe.contentWindow;
+                    const isReady = event.data && event.data.type === "ready" && event.ports[0];
+                    if (!fromTarget || event.origin !== "null" || !isReady || port) {
+                        window.gate.stray.push({ origin: event.origin, fromTarget, data: describe(event.data) });
+                        return;
+                    }
+                    port = event.ports[0];
+                    window.gate.accepted.push("ready");
+                    port.onmessage = (message) => window.gate.portMessages.push(describe(message.data));
+                    port.postMessage({ type: "load", html, theme });
+                });
+                iframe.src = "/usercontent/artifact/";
+                document.getElementById("panel").append(iframe);
+            };
+        </script>
+    </body>
+</html>
