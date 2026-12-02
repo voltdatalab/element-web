@@ -15,6 +15,7 @@ import selectors
 import signal
 import socket
 import sqlite3
+import stat
 import subprocess
 import time
 import uuid
@@ -33,6 +34,12 @@ MAX_RECEIPT = 40 * 1024
 RESERVE = 32 * 1024 * 1024
 CLEANUP_SECONDS = 2.0
 NPROC = 64
+# Worst case of one file in JSON (every byte escaped as \u00XX) still fits the 512000-byte lines of the worker and the
+# service; a write whose answer would not fit changes nothing.
+RESPONSE_LIMIT = 450_000
+# The journal directory: its own disk, owned by root, 0700.
+JOURNAL_OWNER = 0
+SEPARATE_DISK = True
 ENV = {'PATH': '/usr/local/bin:/usr/bin:/bin', 'HOME': '/workspace', 'LANG': 'C.UTF-8', 'TMPDIR': '/tmp'}
 
 # Left-over agent processes after a command: run, read and write refuse until the VM is stopped.
@@ -79,11 +86,15 @@ def file_operation(request):
         text = request.get('content')
         if not isinstance(text, str) or len(text.encode('utf-8')) > LIMIT:
             raise ValueError('file_too_large')
+        encoded = text.encode('utf-8')
+        answer = {'path': request['path'], 'content': text, 'sha256': hashlib.sha256(encoded).hexdigest()}
+        if len(json.dumps(answer)) > RESPONSE_LIMIT:
+            raise ValueError('file_too_large')
         target.parent.mkdir(parents=True, exist_ok=True)
         temp = target.parent / ('.write-' + uuid.uuid4().hex)
         try:
             with temp.open('xb') as f:
-                f.write(text.encode('utf-8'))
+                f.write(encoded)
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(temp, target)
@@ -96,7 +107,10 @@ def file_operation(request):
             temp.unlink(missing_ok=True)
     if not target.is_file():
         raise ValueError('file_not_found')
-    return artifact(target, request['path'])
+    result = artifact(target, request['path'])
+    if len(json.dumps(result)) > RESPONSE_LIMIT:
+        raise ValueError('file_too_large')
+    return result
 
 
 def as_agent(request):
@@ -124,7 +138,7 @@ def as_agent(request):
             if not chunk:
                 break
             chunks.append(chunk)
-            if sum(map(len, chunks)) > 4 * LIMIT:
+            if sum(map(len, chunks)) > RESPONSE_LIMIT + 4096:
                 break
     finally:
         os.close(reader)
@@ -135,8 +149,25 @@ def as_agent(request):
     return payload['result']
 
 
+def check_journal(directory):
+    """Before opening: the journal directory is root's own disk, 0700, and its files are plain files on it."""
+    info = os.lstat(directory)
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != JOURNAL_OWNER or stat.S_IMODE(info.st_mode) != 0o700
+            or (SEPARATE_DISK and info.st_dev == os.lstat(ROOT).st_dev)):
+        raise ValueError('journal_unverified')
+    for name in ('journal.sqlite', 'journal.sqlite-wal', 'journal.sqlite-shm'):
+        try:
+            entry = os.lstat(directory / name)
+        except FileNotFoundError:
+            continue
+        if (not stat.S_ISREG(entry.st_mode) or entry.st_uid != JOURNAL_OWNER or entry.st_nlink != 1
+                or entry.st_dev != info.st_dev):
+            raise ValueError('journal_unverified')
+
+
 def open_journal(directory=None):
     """The run and file journal on its own disk. Never anything under /workspace."""
+    check_journal(directory or JOURNAL)
     database = sqlite3.connect((directory or JOURNAL) / 'journal.sqlite', isolation_level=None)
     # Before the first table: a new journal can return freed pages to the file system.
     database.execute('PRAGMA auto_vacuum=INCREMENTAL')

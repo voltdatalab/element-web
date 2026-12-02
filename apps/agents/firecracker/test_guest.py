@@ -43,6 +43,10 @@ class GuestBase(unittest.TestCase):
         guest.AGENT_UID = None
         guest.NPROC = None
         guest.cleanup_pending = False
+        # As mounted by init.sh, except for the separate disk.
+        guest.JOURNAL_OWNER = os.getuid()
+        guest.SEPARATE_DISK = False
+        guest.JOURNAL.chmod(0o700)
         self.db = guest.open_journal()
         self.addCleanup(lambda: self.db.close())
         self.executions = []
@@ -98,6 +102,42 @@ class FileTests(GuestBase):
         # The demotion ran, and not in PID 1 (this process).
         self.assertNotEqual(int(marker.read_text()), os.getpid())
         self.assertEqual((guest.ROOT / 'a.txt').read_text(), 'x')
+
+    def test_64_kib_of_escaped_utf8_crosses_the_transport_both_ways(self):
+        text = '\x01' * 65536
+        written = guest.execute({'op': 'write', 'requestId': 'w', 'path': 'escapes.txt', 'content': text}, self.db)
+        read = guest.execute({'op': 'read', 'requestId': 'r', 'path': 'escapes.txt'}, self.db)
+        self.assertEqual((written['content'], read['content']), (text, text))
+        # The worker's answer wraps the guest's line; both readers stop at 512000 bytes.
+        line = json.dumps({'ok': True, 'generation': '00000000-0000-0000-0000-000000000000', **read})
+        self.assertLess(len(json.dumps({'ok': True, 'result': json.loads(line)})) + 1, 512000)
+
+    def test_a_write_whose_answer_would_not_fit_changes_nothing(self):
+        (guest.ROOT / 'kept.txt').write_text('antes')
+        with patch('guest.RESPONSE_LIMIT', 1000), self.assertRaises(ValueError):
+            guest.execute({'op': 'write', 'requestId': 'w', 'path': 'kept.txt', 'content': '\x01' * 1000}, self.db)
+        self.assertEqual((guest.ROOT / 'kept.txt').read_text(), 'antes')
+        self.assertIsNone(self.db.execute("SELECT 1 FROM files WHERE id='w'").fetchone())
+
+    def test_journal_is_opened_only_on_its_own_root_0700_disk(self):
+        self.db.close()
+        guest.JOURNAL.chmod(0o755)
+        with self.assertRaisesRegex(ValueError, 'journal_unverified'):
+            guest.open_journal()
+        guest.JOURNAL.chmod(0o700)
+        (guest.JOURNAL / 'journal.sqlite-wal').unlink(missing_ok=True)
+        os.link(guest.JOURNAL / 'journal.sqlite', guest.ROOT / 'planted')
+        with self.assertRaisesRegex(ValueError, 'journal_unverified'):
+            guest.open_journal()
+        (guest.ROOT / 'planted').unlink()
+        (guest.JOURNAL / 'journal.sqlite').unlink()
+        (guest.JOURNAL / 'journal.sqlite').symlink_to(guest.ROOT / 'other.sqlite')
+        with self.assertRaisesRegex(ValueError, 'journal_unverified'):
+            guest.open_journal()
+        (guest.JOURNAL / 'journal.sqlite').unlink()
+        with patch('guest.SEPARATE_DISK', True), self.assertRaisesRegex(ValueError, 'journal_unverified'):
+            guest.open_journal()
+        self.db = guest.open_journal()
 
     def test_status_reports_protocol_2(self):
         with patch.object(Path, 'read_text', return_value='boot-1\n'):
