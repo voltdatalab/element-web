@@ -8,6 +8,7 @@ Please see LICENSE in the repository root for full details.
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
@@ -716,4 +717,29 @@ void test("typing: after an uncertain request the audience is checked again afte
     await queue.idle();
     assert.equal(checks, 2);
     assert.ok(!calls.slice(1).includes(true), JSON.stringify(calls));
+});
+
+void test("store: a turn_status upgrade interrupted after its first column is completed on the next open", (t) => {
+    const dir = mkdtempSync(path.join(tmpdir(), "turn-status-schema-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const file = path.join(dir, "agents.sqlite");
+    new AgentStore(file).close();
+    // The first version of the table, then only the first ALTER committed.
+    const db = new DatabaseSync(file);
+    db.exec(`DROP TABLE turn_status; CREATE TABLE turn_status (
+        agent_id TEXT NOT NULL, event_id TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('turn','approval')),
+        status_event_id TEXT NOT NULL, seq INTEGER NOT NULL DEFAULT 0,
+        state TEXT NOT NULL DEFAULT 'working' CHECK(state IN ('working','final')), PRIMARY KEY(agent_id,event_id));
+        ALTER TABLE turn_status ADD COLUMN sent_text TEXT;`);
+    db.close();
+    const store = new AgentStore(file);
+    t.after(() => store.close());
+    const columns = store.database
+        .prepare("SELECT name FROM pragma_table_info('turn_status')")
+        .all()
+        .map((row) => row.name);
+    for (const name of ["sent_text", "pending_seq", "pending_text", "edited_at"])
+        assert.ok(columns.includes(name), name);
+    store.statusSent("agent", "$turn", "turn", "$status", "Trabalhando · 30 s", 1);
+    assert.equal(store.reserveStatusEdit("agent", "$turn", "Concluído"), 1);
 });

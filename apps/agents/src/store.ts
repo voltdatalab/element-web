@@ -33,6 +33,14 @@ export interface Agent {
     room_id: string | null;
 }
 
+/** Columns added to `turn_status` after its first version. */
+const turnStatusColumns = [
+    ["sent_text", "TEXT"],
+    ["pending_seq", "INTEGER"],
+    ["pending_text", "TEXT"],
+    ["edited_at", "INTEGER"],
+] as const;
+
 /** A DM status message: its turn, event, state, the last text accepted and when. */
 export interface TurnStatusRow {
     kind: "turn" | "approval";
@@ -152,11 +160,18 @@ export class AgentStore {
                 WHERE d.state='awaiting_owner' AND m.delivered=0;
         `);
         // Text the homeserver accepted, the edit reserved but not confirmed, and when the last one was accepted.
-        if (!this.database.prepare("SELECT 1 FROM pragma_table_info('turn_status') WHERE name='sent_text'").get())
-            this.database.exec(`ALTER TABLE turn_status ADD COLUMN sent_text TEXT;
-                ALTER TABLE turn_status ADD COLUMN pending_seq INTEGER;
-                ALTER TABLE turn_status ADD COLUMN pending_text TEXT;
-                ALTER TABLE turn_status ADD COLUMN edited_at INTEGER;`);
+        // Every missing column is added in one transaction, and each is checked, so an upgrade interrupted by an
+        // earlier binary that committed them one by one is completed here.
+        this.transaction(() => {
+            const present = new Set(
+                this.database
+                    .prepare("SELECT name FROM pragma_table_info('turn_status')")
+                    .all()
+                    .map((row) => row.name),
+            );
+            for (const [name, type] of turnStatusColumns)
+                if (!present.has(name)) this.database.exec(`ALTER TABLE turn_status ADD COLUMN ${name} ${type}`);
+        });
         // Legacy delivered=0 means eligible. Negative receipts are deliberately invisible to old queues:
         // -1 superseded control, -2 execution started without an API result, -3 external delivery reserved, -4 legacy execution without a fence.
         // The old service calls status(preparing) before opening Pi, including on recovery.
