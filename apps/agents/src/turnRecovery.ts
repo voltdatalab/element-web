@@ -347,7 +347,9 @@ function awaitingOwner(db: DatabaseSync): boolean {
  * waits for the owner (a switch must never carry a pending owner decision), and while an agent bound to the factory
  * has no saved cursor (`sync_export_unsaved_agent`: it would be missing from the inventory and the import would refuse
  * it), and while a previous export is still pending (`sync_export_pending_handoff`: writing matrix.json again would
- * discard the cursor the earlier binary left there; import first). For each cursor saved in agents.sqlite (with the
+ * discard the cursor the earlier binary left there; import first), and when no agent has a saved cursor
+ * (`sync_export_no_saved_cursor`: an export without rows has no inventory, and the import would check nothing). For
+ * each cursor saved in agents.sqlite (with the
  * owner and room cursors of the same batch), record a pending handoff with the exported cursor and the export ID, and
  * write the cursor and the export ID to matrix.json by atomic replacement, read back, in one transaction: a failed
  * write leaves no handoff. The pending rows of one export are its inventory. Offline, under the service's lock, never as root. Returns how many were exported.
@@ -377,6 +379,8 @@ export async function syncExportReceipt(folder: string): Promise<{ exported: num
             // A second export over a pending one would overwrite the cursors the earlier binary left in matrix.json.
             if (db.prepare("SELECT 1 FROM sync_handoff WHERE state='pending' LIMIT 1").get())
                 throw new Error("sync_export_pending_handoff");
+            // An empty export has no inventory: the import would have nothing to check the window against.
+            if (!saved.size) throw new Error("sync_export_no_saved_cursor");
             let written = 0;
             for (const row of cursors) {
                 if (typeof row.token !== "string") continue;
@@ -479,7 +483,12 @@ export function importHandoffs(
         try {
             data = readMatrixFile(matrixFile(folder, agent));
         } catch (error) {
-            if (!(error instanceof Error) || error.message !== "matrix_json_unreadable") throw error;
+            // A link or another file type is never followed; like an unreadable file, it is not the export's copy.
+            if (
+                !(error instanceof Error) ||
+                (error.message !== "matrix_json_unreadable" && error.message !== "unsafe_matrix_json")
+            )
+                throw error;
         }
         if (data?.[exportMark] !== row.export_id || typeof data.syncToken !== "string") {
             refuse("sync_import_unverified");
@@ -503,7 +512,8 @@ export function importHandoffs(
     try {
         for (const { agent, cursor, take } of plan) {
             if (take)
-                db.prepare("UPDATE matrix_sync SET token=?,saved_at=? WHERE agent_id=?").run(cursor, Date.now(), agent);
+                // `saved_at` stays: only a real /sync of this binary advances it, which is how the operator sees one.
+                db.prepare("UPDATE matrix_sync SET token=? WHERE agent_id=?").run(cursor, agent);
             db.prepare("UPDATE sync_handoff SET state='done' WHERE agent_id=? AND state='pending'").run(agent);
         }
         db.exec("COMMIT");
@@ -556,8 +566,7 @@ export async function cancelAwaiting(folder: string): Promise<number> {
     refuseRoot();
     return offline(folder, (db) => {
         const result = importHandoffs(folder, db, false, configuredBindings());
-        if (!result) throw new Error("sync_import_without_export");
-        if (!db.prepare("SELECT 1 FROM sync_handoff WHERE state='pending' LIMIT 1").get())
+        if (!result || !db.prepare("SELECT 1 FROM sync_handoff WHERE state='pending' LIMIT 1").get())
             throw new Error("sync_cancel_without_pending_handoff");
         const other = result.refusals.filter((code) => code !== "sync_import_blocked awaiting_owner");
         if (other.length) throw new Error(other[0].replace(" ", "_"));
@@ -735,12 +744,14 @@ async function main(): Promise<void> {
         // The handoff commands name their fixed refusal; nothing else is ever printed.
         const code = error instanceof Error ? error.message : "";
         console.error(
-            /^(sync_import_without_export|sync_import_blocked_awaiting_owner|sync_import_unverified|sync_import_incoherent|sync_import_unexported_agent|sync_import_missing_agent_directory|sync_export_awaiting_owner|sync_export_unsaved_agent|sync_export_pending_handoff|sync_handoff_requires_service_user|sync_export_unverified|sync_cancel_without_pending_handoff|sync_cancel_not_blocked)$/u.test(
+            /^(sync_import_without_export|sync_import_blocked_awaiting_owner|sync_import_unverified|sync_import_incoherent|sync_import_unexported_agent|sync_import_missing_agent_directory|sync_export_awaiting_owner|sync_export_unsaved_agent|sync_export_pending_handoff|sync_export_no_saved_cursor|sync_handoff_requires_service_user|sync_export_unverified|sync_cancel_without_pending_handoff|sync_cancel_not_blocked)$/u.test(
                 code,
             )
                 ? `Turn recovery operation refused: ${code}`
                 : "Turn recovery operation refused",
         );
+        if (code === "sync_export_no_saved_cursor")
+            console.error("Deixe esta versão sincronizar os agentes e salvar os cursores, e repita o sync-export.");
         process.exitCode = 1;
     }
 }
