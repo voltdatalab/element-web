@@ -2,7 +2,7 @@
 
 Implementação da fatia 2 da [Element Agents #167](https://github.com/fmercurio/claw-tenant/issues/167), vinculada à [frente Firecracker #145](https://github.com/fmercurio/claw-tenant/issues/145).
 
-Pi Durable, a identidade Matrix, as chaves E2EE e as credenciais do modelo continuam no serviço de agentes. O worker do host cria uma microVM por UUID de agente. O guest oferece somente arquivos UTF-8 em `/workspace` e sincronização de disco por vsock. O Pi recebe `write_file`, `read_file` e `restart_machine`, vinculados ao cadastro do agente pelo backend. O modelo não escolhe UUID, socket ou caminho do host.
+Pi Durable, a identidade Matrix, as chaves E2EE e as credenciais do modelo continuam no serviço de agentes. O worker do host cria uma microVM por UUID de agente. O guest oferece arquivos UTF-8 em `/workspace`, sincronização de disco e, no protocolo 2, `run_command` por vsock. O Pi recebe `write_file`, `read_file` e `restart_machine`, vinculados ao cadastro do agente pelo backend. O modelo não escolhe UUID, socket ou caminho do host.
 
 Cada VM tem 1 vCPU, 256 MiB de RAM e disco de trabalho ext4 de 256 MiB. O worker admite até quatro cadastros de máquina. O cgroup de cada VMM limita CPU a um núcleo, memória do processo a 384 MiB e tarefas a 64. O jailer usa chroot, namespace de PID e UID/GID numéricos distintos por agente. Seccomp permanece habilitado. O rootfs compartilhado é somente leitura. O disco de trabalho é exclusivo e conservado entre boots.
 
@@ -17,6 +17,36 @@ O worker persiste o vínculo de máquina, o UID, o estado desejado/observado e o
 Ao parar, o worker pede sincronização ao guest e encerra o VMM. O boot seguinte usa o mesmo disco ext4. Isso valida parada/início com persistência de disco. Snapshots e backup/restauração em destino novo seguem fora deste aceite.
 
 `write_file` e `read_file` registram uma cópia verificada por SHA-256 na fila privada de anexos do serviço. O serviço criptografa o conteúdo, envia a mídia ao Matrix e publica `m.file` dentro do evento E2EE na DM. A fila guarda os metadados da mídia até confirmar a entrega e usa transação Matrix estável por chamada. Uma falha entre upload e persistência pode deixar uma mídia órfã, mas a repetição da publicação conserva o mesmo ID de transação. A cópia de conteúdo no outbox é apagada após a confirmação.
+
+## Protocolo 2: `run_command`
+
+O guest v2 executa um comando de shell por chamada, como o UID 1000 (`agent`), em `/workspace`, sem rede. O PID 1 continua root e só abre arquivos do rootfs e do diário. Leituras e escritas de arquivo também passam a um processo filho com o UID 1000. No primeiro boot v2, `/workspace` passa ao UID 1000 (`chown` sem seguir links), depois da cópia `pre-v2` do operador.
+
+- **Diário próprio:** `journal.ext4` de 256 MiB no diretório do jail, dono UID do jailer, `0600`, terceiro disco (`vdc`) montado em `/srv/journal` (root `0700`, `nodev,nosuid,noexec`). `workspace` e `journal` usam `cache_type: "Writeback"`. O SQLite do diário tem `auto_vacuum=INCREMENTAL` e `synchronous=FULL`. O v2 não abre `/workspace/.clawdia-receipts.sqlite`.
+- **Recibo:** `started` é gravado antes de executar; `done` só depois da limpeza (SIGKILL e `waitpid` de todo processo do UID 1000). Sobra de processo vira `cleanup_pending`, que recusa `run`, `read` e `write` até a VM parar. `not_started` só antes do `started`; qualquer outra dúvida é `execution_uncertain`. Antes de cada `started`: orçamento lógico de 128 MiB (mais 40 KiB) e 32 MiB livres no disco, com poda só de recibos `done` que o serviço confirmou (`ack`); `started` e `done` sem confirmação nunca são podados.
+- **Worker:** concessão única (`run_lease`) tomada na mesma transação do despacho; resultado conclusivo devolve a concessão na transação que o grava. O `release(agente, call_id)` disputa com a conclusão a mesma transição (`dispatched|uncertain → releasing` contra `dispatched → concluded`) antes de qualquer parada: se a conclusão venceu, termina sem efeito; se o `release` venceu, a conclusão atrasada não muda nada. A concessão só é liberada com o cgroup do jailer vazio. Quarentena e manutenção são conferidas sob a trava da VM em todos os caminhos de boot, e a concessão congela a geração do agente (`restart` recusa com `vm_busy`).
+- **Protocolo por geração:** `run` só depois de um `status` autenticado com `protocol: 2` na geração atual. Uma VM v1 viva continua com `read` e `write`, e `run` responde `not_started:guest_outdated`.
+
+### Troca do rootfs (só operador, UID 0)
+
+Construir `rootfs-v2.ext4` com o `Dockerfile.guest` atual, colocá-lo em `/opt/firecracker-lab` e acrescentar o hash ao `assets.sha256` (o v1 é `rootfs-v1.ext4` ou, se ausente, `rootfs.ext4`). Depois, por VM, pelo socket do worker como root, uma operação por vez; cada uma exige a fase anterior gravada:
+
+| Operação                       | Fase gravada                             | Efeito                                                                                                             |
+| ------------------------------ | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `maintenance_begin`            | `stopped`                                | Confere os hashes dos dois rootfs, grava a manutenção e para a VM com cgroup vazio.                                |
+| `maintenance_snapshot`         | `snapshot`                               | Cópia esparsa `workspace.ext4 → <estado>/pre-v2/<agente>/workspace.ext4.pre-v2` (fora do jail), `fsync` e hash.    |
+| `maintenance_journal`          | `journal`                                | Cria o `journal.ext4` vazio no jail.                                                                               |
+| `maintenance_swap`             | `swapped`                                | `link(rootfs-v2) + rename` sobre `rootfs.ext4`.                                                                    |
+| `maintenance_probe`            | `probed`                                 | Boot pelo caminho de manutenção, `status` com `protocol: 2`, `true` e, com `path`, `read` de um arquivo conhecido. |
+| `maintenance_rollback`         | `rollback_restore` → `rollback_restored` | Grava a intenção, troca o link para v1, restaura a cópia `pre-v2` e confere o hash.                                |
+| `maintenance_probe` (rollback) | `rollback_probed`                        | Só com o disco restaurado igual ao hash da fase `snapshot`; boot v1 e `read`.                                      |
+| `maintenance_end`              | —                                        | Só depois de `probed` ou `rollback_probed`; libera os caminhos comuns.                                             |
+
+Enquanto a linha de manutenção existir, inclusive depois de um reinício do worker, `ensure`, `restart`, `read`, `write` e `run` recusam com `vm_maintenance` antes de mudar a geração. O rollback perde o trabalho feito no workspace depois do upgrade. A cópia `pre-v2` fica até o fim do piloto.
+
+### Só vale em staging
+
+Os testes locais usam falsos para o VMM, o jailer, o cgroup e o vsock. Precisam de KVM, Firecracker 1.18, jailer e cgroup v2 reais, e ficam para o staging (`EA-STAGING-PLANO-01`), conforme o roteiro do desenho (`docs/desenhos/run-command.md`, "Testes de falha em staging"): boot com três discos e `cache_type`; troca e rollback reais; quedas em cada transição da concessão; espaço do diário; carga; e os casos da triagem final (worker caído com o VMM vivo sem PID, corrida entre conclusão e `release`, recibo protegido, queda no meio do rollback, sonda exclusiva e flush no host).
 
 ## Instalação no laboratório
 

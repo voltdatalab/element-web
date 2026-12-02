@@ -26,6 +26,7 @@ Usar Node 22.19 ou superior e as dependências do workspace instaladas. Configur
 | `ELEMENT_AGENTS_STATE_DIR`      | Diretório privado persistente, padrão `./state`.                                           |
 | `ELEMENT_AGENTS_SECRET_BARRIER` | Barreira contra segredo colado no chat; ligada por padrão, `0` só em emergência.           |
 | `ELEMENT_AGENTS_TURN_STATUS`    | Status cifrado da DM no indicador de atividade; desligado por padrão, `1` liga.            |
+| `ELEMENT_AGENTS_RUN_COMMAND`    | UUIDs, separados por vírgula, dos agentes com `run_command`; ausente desliga para todos.   |
 | `HOST` / `PORT`                 | Bind do serviço, padrão `127.0.0.1:8787`.                                                  |
 
 ```sh
@@ -220,6 +221,16 @@ A fixture exige `NODE_ENV=test`. O comando normal do serviço usa o provider con
 O [README do worker](./firecracker/README.md) descreve instalação, recursos, isolamento, persistência e aceite pelo navegador.
 
 O override `compose.firecracker.yaml` conecta o container sem privilégios ao socket do worker host. A variável `FIRECRACKER_LAB_SOCKET` ativa o provisionamento de uma máquina por cadastro e as ferramentas Pi de arquivo e reinício. A configuração base preserva a execução da primeira fatia. O worker deve ser instalado e validado antes de ativar esse override.
+
+### `run_command` (desligado por padrão)
+
+Só na DM, para os agentes listados em `ELEMENT_AGENTS_RUN_COMMAND`, e só numa VM cujo guest confirmou o protocolo 2 (ver o [README do worker](./firecracker/README.md#protocolo-2-run_command)). A VM não tem rede nem credenciais. Roda um comando por vez na instalação, com prazo de 1 a 120 s (30 por padrão), e devolve `completed` com `exit_code`, `timed_out`, `not_started` (prova de que não rodou), `execution_uncertain` ou `turn_blocked`.
+
+- Cada chamada é reservada em `machine_commands` antes do worker, sob a chave `sha256(agente, evento, chamada Pi)`, na transação que confere `turn_blocks`. Uma chave conhecida nunca roda de novo.
+- Prazo: `timeout + 60 s`. A primeira RPC vai até `prazo − 20 s`; os 20 s finais são de `cancel`, `run_status` e `release`.
+- Na dúvida: `cancel` (prova de `not_started`), `run_status` (espera enquanto o worker ainda executa) e, sem resultado conclusivo, uma transação com `uncertain`, `release_state='pending'` e o bloqueio do turno. O turno termina com o texto fixo "O turno parou depois de um comando com resultado incerto. Ele não será repetido. Confira o workspace antes de pedir de novo.", também depois de um reinício. O `release` é refeito na subida e a cada 5 min até o worker confirmar.
+- Saída: até 16 KiB por fluxo. Fluxo cortado é suprimido inteiro, chave privada sem fim de bloco suprime o fluxo, e cada credencial reconhecida pela barreira vira `[segredo removido: tipo]`. A saída nunca é gravada fora da VM; `machine_commands` guarda só metadados.
+- `turnRecovery.ts status` mostra o escopo `command` (`execution_unconfirmed`, `release_pending`); `downgrade` recusa com `machine_commands_not_drained` enquanto houver reserva aberta ou `release` pendente.
 
 ## Compartilhar uma sala somente com texto
 
