@@ -11,6 +11,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { pulseInterval, turnSample } from "./TurnActivity.ts";
 import { childConversationFileName, conversationFileNames, finalPiAnswer, recordedConversationFile } from "./pi.ts";
 import { roomRevisionFolder, roomTurnPrompt } from "./roomTurnFiles.ts";
+import { agentsOff, ledgerReport } from "./roomLedger.ts";
 import { lstat, readdir } from "node:fs/promises";
 import path from "node:path";
 import { lock } from "proper-lockfile";
@@ -381,6 +382,8 @@ async function main(): Promise<void> {
         if (command === "status") console.log(JSON.stringify(await observedCounts(folder)));
         else if (command === "factory-off") await downgradeTurns(folder, true);
         else if (command === "downgrade") await downgradeTurns(folder);
+        else if (command === "agents") console.log(JSON.stringify(ledgerReport(folder)));
+        else if (command === "agents-off") console.log(JSON.stringify(await agentsOff(folder)));
         else throw new Error("invalid_command");
     } catch {
         console.error("Turn recovery operation refused");
