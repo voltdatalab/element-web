@@ -107,6 +107,14 @@ export async function downgradeTurns(folder: string, factoryOnly = false): Promi
         try {
             db.exec("BEGIN IMMEDIATE");
             if (db.prepare("SELECT 1 FROM turn_recovery_counts LIMIT 1").get()) throw new Error("turns_not_drained");
+            // An older binary neither reconciles a command nor releases its VM: both must be settled first.
+            if (
+                db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='machine_commands'").get() &&
+                db
+                    .prepare("SELECT 1 FROM machine_commands WHERE state='reserved' OR release_state='pending' LIMIT 1")
+                    .get()
+            )
+                throw new Error("machine_commands_not_drained");
             const factorySchema = !!db
                 .prepare("SELECT 1 FROM sqlite_master WHERE type='view' AND name='factory_recovery_counts'")
                 .get();
@@ -287,6 +295,8 @@ function readCounts(
         const classified = db
             .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='factory_dm_class'")
             .get();
+        // Commands still being reconciled and VMs still waiting for their release.
+        const commands = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='machine_commands'").get();
         // A fence is not a heartbeat. The writer's per-event executing map is process-local,
         // and a joined child or a stale Pi task does not prove that the parent is executing.
         // The reservation names the Pi file that ran the turn; rows from before that record used pi.sqlite.
@@ -358,6 +368,7 @@ function readCounts(
                     LEFT JOIN messages m ON m.agent_id=f.agent_id AND m.event_id=f.event_id
                     LEFT JOIN dm ON dm.agent_id=f.agent_id AND dm.event_id=f.event_id
                     WHERE f.delivered=0 AND (m.delivered IS NULL OR m.delivered NOT IN (0,-3)) GROUP BY dm.classification
+                ${commands ? "UNION ALL SELECT 'command',CASE WHEN state='reserved' THEN 'execution_unconfirmed' ELSE 'release_pending' END AS c,count(*) FROM machine_commands WHERE state='reserved' OR release_state='pending' GROUP BY c" : ""}
                 ${classified ? "UNION ALL SELECT 'factory_dm','unresolved_ciphertext',count(*) FROM factory_ignored_dm i WHERE NOT EXISTS(SELECT 1 FROM factory_dm_class c WHERE c.agent_id=i.agent_id AND c.event_id=i.event_id)" : ""}
                 ${
                     factory

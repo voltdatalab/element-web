@@ -16,6 +16,7 @@ import { AgentManager } from "./matrix.ts";
 import { createInstallationModels, delegationProviders } from "./pi.ts";
 import { assertTierModels, readModelTiers } from "./modelTiers.ts";
 import { secretBarrierEnabled } from "./secretBarrier.ts";
+import { runCommandAgents } from "./machineCommands.ts";
 import { ServiceCodexCredentials } from "./ServiceCodexCredentials.ts";
 import { describeStartupError, loadDelegationFactories, readDelegationConfig } from "./delegationConfig.ts";
 
@@ -169,6 +170,7 @@ export async function main(): Promise<void> {
             modelTiers,
             secretBarrier: secretBarrierEnabled(),
             turnStatus: process.env.ELEMENT_AGENTS_TURN_STATUS === "1",
+            runCommand: runCommandAgents(),
             ...(factories ? { delegation: factories } : {}),
         },
         store,

@@ -37,6 +37,7 @@ import {
 } from "./DelegationCommands.ts";
 import type { ResolvedFactory } from "./factoryTypes.ts";
 import { detectSecrets, dmWarning, oversized } from "./secretBarrier.ts";
+import { blockedTurnAnswer, MachineCommands } from "./machineCommands.ts";
 import { failedAnswer, matrixTyping, StatusBoard, type TurnObserver, type TypingQueue } from "./TurnStatus.ts";
 
 /** Settings kept exclusively in the trusted service. */
@@ -57,7 +58,12 @@ export interface AgentConfig {
      * board is never built: no status is encrypted, edited or reconciled, and only typing shows activity.
      */
     turnStatus?: boolean;
+    /** Agents with `run_command` (`ELEMENT_AGENTS_RUN_COMMAND`); off for everyone else. */
+    runCommand?: ReadonlySet<string>;
 }
+
+/** Worker refusals that leave the agent usable: only the machine tools fail until they clear. */
+const machineHeld = ["vm_quarantined", "vm_maintenance", "vm_busy"];
 
 /** Provision and run the private Matrix device and Pi conversation of each agent. */
 export class AgentManager {
@@ -74,6 +80,9 @@ export class AgentManager {
     private readonly statuses = new Map<string, StatusBoard>();
     private readonly typing = new Map<string, TypingQueue>();
     private readonly observing = new Map<string, TurnObserver>();
+    /** `run_command` per agent with the switch on, and the periodic retry of reconciliations and releases. */
+    private readonly commands = new Map<string, MachineCommands>();
+    private readonly commandRetry: ReturnType<typeof setInterval>;
     private closing = false;
 
     private readonly config: AgentConfig;
@@ -95,6 +104,10 @@ export class AgentManager {
             }
         }, 5000);
         this.retry.unref();
+        this.commandRetry = setInterval(() => {
+            for (const commands of this.commands.values()) void commands.recover().catch(() => undefined);
+        }, 300_000);
+        this.commandRetry.unref();
     }
 
     public async matrixRequest(
@@ -249,6 +262,11 @@ export class AgentManager {
             }
             const file = conversationFile(folder);
             for (const message of this.store.interruptedMessages(agent.id)) {
+                // An uncertain command stopped this turn: its answer is the fixed notice, whatever Pi recorded.
+                if (this.store.turnBlocked(agent.id, message.event_id)) {
+                    this.store.answer(message.event_id, blockedTurnAnswer);
+                    continue;
+                }
                 // Read the file that ran the turn, even if the provider changed since.
                 const answer = finalPiAnswer(
                     recordedConversationFile(folder, message.pi_file),
@@ -288,6 +306,16 @@ export class AgentManager {
             const machine = this.machine(agent);
             if (machine && !recoveryOnly && !this.store.machineProvisioned(agent.id))
                 await this.prepareMachine(agent.id, machine);
+            const runner =
+                machine && this.config.runCommand?.has(agent.id)
+                    ? new MachineCommands(
+                          this.store,
+                          agent.id,
+                          machine,
+                          (event) => this.executing.get(agent.id) === event,
+                      )
+                    : undefined;
+            if (runner) this.commands.set(agent.id, runner);
             this.openConversation.set(agent.id, async () => {
                 return PiConversation.open(
                     file,
@@ -298,7 +326,13 @@ export class AgentManager {
                         ? {
                               machine,
                               prepare: async () => {
-                                  await this.prepareMachine(agent.id, machine);
+                                  try {
+                                      await this.prepareMachine(agent.id, machine);
+                                  } catch (error) {
+                                      // A held VM fails its tools, not the whole turn.
+                                      if (error instanceof Error && machineHeld.includes(error.message)) return;
+                                      throw error;
+                                  }
                                   this.store.status(agent.id, "ready");
                               },
                               record: (id, file) => {
@@ -309,6 +343,13 @@ export class AgentManager {
                                   this.observing.get(agent.id)?.toolResult(file.path);
                               },
                               started: (tool) => this.observing.get(agent.id)?.toolStarted(tool),
+                              command: runner
+                                  ? {
+                                        commands: runner,
+                                        event: () => this.executing.get(agent.id),
+                                        blocked: (event) => this.store.turnBlocked(agent.id, event),
+                                    }
+                                  : undefined,
                           }
                         : undefined,
                     undefined,
@@ -446,6 +487,12 @@ export class AgentManager {
                 },
             );
             await bot.start();
+            // Commands left open by a previous process: their answers may settle blocked turns, then drain.
+            if (runner)
+                void runner.recover().then(
+                    () => this.drain(agent, bot),
+                    () => undefined,
+                );
             // The classifications captured before the device started, each confirmed again by its receipt.
             statuses?.reconcile();
             if (!machine || this.store.machineProvisioned(agent.id)) this.store.status(agent.id, "ready");
@@ -624,12 +671,13 @@ export class AgentManager {
                     try {
                         answer = await conversation.reply(message.event_id, message.body);
                     } catch (error) {
-                        if (
+                        if (this.store.turnBlocked(agent.id, message.event_id)) answer = blockedTurnAnswer;
+                        else if (
                             !(error instanceof Error) ||
                             !["model_turn_failed", "model_answer_empty"].includes(error.message)
                         )
                             throw error;
-                        answer = failedAnswer;
+                        else answer = failedAnswer;
                     } finally {
                         // Typing stops before the answer is encrypted and sent, without waiting for the request.
                         endTyping();
@@ -638,6 +686,8 @@ export class AgentManager {
                         endActivity?.();
                         this.executing.delete(agent.id);
                     }
+                    // A command of this turn ended uncertain: the fixed notice replaces whatever the model wrote.
+                    if (this.store.turnBlocked(agent.id, message.event_id)) answer = blockedTurnAnswer;
                     this.store.answer(message.event_id, answer);
                 }
                 if (this.closing) break;
@@ -705,6 +755,7 @@ export class AgentManager {
     public async close(): Promise<void> {
         this.closing = true;
         clearInterval(this.retry);
+        clearInterval(this.commandRetry);
         for (const work of this.running.values()) {
             const bot = await work.catch(() => undefined);
             bot?.stop();

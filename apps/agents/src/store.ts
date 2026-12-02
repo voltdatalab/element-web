@@ -55,6 +55,19 @@ export interface TurnStatusRow {
     attempted_at: number | null;
 }
 
+/** One `run_command` as the service recorded it; `result_json` holds metadata, never output. */
+export interface MachineCommand {
+    call_id: string;
+    agent_id: string;
+    event_id: string;
+    pi_call_id: string;
+    state: "reserved" | "completed" | "timed_out" | "not_started" | "uncertain";
+    release_state: "pending" | "done" | null;
+    deadline: number;
+    result_json: string | null;
+    created: number;
+}
+
 /** Durable agent registration and admission queue, owned by one service process. */
 export class AgentStore {
     public readonly database: DatabaseSync;
@@ -145,6 +158,16 @@ export class AgentStore {
                 agent_id TEXT NOT NULL, event_id TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('turn','approval')),
                 status_event_id TEXT NOT NULL, seq INTEGER NOT NULL DEFAULT 0,
                 state TEXT NOT NULL DEFAULT 'working' CHECK(state IN ('working','final')), PRIMARY KEY(agent_id,event_id)
+            );
+            CREATE TABLE IF NOT EXISTS machine_commands (
+                call_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, event_id TEXT NOT NULL, pi_call_id TEXT NOT NULL,
+                state TEXT NOT NULL CHECK(state IN ('reserved','completed','timed_out','not_started','uncertain')),
+                release_state TEXT CHECK(release_state IN ('pending','done')), deadline INTEGER NOT NULL,
+                result_json TEXT, created INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS turn_blocks (
+                agent_id TEXT NOT NULL, event_id TEXT NOT NULL, call_id TEXT NOT NULL, at INTEGER NOT NULL,
+                PRIMARY KEY(agent_id,event_id)
             );
             CREATE TABLE IF NOT EXISTS owner_notices (
                 agent_id TEXT NOT NULL, event_id TEXT NOT NULL, delegation_id TEXT NOT NULL, kind TEXT NOT NULL,
@@ -1262,6 +1285,108 @@ export class AgentStore {
     }
 
     /** Atomic on its own and inside a caller's transaction, unlike BEGIN. */
+    /**
+     * Reserve one `run_command` before the worker sees it. Refused without a reservation when an earlier command
+     * blocked this turn, or outside an executing DM turn. A known call ID returns its row and never runs again.
+     */
+    public reserveCommand(
+        agentId: string,
+        eventId: string,
+        piCallId: string,
+        callId: string,
+        deadline: number,
+        created = Date.now(),
+    ): { kind: "blocked" | "outside_dm" | "reserved" } | { kind: "existing"; row: MachineCommand } {
+        return this.transaction(() => {
+            if (this.turnBlocked(agentId, eventId)) return { kind: "blocked" as const };
+            const row = this.command(callId);
+            if (row) return { kind: "existing" as const, row };
+            if (
+                !this.database
+                    .prepare(
+                        "SELECT 1 FROM messages WHERE agent_id=? AND event_id=? AND delivered=-2 AND answer IS NULL",
+                    )
+                    .get(agentId, eventId)
+            )
+                return { kind: "outside_dm" as const };
+            this.database
+                .prepare(
+                    "INSERT INTO machine_commands (call_id,agent_id,event_id,pi_call_id,state,deadline,created) VALUES (?,?,?,?,'reserved',?,?)",
+                )
+                .run(callId, agentId, eventId, piCallId, deadline, created);
+            return { kind: "reserved" as const };
+        });
+    }
+
+    public command(callId: string): MachineCommand | undefined {
+        return this.database.prepare("SELECT * FROM machine_commands WHERE call_id=?").get(callId) as
+            | MachineCommand
+            | undefined;
+    }
+
+    /** A conclusive result (metadata only): the output itself is never stored. */
+    public commandRecorded(callId: string, state: "completed" | "timed_out" | "not_started", result: object): boolean {
+        return (
+            this.database
+                .prepare("UPDATE machine_commands SET state=?,result_json=? WHERE call_id=? AND state='reserved'")
+                .run(state, JSON.stringify(result), callId).changes === 1
+        );
+    }
+
+    /**
+     * Uncertainty, the pending release and the turn block in one transaction. With `settle`, a turn no longer running
+     * in this process gets the fixed answer at once, in the same transaction.
+     */
+    public commandUncertain(callId: string, answer: string, settle: boolean): boolean {
+        return this.transaction(() => {
+            const row = this.command(callId);
+            if (
+                !row ||
+                this.database
+                    .prepare(
+                        "UPDATE machine_commands SET state='uncertain',release_state='pending' WHERE call_id=? AND state='reserved'",
+                    )
+                    .run(callId).changes !== 1
+            )
+                return false;
+            this.database
+                .prepare("INSERT OR IGNORE INTO turn_blocks (agent_id,event_id,call_id,at) VALUES (?,?,?,?)")
+                .run(row.agent_id, row.event_id, callId, Date.now());
+            if (settle)
+                this.database
+                    .prepare(
+                        "UPDATE messages SET answer=?,delivered=0 WHERE agent_id=? AND event_id=? AND delivered=-2 AND answer IS NULL",
+                    )
+                    .run(answer, row.agent_id, row.event_id);
+            return true;
+        });
+    }
+
+    public releaseDone(callId: string): void {
+        this.database
+            .prepare("UPDATE machine_commands SET release_state='done' WHERE call_id=? AND release_state='pending'")
+            .run(callId);
+    }
+
+    /** Reserved commands without a terminal state, for reconciliation. */
+    public openCommands(agentId: string): MachineCommand[] {
+        return this.database
+            .prepare("SELECT * FROM machine_commands WHERE agent_id=? AND state='reserved' ORDER BY created")
+            .all(agentId) as unknown as MachineCommand[];
+    }
+
+    public pendingReleases(agentId: string): MachineCommand[] {
+        return this.database
+            .prepare("SELECT * FROM machine_commands WHERE agent_id=? AND release_state='pending' ORDER BY created")
+            .all(agentId) as unknown as MachineCommand[];
+    }
+
+    public turnBlocked(agentId: string, eventId: string): boolean {
+        return !!this.database
+            .prepare("SELECT 1 FROM turn_blocks WHERE agent_id=? AND event_id=?")
+            .get(agentId, eventId);
+    }
+
     private savepoint<T>(work: () => T): T {
         this.database.exec("SAVEPOINT claim");
         try {

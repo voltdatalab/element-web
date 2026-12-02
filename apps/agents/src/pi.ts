@@ -16,7 +16,7 @@ import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-code
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import { AssistantEntry, createRegistry, Harness, type Registry } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import { createMachineTools } from "./machineTools.ts";
+import { createMachineTools, type CommandBinding } from "./machineTools.ts";
 import { createDelegationExtension, delegationInstructions, type DelegationBinding } from "./delegation.ts";
 import type { ResolvedFactory } from "./factoryTypes.ts";
 import type { FirecrackerMachine } from "./FirecrackerMachine.ts";
@@ -347,6 +347,8 @@ export class PiConversation {
             record: (callId: string, file: MachineArtifact) => void;
             /** A machine tool started, for the DM activity status. */
             started?: (tool: string) => void;
+            /** `run_command`, only for an agent whose switch is on. */
+            command?: CommandBinding;
         },
         authorize?: () => Promise<void>,
         installation = createInstallationModels,
@@ -364,10 +366,15 @@ export class PiConversation {
         if (usage) for (const installed of models.getProviders()) usage.observe(models, installed.id);
         if (workspace)
             registry.install(
-                createMachineTools(workspace.machine, workspace.record, (task, callId, tool) => {
-                    usage?.invoked(task, callId);
-                    workspace.started?.(tool);
-                }),
+                createMachineTools(
+                    workspace.machine,
+                    workspace.record,
+                    (task, callId, tool) => {
+                        usage?.invoked(task, callId);
+                        workspace.started?.(tool);
+                    },
+                    workspace.command,
+                ),
             );
         if (delegation)
             registry.install(
