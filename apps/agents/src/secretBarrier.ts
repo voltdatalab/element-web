@@ -55,26 +55,31 @@ export const secretLabels: Readonly<Record<SecretKind, string>> = {
 };
 
 /**
- * One format. The `v` group is the random part that the entropy check reads. Every pattern is linear in its input:
+ * One format. The `v` group is the random part that the entropy check reads. Delimiters follow each token's own
+ * alphabet, not `\b`: a token may end in `-` or `_`, and may follow `_`. Every pattern is linear in its input:
  * quantifiers before a fixed suffix are bounded or stop at a character class the suffix cannot contain.
  */
 const patterns: readonly { kind: SecretKind; regex: RegExp; entropy: boolean }[] = [
     { kind: "private_key", regex: /-----BEGIN [A-Z ]{0,40}PRIVATE KEY(?: BLOCK)?-----/g, entropy: false },
-    { kind: "aws", regex: /\b(?:AKIA|ASIA)(?<v>[0-9A-Z]{16})\b/g, entropy: true },
-    { kind: "github", regex: /\bgh[pousr]_(?<v>[A-Za-z0-9]{36,})\b/g, entropy: true },
-    { kind: "github", regex: /\bgithub_pat_(?<v>[A-Za-z0-9_]{50,})\b/g, entropy: true },
-    { kind: "gitlab", regex: /\bglpat-(?<v>[A-Za-z0-9_-]{20,})/g, entropy: true },
-    { kind: "anthropic", regex: /\bsk-ant-(?:api|oat|admin)[0-9]{2}-(?<v>[A-Za-z0-9_-]{20,})/g, entropy: true },
-    { kind: "openai", regex: /\bsk-(?!ant-)(?:proj-|svcacct-)?(?<v>[A-Za-z0-9_-]{32,})/g, entropy: true },
-    { kind: "google", regex: /\bAIza(?<v>[0-9A-Za-z_-]{35})\b/g, entropy: true },
-    { kind: "google", regex: /\bya29\.(?<v>[0-9A-Za-z_-]{20,})/g, entropy: true },
-    { kind: "slack", regex: /\bxox[abposr]-(?<v>[0-9A-Za-z-]{10,})/g, entropy: true },
-    { kind: "stripe", regex: /\b(?:sk|rk)_live_(?<v>[0-9A-Za-z]{20,})/g, entropy: true },
-    { kind: "matrix", regex: /\bsyt_(?<v>[A-Za-z0-9]+_[A-Za-z0-9]+_[A-Za-z0-9]+)\b/g, entropy: true },
-    { kind: "telegram", regex: /\b[0-9]{8,10}:AA(?<v>[0-9A-Za-z_-]{33})\b/g, entropy: true },
-    { kind: "npm", regex: /\bnpm_(?<v>[A-Za-z0-9]{36})\b/g, entropy: true },
-    { kind: "pypi", regex: /\bpypi-AgE(?<v>[A-Za-z0-9_-]{50,})/g, entropy: true },
-    { kind: "digitalocean", regex: /\bdo[pro]_v1_(?<v>[a-f0-9]{64})\b/g, entropy: true },
+    { kind: "aws", regex: /(?<![A-Za-z0-9])(?:AKIA|ASIA)(?<v>[0-9A-Z]{16})(?![0-9A-Z])/g, entropy: true },
+    { kind: "github", regex: /(?<![A-Za-z0-9])gh[pousr]_(?<v>[A-Za-z0-9]{36,})/g, entropy: true },
+    { kind: "github", regex: /(?<![A-Za-z0-9])github_pat_(?<v>[A-Za-z0-9_]{50,})/g, entropy: true },
+    { kind: "gitlab", regex: /(?<![A-Za-z0-9])glpat-(?<v>[A-Za-z0-9_-]{20,})/g, entropy: true },
+    {
+        kind: "anthropic",
+        regex: /(?<![A-Za-z0-9])sk-ant-(?:api|oat|admin)[0-9]{2}-(?<v>[A-Za-z0-9_-]{20,})/g,
+        entropy: true,
+    },
+    { kind: "openai", regex: /(?<![A-Za-z0-9])sk-(?!ant-)(?:proj-|svcacct-)?(?<v>[A-Za-z0-9_-]{32,})/g, entropy: true },
+    { kind: "google", regex: /(?<![A-Za-z0-9])AIza(?<v>[0-9A-Za-z_-]{35})(?![0-9A-Za-z_-])/g, entropy: true },
+    { kind: "google", regex: /(?<![A-Za-z0-9])ya29\.(?<v>[0-9A-Za-z_-]{20,})/g, entropy: true },
+    { kind: "slack", regex: /(?<![A-Za-z0-9])xox[abposr]-(?<v>[0-9A-Za-z-]{10,})/g, entropy: true },
+    { kind: "stripe", regex: /(?<![A-Za-z0-9])(?:sk|rk)_live_(?<v>[0-9A-Za-z]{20,})/g, entropy: true },
+    { kind: "matrix", regex: /(?<![A-Za-z0-9])syt_(?<v>[A-Za-z0-9]+_[A-Za-z0-9]+_[A-Za-z0-9]+)/g, entropy: true },
+    { kind: "telegram", regex: /(?<![0-9])[0-9]{8,10}:AA(?<v>[0-9A-Za-z_-]{33})(?![0-9A-Za-z_-])/g, entropy: true },
+    { kind: "npm", regex: /(?<![A-Za-z0-9])npm_(?<v>[A-Za-z0-9]{36})(?![A-Za-z0-9])/g, entropy: true },
+    { kind: "pypi", regex: /(?<![A-Za-z0-9])pypi-AgE(?<v>[A-Za-z0-9_-]{50,})/g, entropy: true },
+    { kind: "digitalocean", regex: /(?<![A-Za-z0-9])do[pro]_v1_(?<v>[a-f0-9]{64})(?![a-f0-9])/g, entropy: true },
 ];
 
 /** Public documentation values that never block. */
@@ -107,10 +112,24 @@ function passwordMarker(password: string): boolean {
     );
 }
 
-/** `scheme://user:password@` with a password of any length. Linear: each part stops at a delimiter it cannot cross. */
+const schemeChar = /[A-Za-z0-9+.-]/u;
+
+/**
+ * `scheme://user:password@` with a scheme of any length and a password of any length. A scan from each `://`: the
+ * scheme run is read backwards and the credentials forwards with a sticky expression; both stop at a character that
+ * a neighbouring `://` contains, so the whole text is read a bounded number of times.
+ */
 function urlPassword(text: string): boolean {
-    const regex = /\b[a-z][a-z0-9+.-]{0,31}:\/\/[^\s/:@]+:([^\s/@]+)@/giu;
-    for (const match of text.matchAll(regex)) if (!passwordMarker(match[1])) return true;
+    const credentials = /[^\s/:@]+:([^\s/@]+)@/uy;
+    for (let at = text.indexOf("://"); at >= 0; at = text.indexOf("://", at + 3)) {
+        let start = at;
+        while (start > 0 && schemeChar.test(text[start - 1])) start--;
+        // A scheme starts with a letter; any letter in the run can start it.
+        if (!/[A-Za-z]/u.test(text.slice(start, at))) continue;
+        credentials.lastIndex = at + 3;
+        const match = credentials.exec(text);
+        if (match && !passwordMarker(match[1])) return true;
+    }
     return false;
 }
 

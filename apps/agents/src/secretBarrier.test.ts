@@ -86,6 +86,49 @@ void test("secret barrier: each format blocks; documentation examples and placeh
     assert.deepEqual(detectSecrets({ body: `${github} e postgres://a:b@c` })?.kinds, ["github", "url_password"]);
 });
 
+void test("secret barrier: delimiters follow each token's alphabet, and a URL scheme may be any length", () => {
+    // Tokens whose alphabet has `-` or `_` may end with them, at the end of the message or before a space.
+    const ending: [SecretKind, string, string][] = [
+        ["google", join("AI", "za", mixed(34)), "-_"],
+        ["google", join("ya", "29.", mixed(29)), "-_"],
+        ["telegram", join("123456789", ":AA", mixed(32)), "-_"],
+        ["gitlab", join("glpat", "-", mixed(19)), "-_"],
+        ["anthropic", join("sk-", "ant-api03-", mixed(39)), "-_"],
+        ["openai", join("sk-", "proj-", mixed(39)), "-_"],
+        ["pypi", join("py", "pi-AgE", mixed(59)), "-_"],
+        ["slack", join("xo", "xb-", mixed(19)), "-"],
+        ["github", join("github", "_pat_", mixed(59)), "_"],
+    ];
+    for (const [kind, prefix, last] of ending)
+        for (const end of last)
+            for (const text of [`${prefix}${end}`, `chave ${prefix}${end} aqui`, `chave ${prefix}${end}`])
+                assert.deepEqual(secretKinds(text), [kind], text);
+    // Alphanumeric tokens next to `_`, which `\b` treated as part of the word.
+    const glued: [SecretKind, string][] = [
+        ["aws", join("AK", "IA", "Q3RT7YB2KX9MWPLZ")],
+        ["github", github],
+        ["npm", join("np", "m_", mixed(36))],
+        ["stripe", join("sk", "_live_", mixed(24))],
+        ["matrix", join("sy", "t_", "dXNlcm5hbWU", "_", mixed(20), "_", "1a2B3c")],
+        ["digitalocean", join("do", "p_v1_", "0123456789abcdef".repeat(4))],
+    ];
+    for (const [kind, value] of glued)
+        for (const text of [`KEY_${value}`, `${value}_`, `x_${value}_y`])
+            assert.deepEqual(secretKinds(text), [kind], text);
+    // A token followed by more of its own alphabet is not that token.
+    assert.deepEqual(secretKinds(join("AI", "za", mixed(36))), []);
+    assert.deepEqual(secretKinds(join("12345678901", ":AA", mixed(33))), []);
+    // URL schemes of any length, linear on adversarial input.
+    for (const scheme of ["a".repeat(33), "x".repeat(200), "git+ssh", "s3"])
+        assert.deepEqual(secretKinds(`veja ${scheme}://admin:k@host/`), ["url_password"], scheme);
+    assert.deepEqual(secretKinds("1234://admin:k@host/"), []);
+    for (const text of ["a".repeat(79_990) + "://u:", "a://".repeat(20_000), "a:/".repeat(26_000) + "/x:y"]) {
+        const start = performance.now();
+        secretKinds(text);
+        assert.ok(performance.now() - start < 10, text.slice(0, 10));
+    }
+});
+
 void test("secret barrier: 80,000 adversarial characters are inspected in under 10 ms", () => {
     const quarter = 20_000;
     const inputs = [
