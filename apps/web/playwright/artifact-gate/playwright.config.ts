@@ -41,8 +41,8 @@ export default defineConfig({
                         // Desktop Firefox isolates sites in processes of their own; Playwright's build does not
                         // by default.
                         "fission.autostart": true,
-                        // Firefox's own default; Playwright turns speculative connections (preconnect) off.
-                        "network.http.speculative-parallel-limit": 6,
+                        // Firefox's own default (157); Playwright turns speculative connections (preconnect) off.
+                        "network.http.speculative-parallel-limit": 20,
                         // Off by default in Firefox. On here, so that `<a ping>` is a channel the gate can see:
                         // the protected run then has to hold with pings on, which is stricter.
                         "browser.send_pings": true,
