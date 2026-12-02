@@ -148,6 +148,13 @@
         "pseudonymous_usage_data": "Help us identify issues and improve %(analyticsOwner)s by sharing anonymous usage data. To understand how people use multiple devices, we'll generate a random identifier, shared by your devices.",
         "shared_data_heading": "Any of the following data may be shared:"
     },
+    "artifact_viewer": {
+        "download_confirm_button": "Download anyway",
+        "download_confirm_description": "This file is code written by the agent. Opening it outside Element runs it without protection, with access to the network.",
+        "download_confirm_title": "Download the agent's code?",
+        "open": "Open artifact",
+        "title": "Artifact"
+    },
     "auth": {
         "3pid_in_use": "That e-mail address or phone number is already in use.",
         "account_clash": "Your new account (%(newAccountId)s) is registered, but you're already logged into a different account (%(loggedInUserId)s).",

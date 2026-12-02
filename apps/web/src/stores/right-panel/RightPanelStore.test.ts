@@ -196,6 +196,20 @@ describe("RightPanelStore", () => {
 
                 expect(store.roomPhaseHistory).toEqual([]);
             });
+
+            it("keeps the card while only the agent artifacts lab is on", async () => {
+                await setDocumentPreviewsLab(false);
+                await SettingsStore.setValue("feature_agent_artifacts", null, SettingLevel.DEVICE, true);
+                try {
+                    await viewRoom("!1:example.org");
+
+                    store.setCard(documentCard, true, "!1:example.org");
+
+                    expect(store.currentCardForRoom("!1:example.org").phase).toEqual(RightPanelPhases.DocumentViewer);
+                } finally {
+                    await SettingsStore.setValue("feature_agent_artifacts", null, SettingLevel.DEVICE, null);
+                }
+            });
         });
         it("history is generated for certain phases", async () => {
             await viewRoom("!1:example.org");

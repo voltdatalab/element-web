@@ -48,7 +48,7 @@ export function DocumentViewerCard({ mxEvent, onClose }: Props): JSX.Element {
         <BaseCard onClose={onClose} header={media.name ?? _t("document_viewer|title")} withoutScrollContainer>
             <ErrorBoundary>
                 <Suspense fallback={<Spinner />}>
-                    <Viewer media={media} />
+                    <Viewer media={media} mxEvent={mxEvent} />
                 </Suspense>
             </ErrorBoundary>
         </BaseCard>

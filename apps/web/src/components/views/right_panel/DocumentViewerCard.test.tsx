@@ -8,13 +8,15 @@ Please see LICENSE in the repository root for full details.
 // @vitest-environment happy-dom
 
 import React from "react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { render, screen } from "test-utils-rtl";
 import userEvent from "@testing-library/user-event";
 import { EventType, type MatrixClient, MatrixEvent, MsgType, Room } from "matrix-js-sdk/src/matrix";
 
 import { DocumentViewerCard } from "./DocumentViewerCard";
 import { clientAndSDKContextRenderOptions, stubClient, TestSDKContext } from "../../../test/test-utils";
+import SettingsStore from "../../../settings/SettingsStore";
+import { SettingLevel } from "../../../settings/SettingLevel";
 
 function mkFileEvent(): MatrixEvent {
     return new MatrixEvent({
@@ -35,10 +37,27 @@ describe("DocumentViewerCard", () => {
     let client: MatrixClient;
     let sdkContext: TestSDKContext;
 
-    beforeEach(() => {
+    beforeEach(async () => {
         client = stubClient();
         sdkContext = new TestSDKContext();
         sdkContext._client = client;
+        // The viewers sit behind labs, and the card only opens what an enabled one can show.
+        await SettingsStore.setValue("feature_pdf_viewer", null, SettingLevel.DEVICE, true);
+    });
+
+    afterEach(async () => {
+        await SettingsStore.setValue("feature_pdf_viewer", null, SettingLevel.DEVICE, null);
+    });
+
+    it("shows an error when the event's viewer is behind a lab that is off", async () => {
+        await SettingsStore.setValue("feature_pdf_viewer", null, SettingLevel.DEVICE, false);
+
+        render(
+            <DocumentViewerCard mxEvent={mkFileEvent()} onClose={vi.fn()} />,
+            clientAndSDKContextRenderOptions(client, sdkContext),
+        );
+
+        expect(screen.getByRole("alert")).toHaveTextContent("Unable to load this file.");
     });
 
     it("names the card after the file and mounts its viewer", async () => {

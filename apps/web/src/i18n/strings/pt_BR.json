@@ -3922,5 +3922,12 @@
         "description": "Descrição (opcional)",
         "preparing": "Preparando seu agente…",
         "retry_error": "Não foi possível abrir a conversa. Tente novamente para continuar criando o mesmo agente."
+    },
+    "artifact_viewer": {
+        "open": "Abrir artefato",
+        "title": "Artefato",
+        "download_confirm_title": "Baixar o código do agente?",
+        "download_confirm_description": "Este arquivo é código escrito pelo agente. Abri-lo fora do Element o executa sem proteção e com acesso à rede.",
+        "download_confirm_button": "Baixar mesmo assim"
     }
 }

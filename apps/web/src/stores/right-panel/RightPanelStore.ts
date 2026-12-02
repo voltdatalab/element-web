@@ -388,9 +388,15 @@ export default class RightPanelStore extends ReadyWatchingStore {
                 }
                 return !!card.state?.widgetId;
             case RightPanelPhases.DocumentViewer:
-                // Also drop a card stored before the lab was turned off, so disabling it closes any
-                // viewer that was left open rather than restoring it on the next load.
-                if (!SettingsStore.getValue("feature_pdf_viewer")) return false;
+                // Also drop a card stored before the labs were turned off, so disabling them closes any
+                // viewer that was left open rather than restoring it on the next load. With one lab still on,
+                // the card itself refuses an event whose viewer is off.
+                if (
+                    !SettingsStore.getValue("feature_pdf_viewer") &&
+                    !SettingsStore.getValue("feature_agent_artifacts")
+                ) {
+                    return false;
+                }
                 if (!card.state?.documentViewerEvent) {
                     logger.warn("removed card from right panel because of missing documentViewerEvent in card state");
                 }
