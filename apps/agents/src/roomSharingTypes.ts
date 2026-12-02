@@ -37,8 +37,12 @@ export interface RoomControl {
     event_id: string;
     room_id: string;
     revision: number;
-    /** `secret`: blocked by the secret barrier, stored with no room and its reply already written. */
-    kind: "share" | "revoke" | "help" | "secret";
+    /**
+     * `secret`: blocked by the secret barrier, stored with no room and its reply already written. `memory`: an owner
+     * memory command with its fixed reply; `memory_list`: a listing, whose stored reply is a fixed placeholder and whose
+     * text is built at send time.
+     */
+    kind: "share" | "revoke" | "help" | "secret" | "memory" | "memory_list";
     reply: string | null;
     delivered: number;
 }

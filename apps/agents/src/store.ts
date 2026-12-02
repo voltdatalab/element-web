@@ -8,6 +8,7 @@ Please see LICENSE in the repository root for full details.
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
 import type { MachineArtifact } from "./MachineArtifact.ts";
+import { memorySchema } from "./memory.ts";
 import { blockedBody, commandWarning, dmWarning, roomWarning, secretKinds, type SecretKind } from "./secretBarrier.ts";
 import type { StatusReceipt } from "./TurnStatus.ts";
 import type { RoomGrant, RoomTurn, RoomControl } from "./roomSharingTypes.ts";
@@ -177,6 +178,8 @@ export class AgentStore {
             for (const [name, type] of turnStatusColumns)
                 if (!present.has(name)) this.database.exec(`ALTER TABLE turn_status ADD COLUMN ${name} ${type}`);
         });
+        // Additive: the previous binary never reads the memory tables.
+        this.database.exec(memorySchema);
         // Legacy delivered=0 means eligible. Negative receipts are deliberately invisible to old queues:
         // -1 superseded control, -2 execution started without an API result, -3 external delivery reserved, -4 legacy execution without a fence.
         // The old service calls status(preparing) before opening Pi, including on recovery.
