@@ -97,10 +97,14 @@ function fixture(t: TestContext, options: { grantC?: boolean } = {}) {
     const db = store.database;
     const one = <T>(sql: string, ...args: (string | number)[]) => db.prepare(sql).get(...args) as T;
     const chronicle = () =>
-        one<{ agent_id: string; term: number; current_epoch: number; resume_epoch: number | null; last_kind: string }>(
-            "SELECT * FROM room_chronicle WHERE room_id=?",
-            ROOM,
-        );
+        one<{
+            agent_id: string;
+            term: number;
+            current_epoch: number;
+            resume_epoch: number | null;
+            last_kind: string;
+            since_token: string | null;
+        }>("SELECT * FROM room_chronicle WHERE room_id=?", ROOM);
     const epochKind = (epoch: number) =>
         one<{ kind: string }>("SELECT kind FROM room_epochs WHERE room_id=? AND epoch_seq=?", ROOM, epoch).kind;
     const position = (id: string) =>
@@ -661,6 +665,52 @@ void test("ledger P2: per-decision counts use the epoch index, not the room's hi
             .join(" "),
         /room_turn_window_at/u,
     );
+});
+
+void test("ledger report: positions made during a pause count under its cause, also in a replayed resume", (t) => {
+    const f = fixture(t, { grantC: true });
+    for (const agent of [f.A, f.B, f.C]) f.ledger.completed(agent.id);
+    // A's claim opens a `troca` pause; a continuous batch keeps it (no person yet).
+    f.sync(f.A, []);
+    f.sync(f.B, [f.ev("$late", botOf(f.C))]);
+    f.clock.mono += 65_000;
+    f.ledger.completed(f.A.id);
+    f.sync(f.A, [f.ev("$late", botOf(f.C))]);
+    assert.equal(f.counter("latency_le_600s:troca"), 1);
+    assert.equal(f.counter("latency_le_600s:normal"), 0);
+    // A is revoked; B claims (`troca`), and the replay of that batch keeps the cause.
+    f.store.roomControl(f.A.id, "$revoke-a", ROOM, "revoke");
+    f.ledger.completed(f.B.id);
+    f.ledger.completed(f.C.id);
+    const claim = f.sync(f.B, []);
+    f.sync(f.C, [f.ev("$replayed", botOf(f.C))]);
+    f.sync(f.B, [f.ev("$replayed", botOf(f.C))], { prev: claim.prev });
+    assert.equal(f.counter("resumes_replayed"), 1);
+    assert.equal(f.counter("latency_le_5s:troca"), 1);
+    assert.equal(f.counter("latency_le_5s:retomada"), 0);
+    assert.deepEqual(ledgerReport(f.dir, f.clock.wall + 1_000).contexts.normal.latency, {});
+});
+
+void test("ledger P2: agents-off wins over a null-cursor replay; the forced resume's replay reuses the new pause", async (t) => {
+    const f = fixture(t);
+    chronicled(f);
+    f.clock.mono += 91_000;
+    f.ledger.completed(f.B.id);
+    f.sync(f.B, [], { prev: null });
+    const old = f.chronicle().current_epoch;
+    // The null-cursor resume is still B's last batch when the service stops for agents-off.
+    assert.deepEqual([f.chronicle().last_kind, f.chronicle().since_token], ["retomada", null]);
+    assert.deepEqual(await agentsOff(f.dir), { dropped: 0, refused: 0 });
+    f.restart();
+    f.sync(f.B, [], { prev: null });
+    const forced = f.chronicle().current_epoch;
+    assert.ok(forced > old);
+    assert.equal(f.epochKind(forced), "pausa");
+    assert.equal(f.counter("resumes_forced"), 1);
+    // The forced batch replayed (cursor still null): the new pause again, no third one.
+    f.sync(f.B, [f.ev("$c", botOf(f.C))], { prev: null });
+    assert.equal(f.chronicle().current_epoch, forced);
+    assert.equal(f.counter("resumes_replayed"), 1);
 });
 
 /** A real client, so `processSync` runs through both of its paths; decryption is simulated by the emitter. */

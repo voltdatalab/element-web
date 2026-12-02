@@ -327,19 +327,19 @@ export class RoomLedger {
                 kind = "retomada";
                 cause = "troca";
                 this.count("terms_new");
+            } else if (row!.resume_required) {
+                // agents-off wins over replay detection: its pause is a new one, whatever the cursor says.
+                kind = "retomada";
+                this.count("resumes_forced");
             } else if (row!.last_kind === "retomada" && previous === row!.since_token) {
                 // The same resume batch again, even when the SDK reset its cursor (both previous tokens null).
                 kind = "replay";
-            } else if (row!.resume_required) {
-                kind = "retomada";
-                this.count("resumes_forced");
             } else if (previous !== null && (previous === row!.next_token || previous === row!.since_token))
                 kind = "normal";
             else {
                 kind = "retomada";
                 this.count("resumes_gap");
             }
-            const context: LedgerContext = kind === "normal" ? "normal" : cause;
             let current = row?.current_epoch ?? 0;
             let resumeEpoch = row?.resume_epoch ?? null;
             if (kind === "retomada") {
@@ -388,7 +388,9 @@ export class RoomLedger {
                     opens ? 1 : 0,
                     gone ? 1 : 0,
                 );
-                this.positioned(grant.room_id, event.event_id, now, context);
+                // Classified by the epoch in effect at this point of the batch: a continuous batch during a pause
+                // keeps that pause's cause, and a replayed resume batch keeps the cause it had.
+                this.positioned(grant.room_id, event.event_id, now, this.epochContext(grant.room_id, current));
             }
             for (const target of redacted) {
                 const marked = this.sql("UPDATE room_ledger SET redacted=1 WHERE room_id=? AND event_id=?").run(
@@ -604,11 +606,16 @@ export class RoomLedger {
     private contextOf(roomId: string): LedgerContext {
         const chronicle = this.chronicle(roomId);
         if (!chronicle || !this.valid(chronicle, this.monotonic())) return "troca";
-        const epoch = this.sql("SELECT kind,cause FROM room_epochs WHERE room_id=? AND epoch_seq=?").get(
+        return this.epochContext(roomId, chronicle.current_epoch);
+    }
+
+    /** A pause carries its cause; a person epoch is normal traffic. */
+    private epochContext(roomId: string, epoch: number): LedgerContext {
+        const row = this.sql("SELECT kind,cause FROM room_epochs WHERE room_id=? AND epoch_seq=?").get(
             roomId,
-            chronicle.current_epoch,
+            epoch,
         ) as { kind: string; cause: "troca" | "retomada" | null } | undefined;
-        return epoch?.kind === "pausa" ? (epoch.cause ?? "retomada") : "normal";
+        return row?.kind === "pausa" ? (row.cause ?? "retomada") : "normal";
     }
 
     private windowFull(roomId: string): boolean {
