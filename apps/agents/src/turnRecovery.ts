@@ -273,6 +273,14 @@ function matrixFile(folder: string, agentId: unknown): string {
     return file;
 }
 
+/**
+ * The files these commands write must stay readable by the service user: never run them as root (a root-owned 0600
+ * matrix.json would stop an earlier binary running as `node` with EACCES).
+ */
+function refuseRoot(): void {
+    if (process.getuid?.() === 0) throw new Error("sync_handoff_requires_service_user");
+}
+
 function savedCursors(db: DatabaseSync): { agent_id: unknown; token: unknown }[] {
     if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='matrix_sync'").get()) return [];
     return db.prepare("SELECT agent_id,token FROM matrix_sync").all() as { agent_id: unknown; token: unknown }[];
@@ -289,6 +297,7 @@ const handoffSchema = `CREATE TABLE IF NOT EXISTS sync_handoff (
  * handoff. Offline, under the service's lock, never as root. Returns how many were exported.
  */
 export async function syncExport(folder: string): Promise<number> {
+    refuseRoot();
     return offline(folder, (db) => {
         db.exec(handoffSchema);
         const exportId = randomUUID();
@@ -380,6 +389,7 @@ export function importHandoffs(folder: string, db: DatabaseSync): SyncImport | u
  * Repeating it after the handoffs are closed changes nothing. Offline, under the service's lock, never as root.
  */
 export async function syncImport(folder: string): Promise<SyncImport> {
+    refuseRoot();
     return offline(folder, (db) => {
         const result = importHandoffs(folder, db);
         if (!result) throw new Error("sync_import_without_export");

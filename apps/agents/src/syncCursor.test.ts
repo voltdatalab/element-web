@@ -278,3 +278,12 @@ void test("sync-import uses the handoff, not the clock: an advance with an older
     for (const item of [advanced, behind, idle])
         assert.deepEqual(await syncImport(item.dir), { imported: 0, kept: 0, discontinuous: 0, unreadable: 0 });
 });
+
+void test("sync-export and sync-import refuse to run as root, so matrix.json never becomes root-owned", async (t) => {
+    const { dir, agentId, json } = saved(t, "c1", "c0");
+    t.mock.method(process as { getuid: () => number }, "getuid", () => 0);
+    await assert.rejects(syncExport(dir), /sync_handoff_requires_service_user/u);
+    await assert.rejects(syncImport(dir), /sync_handoff_requires_service_user/u);
+    assert.equal(readMatrixFile(json)?.syncToken, "c0");
+    assert.equal(cursor(dir, agentId), "c1");
+});
