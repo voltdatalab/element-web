@@ -58,7 +58,9 @@ export function installChildGuard(win: Window & typeof globalThis): void {
     // `<link rel="dns-prefetch">` or `"preconnect"` whatever the policy says, and an artifact needs no `<link>`.
     const BLOCKED_SELECTOR = "iframe, frame, frameset, object, embed, portal, fencedframe, link";
     // Links are inert, for the same reason: an engine may resolve or connect to a link's host before the policy
-    // refuses the navigation. Only in-page targets and script URLs keep their `href`, and `ping` always goes.
+    // refuses the navigation. Only in-page targets and script URLs keep their `href`, and `ping` always goes. An
+    // in-page `#fragment` is written out as `about:srcdoc#fragment`: a frame's `srcdoc` document resolves URLs
+    // against its parent's address, so a bare fragment would navigate away to the target page.
     const LINK_SELECTOR = "a, area";
     const ELEMENT_NODE = 1;
     const nodeType = getter(win.Node.prototype, "nodeType");
@@ -66,13 +68,20 @@ export function installChildGuard(win: Window & typeof globalThis): void {
     const recordTarget = getter(win.MutationRecord.prototype, "target");
     const addedNodes = getter(win.MutationRecord.prototype, "addedNodes");
     const nodeListLength = getter(win.NodeList.prototype, "length");
-    const { matches, querySelectorAll, remove, getAttributeNames, getAttribute, removeAttribute } =
+    const { matches, querySelectorAll, remove, getAttributeNames, getAttribute, removeAttribute, setAttribute } =
         win.Element.prototype;
     const { slice, trim, toLowerCase, lastIndexOf } = win.String.prototype;
+    const IN_PAGE = "about:srcdoc#";
 
-    const isInPage = (value: string): boolean => {
-        const url: string = apply(toLowerCase, apply(trim, value, []), []);
-        return apply(slice, url, [0, 1]) === "#" || apply(slice, url, [0, 11]) === "javascript:";
+    /** What a link may point at: `null` for anywhere outside the page. */
+    const linkTarget = (value: string): string | null => {
+        const trimmed: string = apply(trim, value, []);
+        const url: string = apply(toLowerCase, trimmed, []);
+        if (apply(slice, url, [0, 1]) === "#") return `about:srcdoc${trimmed}`;
+        if (apply(slice, url, [0, IN_PAGE.length]) === IN_PAGE || apply(slice, url, [0, 11]) === "javascript:") {
+            return value;
+        }
+        return null;
     };
 
     // Attribute names come qualified (`xlink:href`), and get and remove take them that way.
@@ -83,8 +92,11 @@ export function installChildGuard(win: Window & typeof globalThis): void {
             const colon: number = apply(lastIndexOf, name, [":"]);
             const localName = apply(slice, name, [colon + 1]);
             const value = apply(getAttribute, link, [name]) ?? "";
-            if (localName === "ping" || (localName === "href" && !isInPage(value))) {
+            const target = localName === "href" ? linkTarget(value) : value;
+            if (localName === "ping" || target === null) {
                 apply(removeAttribute, link, [name]);
+            } else if (target !== value) {
+                apply(setAttribute, link, [name, target]);
             }
         }
     };

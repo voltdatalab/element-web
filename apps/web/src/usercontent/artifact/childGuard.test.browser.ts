@@ -88,7 +88,7 @@ describe("installChildGuard", () => {
         expect(doc.getElementById("out")!.getAttributeNames()).toEqual(["id"]);
         expect(doc.getElementById("svg")!.getAttributeNames()).toEqual(["id"]);
         expect(doc.getElementById("late")!.hasAttribute("href")).toBe(false);
-        expect(doc.getElementById("in")!.getAttributeNames()).toEqual(["id", "href"]);
+        expect(doc.getElementById("in")!.getAttribute("href")).toBe("about:srcdoc#s");
     });
 
     it("keeps working after the artifact replaces the built-ins it used", async () => {

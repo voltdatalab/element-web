@@ -87,9 +87,20 @@ const BASE_SELECTOR = "base";
  */
 const isRefresh = (element: Element): boolean => element.getAttribute("http-equiv")?.trim().toLowerCase() === "refresh";
 
-/** Links are inert; only in-page targets and script URLs keep their `href`. See `childGuard.ts`. */
+/**
+ * Links are inert; only in-page targets and script URLs keep their `href`. A frame's `srcdoc` document resolves
+ * URLs against its parent's address, so a bare `#fragment` would navigate the frame to the target page, which
+ * the policy refuses; it is written out as `about:srcdoc#fragment`, which stays in the page. See `childGuard.ts`.
+ */
 const LINK_SELECTOR = "a, area";
-const IN_PAGE_HREF = /^\s*(#|javascript:)/i;
+const KEPT_HREF = /^\s*(about:srcdoc#|javascript:)/i;
+const FRAGMENT_HREF = /^\s*#/;
+
+/** What a link may point at: `null` for anywhere outside the page. */
+function linkTarget(value: string): string | null {
+    if (FRAGMENT_HREF.test(value)) return `about:srcdoc${value.trim()}`;
+    return KEPT_HREF.test(value) ? value : null;
+}
 
 /** Attributes that make the parser turn a `<template>` into a shadow root. */
 const SHADOW_ROOT_ATTRIBUTES = ["shadowrootmode", "shadowroot", "shadowrootclonable", "shadowrootdelegatesfocus"];
@@ -113,8 +124,12 @@ function disarm(root: ParentNode): void {
     for (const link of Array.from(root.querySelectorAll(LINK_SELECTOR))) {
         for (const name of link.getAttributeNames()) {
             const localName = name.slice(name.lastIndexOf(":") + 1);
-            if (localName === "ping" || (localName === "href" && !IN_PAGE_HREF.test(link.getAttribute(name)!))) {
+            const value = link.getAttribute(name)!;
+            const target = localName === "href" ? linkTarget(value) : value;
+            if (localName === "ping" || target === null) {
                 link.removeAttribute(name);
+            } else if (target !== value) {
+                link.setAttribute(name, target);
             }
         }
     }

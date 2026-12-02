@@ -306,12 +306,27 @@ describe("artifact usercontent", () => {
 
             expect(sanitized.querySelectorAll("link")).toHaveLength(0);
             expect(sanitized.getElementById("out")!.getAttributeNames()).toEqual(["id"]);
-            expect(sanitized.getElementById("in")!.getAttribute("href")).toBe("#secao");
+            expect(sanitized.getElementById("in")!.getAttribute("href")).toBe("about:srcdoc#secao");
             expect(sanitized.getElementById("js")!.getAttribute("href")).toBe("javascript:void(0)");
             expect(sanitized.getElementById("area")!.hasAttribute("href")).toBe(false);
             expect(sanitized.getElementById("svg")!.getAttributeNames()).toEqual(["id"]);
             const template = sanitized.querySelector("template")!;
             expect(template.content.getElementById("tpl")!.hasAttribute("href")).toBe(false);
+        });
+
+        it("keeps in-page links in the page: a bare fragment would resolve against the parent's address", () => {
+            const html =
+                '<a id="a" href="#fim">a</a><a id="b" href=" #Fim ">b</a><a id="c" href="about:srcdoc#fim">c</a>' +
+                '<a id="d" href="about:blank#fim">d</a><svg><a id="e" href="#fim"><text>e</text></a></svg>';
+
+            const sanitized = new DOMParser().parseFromString(sanitizeArtifactHtml(html), "text/html");
+            const href = (id: string): string | null => sanitized.getElementById(id)!.getAttribute("href");
+
+            expect(href("a")).toBe("about:srcdoc#fim");
+            expect(href("b")).toBe("about:srcdoc#Fim");
+            expect(href("c")).toBe("about:srcdoc#fim");
+            expect(href("d")).toBeNull();
+            expect(href("e")).toBe("about:srcdoc#fim");
         });
 
         it("removes <base>", () => {
