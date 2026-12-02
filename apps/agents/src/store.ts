@@ -31,6 +31,14 @@ export interface Agent {
     room_id: string | null;
 }
 
+/** Private keys of an agent's cross-signing identity: unpadded base64 Ed25519 seeds, never logged. */
+export interface CrossSigningSeeds {
+    userId: string;
+    master: string;
+    selfSigning: string;
+    userSigning: string;
+}
+
 /** Durable agent registration and admission queue, owned by one service process. */
 export class AgentStore {
     public readonly database: DatabaseSync;
@@ -53,6 +61,10 @@ export class AgentStore {
                 outcome TEXT, input_tokens INTEGER, output_tokens INTEGER
             ) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS provisioned_machines (agent_id TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS agent_cross_signing (
+                agent_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, master_seed TEXT NOT NULL,
+                self_signing_seed TEXT NOT NULL, user_signing_seed TEXT NOT NULL, created_at INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS artifacts (
                 id TEXT NOT NULL, agent_id TEXT NOT NULL, path TEXT NOT NULL,
                 content TEXT NOT NULL, sha256 TEXT NOT NULL, media_json TEXT,
@@ -273,6 +285,20 @@ export class AgentStore {
 
     public token(id: string, token: string): void {
         this.database.prepare("UPDATE agents SET bot_token = ?, password = '' WHERE id = ?").run(token, id);
+    }
+
+    public crossSigningSeeds(agentId: string): CrossSigningSeeds | undefined {
+        return this.database
+            .prepare(`SELECT user_id AS userId, master_seed AS master, self_signing_seed AS selfSigning,
+                user_signing_seed AS userSigning FROM agent_cross_signing WHERE agent_id=?`)
+            .get(agentId) as unknown as CrossSigningSeeds | undefined;
+    }
+
+    /** Insert only: a stored identity is never overwritten by the service. */
+    public saveCrossSigningSeeds(agentId: string, seeds: CrossSigningSeeds): void {
+        this.database
+            .prepare("INSERT INTO agent_cross_signing VALUES (?,?,?,?,?,?)")
+            .run(agentId, seeds.userId, seeds.master, seeds.selfSigning, seeds.userSigning, Date.now());
     }
 
     /** A device with admitted work can serve its outbox independently of machine provisioning. */

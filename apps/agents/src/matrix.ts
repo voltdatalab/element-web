@@ -24,6 +24,7 @@ import {
     recordedConversationFile,
 } from "./pi.ts";
 import { AgentMatrixClient } from "./AgentMatrixClient.ts";
+import { ensureCrossSigning, homeserverRequest } from "./crossSigning.ts";
 import { tierModel, type ModelTiers } from "./modelTiers.ts";
 import { RoomSharing } from "./RoomSharing.ts";
 import type { SharedMessage } from "./roomSharingTypes.ts";
@@ -61,6 +62,8 @@ export class AgentManager {
     private readonly children = new Map<string, FactoryChildren>();
     private readonly draining = new Map<string, Promise<void>>();
     private readonly notifying = new Map<string, Promise<void>>();
+    private readonly signing = new Set<Promise<unknown>>();
+    private readonly shutdown = new AbortController();
     private closing = false;
 
     private readonly config: AgentConfig;
@@ -386,6 +389,7 @@ export class AgentManager {
                 },
             );
             await bot.start();
+            this.crossSign(agent, botId, bot);
             if (!machine || this.store.machineProvisioned(agent.id)) this.store.status(agent.id, "ready");
             void this.drain(agent, bot);
             return bot;
@@ -397,6 +401,19 @@ export class AgentManager {
             this.conversations.delete(agent.id);
             throw error;
         }
+    }
+
+    /** Sign the started device with the agent's own identity, without delaying or failing the agent. */
+    private crossSign(agent: Agent, userId: string, bot: MatrixClient): void {
+        const work: Promise<unknown> = ensureCrossSigning({
+            agentId: agent.id,
+            userId,
+            deviceId: `CLAWDIA_${agent.id}`,
+            localDevice: { deviceId: bot.crypto?.clientDeviceId, ed25519: bot.crypto?.clientDeviceEd25519 },
+            store: this.store,
+            request: homeserverRequest(this.config.homeserver, agent.bot_token!, this.shutdown.signal),
+        }).finally(() => this.signing.delete(work));
+        this.signing.add(work);
     }
 
     /** Drain control notices even while the originating model turn is blocked. */
@@ -597,6 +614,7 @@ export class AgentManager {
 
     public async close(): Promise<void> {
         this.closing = true;
+        this.shutdown.abort();
         clearInterval(this.retry);
         for (const work of this.running.values()) {
             const bot = await work.catch(() => undefined);
@@ -604,6 +622,6 @@ export class AgentManager {
         }
         await Promise.all([...this.sharing.values()].map((sharing) => sharing.close()));
         await Promise.all([...this.conversations.values()].map((conversation) => conversation.close()));
-        await Promise.all([...this.draining.values(), ...this.notifying.values()]);
+        await Promise.all([...this.draining.values(), ...this.notifying.values(), ...this.signing]);
     }
 }
