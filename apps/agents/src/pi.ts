@@ -18,6 +18,7 @@ import { AssistantEntry, createRegistry, Harness, type Registry } from "@earendi
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { createMachineTools } from "./machineTools.ts";
 import { createDelegationExtension, delegationInstructions, type DelegationBinding } from "./delegation.ts";
+import { createMemoryExtension, type MemoryBinding } from "./memory.ts";
 import type { ResolvedFactory } from "./factoryTypes.ts";
 import type { FirecrackerMachine } from "./FirecrackerMachine.ts";
 import type { MachineArtifact } from "./MachineArtifact.ts";
@@ -353,7 +354,10 @@ export class PiConversation {
         usage?: ConversationUsage,
         delegation?: DelegationBinding,
         childTurns?: number,
+        /** DM only: the active memory's hook and tools. Never for a child or a room. */
+        memory?: MemoryBinding,
     ): Promise<PiConversation> {
+        if (memory && childTurns) throw new Error("memory_in_child");
         await authorize?.();
         const { models, provider } = installation(undefined, !!(delegation || childTurns));
         // Codex needs its own OAuth store (checked by the resolver); Anthropic resolves the proxy or API key from env.
@@ -381,6 +385,16 @@ export class PiConversation {
                     invoked: (task, call) => {
                         usage?.invoked(task, call);
                         delegation.started?.("delegate");
+                    },
+                }),
+            );
+        if (memory)
+            registry.install(
+                createMemoryExtension({
+                    ...memory,
+                    invoked: (task, call) => {
+                        usage?.invoked(task, call);
+                        memory.invoked?.(task, call);
                     },
                 }),
             );

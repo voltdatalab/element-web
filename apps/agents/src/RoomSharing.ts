@@ -29,6 +29,7 @@ import {
     type SecretKind,
 } from "./secretBarrier.ts";
 import { matrixTyping, type TypingQueue } from "./TurnStatus.ts";
+import { isMemoryCommand, type DmMemory } from "./memory.ts";
 import type {
     RoomGrant,
     RoomControl,
@@ -56,6 +57,7 @@ export class RoomSharing {
     private readonly open: OpenConversation;
     private readonly delegation?: Pick<DelegationCommands, "handle" | "blockSecret">;
     private readonly barrier: boolean;
+    private readonly memory?: DmMemory;
     private readonly conversations = new Map<string, { grant: RoomGrant; value: Promise<SharedConversation> }>();
     private readonly reconciled = new Set<string>();
     private readonly aborted = new Set<string>();
@@ -70,7 +72,9 @@ export class RoomSharing {
         config: { serverName: string; stateDir: string; model: string; secretBarrier?: boolean },
         open?: OpenConversation,
         delegation?: Pick<DelegationCommands, "handle" | "blockSecret">,
+        memory?: DmMemory,
     ) {
+        this.memory = memory;
         this.barrier = config.secretBarrier !== false;
         this.agent = agent;
         this.bot = bot;
@@ -127,9 +131,16 @@ export class RoomSharing {
         ) {
             const command = secret
                 ? { kind: "secret" as const, kinds: secret.kinds }
-                : this.parseControl(event.content.body);
+                : this.memory && isMemoryCommand(event.content.body)
+                  ? { kind: "memory" as const }
+                  : this.parseControl(event.content.body);
             if (command.kind === "secret") {
                 this.store.secretControl(this.agent.id, event.event_id, commandWarning(command.kinds), command.kinds);
+                return;
+            }
+            // After the barrier: the memory applies the command once, with its fixed reply, before the cursor moves.
+            if (command.kind === "memory") {
+                this.memory!.command(event.event_id, event.content.body);
                 return;
             }
             this.store.roomControl(this.agent.id, event.event_id, command.room, command.kind);
@@ -154,7 +165,7 @@ export class RoomSharing {
      */
     private parseControl(
         body: string,
-    ): { kind: Exclude<RoomControl["kind"], "secret">; room: string } | { kind: "secret"; kinds: SecretKind[] } {
+    ): { kind: "share" | "revoke" | "help"; room: string } | { kind: "secret"; kinds: SecretKind[] } {
         const match = /^!clawdia (compartilhar|revogar) (\S+)\s*$/.exec(body);
         if (!match) return { kind: "help", room: "" };
         let room = match[2];
@@ -312,6 +323,7 @@ export class RoomSharing {
     }
 
     private async processControl(control: RoomControl): Promise<void> {
+        if (control.kind === "memory_list" && this.memory) return this.processMemoryList(control, this.memory);
         let reply = control.reply;
         if (reply === null) {
             if (control.kind === "help")
@@ -360,6 +372,31 @@ export class RoomSharing {
         });
         await this.privateAudience();
         if (this.closing || !this.store.beginControlDelivery(this.agent.id, control.event_id)) return;
+        await this.bot.doRequest(
+            "PUT",
+            this.sendPath(this.agent.room_id!, "control:" + control.event_id),
+            null,
+            encrypted,
+            20_000,
+        );
+        this.store.controlDelivered(this.agent.id, control.event_id);
+    }
+
+    /**
+     * A memory listing: the text is built from the active memory in process memory after the audience check and is
+     * never stored. The delivery is reserved only if the memory is still at the rendered revision, so a listing made
+     * stale by a retirement during encryption is dropped and built again on the next tick.
+     */
+    private async processMemoryList(control: RoomControl, memory: DmMemory): Promise<void> {
+        await this.privateAudience();
+        const listing = memory.listing();
+        const encrypted = await this.bot.crypto.encryptRoomEvent(this.agent.room_id!, "m.room.message", {
+            "msgtype": "m.text",
+            "body": listing.text,
+            "m.relates_to": { "m.in_reply_to": { event_id: control.event_id } },
+        });
+        await this.privateAudience();
+        if (this.closing || !memory.beginListDelivery(control.event_id, listing.revision)) return;
         await this.bot.doRequest(
             "PUT",
             this.sendPath(this.agent.room_id!, "control:" + control.event_id),

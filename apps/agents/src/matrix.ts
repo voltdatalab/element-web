@@ -38,6 +38,7 @@ import {
 import type { ResolvedFactory } from "./factoryTypes.ts";
 import { detectSecrets, dmWarning, oversized } from "./secretBarrier.ts";
 import { failedAnswer, matrixTyping, StatusBoard, type TurnObserver, type TypingQueue } from "./TurnStatus.ts";
+import { DmMemory } from "./memory.ts";
 
 /** Settings kept exclusively in the trusted service. */
 export interface AgentConfig {
@@ -57,6 +58,8 @@ export interface AgentConfig {
      * board is never built: no status is encrypted, edited or reconciled, and only typing shows activity.
      */
     turnStatus?: boolean;
+    /** DM memory (`ELEMENT_AGENTS_MEMORY=1`); off unless explicitly true. */
+    memory?: boolean;
 }
 
 /** Provision and run the private Matrix device and Pi conversation of each agent. */
@@ -285,6 +288,12 @@ export class AgentManager {
                 // Receipts are classified now, after recovery and before any new turn can run.
                 statuses.capture();
             }
+            const memory = this.config.memory
+                ? new DmMemory(this.store.database, agent, botId, {
+                      audience: async () => !this.closing && (await this.privateAudience(agent, bot)),
+                      hold: (work) => (bot as Partial<AgentMatrixClient>).holdSync?.(work),
+                  })
+                : undefined;
             const machine = this.machine(agent);
             if (machine && !recoveryOnly && !this.store.machineProvisioned(agent.id))
                 await this.prepareMachine(agent.id, machine);
@@ -337,12 +346,14 @@ export class AgentManager {
                               started: (tool) => this.observing.get(agent.id)?.toolStarted(tool),
                           }
                         : undefined,
+                    undefined,
+                    memory && { memory, piFile: conversationFileName() },
                 );
             });
             const commands = factory
                 ? new DelegationCommands(agent.id, this.store, factory.hash, async (id) => children?.abort(id))
                 : undefined;
-            const sharing = new RoomSharing(agent, bot, this.store, this.config, undefined, commands);
+            const sharing = new RoomSharing(agent, bot, this.store, this.config, undefined, commands, memory);
             this.sharing.set(agent.id, sharing);
             let privateAudience = false;
             let anchored = false;

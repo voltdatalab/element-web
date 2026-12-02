@@ -169,6 +169,7 @@ export async function main(): Promise<void> {
             modelTiers,
             secretBarrier: secretBarrierEnabled(),
             turnStatus: process.env.ELEMENT_AGENTS_TURN_STATUS === "1",
+            memory: process.env.ELEMENT_AGENTS_MEMORY === "1",
             ...(factories ? { delegation: factories } : {}),
         },
         store,
