@@ -6,7 +6,6 @@ Please see LICENSE in the repository root for full details.
 */
 
 import { randomUUID } from "node:crypto";
-import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
@@ -29,8 +28,6 @@ const WINDOW_TURNS = 12;
 const WINDOW_MS = 3_600_000;
 /** Fixed, grep-able log token: the 7-day criterion also requires zero occurrences of it in the service log. */
 export const LEDGER_ERROR_LOG = "room_ledger_error";
-/** Errors the service could not persist yet, next to `agents.sqlite`; removed once the counters are written. */
-export const RETAINED_ERRORS_FILE = "room-ledger-retained.json";
 const LATENCY_BUCKETS: [number, string][] = [
     [5_000, "latency_le_5s"],
     [30_000, "latency_le_30s"],
@@ -202,9 +199,8 @@ export class RoomLedger {
     private readonly started: number;
     private readonly liveness = new Map<string, number>();
     private readonly statements = new Map<string, StatementSync>();
-    /** Error counters kept in memory until a write transaction persists them. */
+    /** Error counters kept in memory until a write transaction persists them; the log line is the evidence. */
     private readonly retained = new Map<string, number>();
-    private retainedSince: number | null = null;
     private enabled = true;
 
     public constructor(db: DatabaseSync, options: RoomLedgerOptions) {
@@ -741,48 +737,21 @@ export class RoomLedger {
             this.db.exec("ROLLBACK");
             throw error;
         }
-        if (this.retained.size) {
-            this.retained.clear();
-            this.retainedSince = null;
-            this.sidecar();
-        }
+        this.retained.clear();
     }
 
     /**
-     * A fixed log token and label, never IDs or text. The counter stays in memory until a write succeeds; while it
-     * cannot be written, a file next to the database tells the report that errors are retained.
+     * A fixed log token and label, never IDs or text. The counter stays in this process's memory until a write
+     * succeeds; an error lost before that (for example, a restart) is recorded only by the log line.
      */
     private failed(label: string, counter = "ledger_errors"): void {
         console.error(LEDGER_ERROR_LOG, label);
         this.retained.set(counter, (this.retained.get(counter) ?? 0) + 1);
-        this.retainedSince ??= this.wall();
         try {
             if (this.db.isTransaction) this.db.exec("ROLLBACK");
-            if (!this.enabled) throw new Error("schema_unavailable");
-            this.transaction(() => {});
+            if (this.enabled) this.transaction(() => {});
         } catch {
-            this.sidecar();
-        }
-    }
-
-    /** Write or remove the retained-errors file; the shadow never interrupts the service. */
-    private sidecar(): void {
-        try {
-            const location = this.db.location();
-            if (!location) return;
-            const file = path.join(path.dirname(location), RETAINED_ERRORS_FILE);
-            if (!this.retained.size) rmSync(file, { force: true });
-            else
-                writeFileSync(
-                    file,
-                    JSON.stringify({
-                        counters: Object.fromEntries(this.retained),
-                        since: new Date(this.retainedSince ?? this.wall()).toISOString(),
-                    }),
-                    { mode: 0o600 },
-                );
-        } catch {
-            // The fixed log line remains the record of last resort.
+            // Retained until the next successful write transaction; the shadow never interrupts the service.
         }
     }
 }
@@ -817,8 +786,8 @@ export interface LedgerReport {
         oldest_waiting_s: number | null;
     };
     counters: Record<string, number>;
-    /** Errors the service logged but could not yet write to `agents.sqlite`; null when none are retained. */
-    retained_errors: { counters: Record<string, number>; since: string } | null;
+    /** When this report was read; the log check of the 7-day criterion uses the two reports' timestamps. */
+    generated_at: string;
 }
 
 /** Columns the report reads; a schema without them (for example, a migration rolled back) is diagnosed only. */
@@ -831,24 +800,6 @@ const REPORT_COLUMNS: Record<string, string[]> = {
     room_ledger_seen: ["room_id", "seen_wall"],
 };
 
-function retainedErrors(folder: string): LedgerReport["retained_errors"] {
-    try {
-        const parsed = JSON.parse(readFileSync(path.join(folder, RETAINED_ERRORS_FILE), "utf8")) as {
-            counters?: unknown;
-            since?: unknown;
-        };
-        const counters = Object.fromEntries(
-            Object.entries(parsed.counters ?? {}).filter(
-                (entry): entry is [string, number] => /^[a-z_]+$/u.test(entry[0]) && typeof entry[1] === "number",
-            ),
-        );
-        return { counters, since: typeof parsed.since === "string" ? parsed.since.slice(0, 32) : "" };
-    } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-        return { counters: {}, since: "" };
-    }
-}
-
 /**
  * Shadow metrics, counts only: no room, event or user IDs and no text. Every query runs in one read transaction,
  * so a concurrent `tick` cannot move an observation between two of them. A room's context is read offline from the
@@ -860,7 +811,7 @@ export function ledgerReport(folder: string, now: number = Date.now(), probe?: (
     try {
         db.exec("BEGIN");
         try {
-            return readReport(db, folder, now, probe);
+            return readReport(db, now, probe);
         } finally {
             db.exec("COMMIT");
         }
@@ -869,7 +820,7 @@ export function ledgerReport(folder: string, now: number = Date.now(), probe?: (
     }
 }
 
-function readReport(db: DatabaseSync, folder: string, now: number, probe?: () => void): LedgerReport {
+function readReport(db: DatabaseSync, now: number, probe?: () => void): LedgerReport {
     {
         const table = (name: string): boolean =>
             !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
@@ -889,8 +840,12 @@ function readReport(db: DatabaseSync, folder: string, now: number, probe?: () =>
             contexts: { normal: empty(), retomada: empty(), troca: empty() },
             pending: { sightings: 0, oldest_sighting_s: null, waiting_receipts: 0, oldest_waiting_s: null },
             counters: {},
-            retained_errors: retainedErrors(folder),
+            generated_at: new Date(now).toISOString(),
         };
+        const columns = (from: string): boolean =>
+            REPORT_COLUMNS[from].every(
+                (name) => !!db.prepare(`SELECT 1 FROM pragma_table_info('${from}') WHERE name=?`).get(name),
+            );
         if (table("room_ledger_status")) {
             const status = db
                 .prepare("SELECT state,error,at_wall FROM room_ledger_status WHERE name='schema'")
@@ -903,10 +858,7 @@ function readReport(db: DatabaseSync, folder: string, now: number, probe?: () =>
                 };
         }
         if (report.schema.state !== "ok") return report;
-        const missing = Object.entries(REPORT_COLUMNS).some(([from, columns]) =>
-            columns.some((name) => !db.prepare(`SELECT 1 FROM pragma_table_info('${from}') WHERE name=?`).get(name)),
-        );
-        if (missing) {
+        if (!Object.keys(REPORT_COLUMNS).every(columns)) {
             report.schema = { ...report.schema, state: "falhou", error: report.schema.error ?? "schema_incompatible" };
             return report;
         }

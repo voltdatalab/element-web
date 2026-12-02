@@ -7,7 +7,7 @@ Please see LICENSE in the repository root for full details.
 
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -718,9 +718,11 @@ void test("ledger report: positions made during a pause count under its cause, a
     assert.deepEqual(ledgerReport(f.dir, f.clock.wall + 1_000).contexts.normal.latency, {});
 });
 
-void test("ledger errors: a failed counter write is retained, shown by the report, and persisted later", (t) => {
+void test("ledger errors: a failed counter write is logged, retained in memory and persisted later, no extra file", (t) => {
     const f = fixture(t);
     chronicled(f);
+    const files = () => readdirSync(f.dir).sort();
+    const before = files();
     const logs = t.mock.method(console, "error", () => {});
     // Another writer holds the database: every ledger write fails, the counter included.
     const blocker = new DatabaseSync(path.join(f.dir, "agents.sqlite"));
@@ -729,15 +731,16 @@ void test("ledger errors: a failed counter write is retained, shown by the repor
     assert.deepEqual(logs.mock.calls[0]?.arguments, ["room_ledger_error", "observe"]);
     let report = ledgerReport(f.dir, f.clock.wall);
     assert.equal(report.counters.ledger_errors, undefined);
-    assert.deepEqual(report.retained_errors?.counters, { ledger_errors: 1 });
-    assert.ok(report.retained_errors?.since);
-    // Writes come back: the next write transaction persists the retained count and clears the marker.
+    assert.ok(!("retained_errors" in report));
+    // Nothing new in the state directory (the backup lists it): only the log line records the error now.
+    assert.deepEqual(files(), before);
+    // Writes come back: the next write transaction persists the retained count.
     blocker.exec("COMMIT");
     blocker.close();
     f.ledger.tick();
     report = ledgerReport(f.dir, f.clock.wall);
     assert.equal(report.counters.ledger_errors, 1);
-    assert.equal(report.retained_errors, null);
+    assert.deepEqual(files(), before);
 });
 
 void test("ledger report: an incompatible or failed schema returns only the recorded diagnosis", (t) => {
