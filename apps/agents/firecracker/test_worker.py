@@ -1,12 +1,16 @@
 # Copyright 2026 Volt Data Lab
 # SPDX-License-Identifier: AGPL-3.0-only
+import hashlib
+import json
 from pathlib import Path
 import tempfile
+import threading
+import time
 import os
 import stat
 import signal
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import call, patch
 import unittest
 import uuid
 import worker
@@ -18,6 +22,11 @@ class FakeWorker(worker.Worker):
         self.running = set()
         self.boots = 0
         self.stops = 0
+        self.protocol = 2
+        self.ops = []
+        self.journal = {}
+        self.run_result = lambda key, args: {'outcome': 'completed', 'exit_code': 0, 'run_ms': 3,
+                                             'stdout': 'saida', 'stderr': ''}
 
     def alive(self, row):
         return bool(row and row['id'] in self.running)
@@ -25,17 +34,27 @@ class FakeWorker(worker.Worker):
     def recover(self, row):
         return row
 
-    def boot(self, row):
+    def boot(self, row, maintenance=False):
+        self.check_bootable(row['id'], maintenance)
         self.boots += 1
         self.running.add(row['id'])
         self.db.execute("UPDATE machines SET observed='ready' WHERE id=?", (row['id'],))
-        self.db.commit()
 
     def stop(self, agent):
         self.stops += 1
         self.running.discard(agent)
 
-    def guest(self, row, op, key, **args):
+    def guest(self, row, op, key, timeout=10, **args):
+        self.ops.append(op)
+        if op == 'status':
+            return {'bootId': row['generation'], **({'protocol': self.protocol} if self.protocol else {})}
+        if op == 'run':
+            result = self.run_result(key, args)
+            if result.get('outcome') in ('completed', 'timed_out'):
+                self.journal[key] = result
+            return result
+        if op == 'run_status':
+            return {'state': 'done', **self.journal[key]} if key in self.journal else {'state': 'absent'}
         return {'bootId': row['generation']}
 
 
@@ -178,6 +197,400 @@ class WorkerTests(unittest.TestCase):
             self.w.ensure(str(uuid.uuid4()))
         with self.assertRaises(ValueError):
             self.w.ensure(self.agent)
+
+
+def run_request(command='echo oi', timeout_s=5, deadline_in=90, event='$event'):
+    return {'command': command, 'timeoutS': timeout_s, 'workdir': '.', 'eventId': event,
+            'deadlineMs': (time.time() + deadline_in) * 1000}
+
+
+class RunTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        worker.BASE = Path(self.temp.name)
+        worker.CGROUP = Path(self.temp.name) / 'cgroup'
+        self.w = FakeWorker()
+        self.addCleanup(self.w.db.close)
+        self.agent = str(uuid.uuid4())
+        self.other = str(uuid.uuid4())
+
+    def state(self, key):
+        return self.w.request_row(key)['state']
+
+    def hold_lease(self, key, agent, state='dispatched'):
+        self.w.ensure(agent)
+        generation = self.w.get(agent)['generation']
+        self.w.db.execute("INSERT INTO run_requests (call_id,agent,event_id,state,vm_generation) VALUES (?,?,?,?,?)",
+                          (key, agent, '$e', state, generation))
+        self.w.db.execute('UPDATE run_lease SET call_id=?,agent=?,vm_generation=? WHERE id=1', (key, agent, generation))
+
+    def test_completed_run_records_metadata_only_and_gives_the_lease_back(self):
+        result = self.w.run(self.agent, 'call-1', run_request())
+        self.assertEqual(result['state'], 'recorded')
+        self.assertEqual((result['result']['exit_code'], result['stdout']), (0, 'saida'))
+        self.assertIsNone(self.w.lease()['call_id'])
+        stored = json.dumps([dict(r) for r in self.w.db.execute('SELECT * FROM run_requests')])
+        self.assertNotIn('saida', stored)
+
+    def test_known_call_id_returns_its_state_and_never_dispatches_again(self):
+        self.w.run(self.agent, 'call-1', run_request())
+        again = self.w.run(self.agent, 'call-1', run_request())
+        self.assertEqual(again['state'], 'recorded')
+        self.assertEqual(self.w.ops.count('run'), 1)
+        with self.assertRaisesRegex(ValueError, 'request_conflict'):
+            self.w.run(self.agent, 'call-1', run_request('rm -rf .'))
+        self.assertEqual(self.w.ops.count('run'), 1)
+
+    def test_v1_guest_without_protocol_keeps_files_and_refuses_run_with_proof(self):
+        self.w.protocol = None
+        self.assertEqual(self.w.ensure(self.agent)['protocol'], 1)
+        result = self.w.run(self.agent, 'call-1', run_request())
+        self.assertEqual((result['state'], result['result']['reason']), ('not_started', 'guest_outdated'))
+        self.assertNotIn('run', self.w.ops)
+        self.w.handle({'agentId': self.agent, 'op': 'read', 'requestId': 'r', 'path': 'a.txt'})
+
+    def test_deadline_without_room_for_timeout_and_cleanup_is_not_started(self):
+        result = self.w.run(self.agent, 'call-1', run_request(timeout_s=60, deadline_in=84))
+        self.assertEqual((result['state'], result['result']['reason']), ('not_started', 'deadline'))
+        self.assertNotIn('run', self.w.ops)
+        self.assertIsNone(self.w.lease()['call_id'])
+
+    def test_one_command_in_the_installation(self):
+        self.hold_lease('other-call', self.other)
+        result = self.w.run(self.agent, 'call-1', run_request(timeout_s=60, deadline_in=85.3))
+        self.assertEqual((result['state'], result['result']['reason']), ('not_started', 'busy'))
+        self.assertEqual(self.w.lease()['call_id'], 'other-call')
+
+    def test_uncertain_run_quarantines_and_keeps_the_lease(self):
+        self.w.run_result = lambda key, args: {'outcome': 'execution_uncertain', 'reason': 'cleanup_pending'}
+        result = self.w.run(self.agent, 'call-1', run_request())
+        self.assertEqual(result['state'], 'uncertain')
+        self.assertEqual(self.w.lease()['call_id'], 'call-1')
+        generation = self.w.get(self.agent)['generation']
+        boots = self.w.boots
+        self.w.running.clear()
+        for op in ('ensure', 'restart', 'read', 'write'):
+            with self.subTest(op=op), self.assertRaisesRegex(ValueError, 'vm_quarantined'):
+                self.w.handle({'agentId': self.agent, 'op': op, 'requestId': 'x-' + op, 'path': 'a', 'content': 'b'})
+        self.assertEqual((self.w.boots, self.w.get(self.agent)['generation']), (boots, generation))
+
+    def test_transport_failure_after_dispatch_is_uncertain_never_not_started(self):
+        def broken(key, args):
+            raise OSError('vsock closed')
+        self.w.run_result = broken
+        self.assertEqual(self.w.run(self.agent, 'call-1', run_request())['state'], 'uncertain')
+
+    def test_cancel_proves_not_started_and_blocks_a_later_dispatch(self):
+        self.assertEqual(self.w.cancel(self.agent, 'call-1')['state'], 'not_started')
+        self.assertEqual(self.w.run(self.agent, 'call-1', run_request())['state'], 'not_started')
+        self.assertNotIn('run', self.w.ops)
+        self.w.run(self.agent, 'call-2', run_request())
+        self.assertEqual(self.w.cancel(self.agent, 'call-2')['state'], 'recorded')
+
+    def test_restart_refuses_while_the_agent_holds_the_lease(self):
+        self.hold_lease('call-1', self.agent)
+        generation = self.w.get(self.agent)['generation']
+        with self.assertRaisesRegex(ValueError, 'vm_busy'):
+            self.w.restart(self.agent, 'restart-1')
+        self.w.running.clear()
+        with self.assertRaisesRegex(ValueError, 'vm_busy'):
+            self.w.ensure(self.agent)
+        self.assertEqual(self.w.get(self.agent)['generation'], generation)
+        self.assertEqual(self.w.stops, 0)
+
+    def test_release_stops_once_and_repeats_without_touching_a_newer_generation(self):
+        self.hold_lease('call-1', self.agent, 'uncertain')
+        self.w.db.execute('INSERT INTO quarantine VALUES (?,?,0)', (self.agent, 'call-1'))
+        first = self.w.release(self.agent, 'call-1')
+        self.assertEqual(first, {'release': 'released', 'effect': 'stopped'})
+        self.assertEqual(self.w.stops, 1)
+        self.assertIsNone(self.w.lease()['call_id'])
+        self.assertIsNone(self.w.one('SELECT 1 FROM quarantine'))
+        booted = self.w.ensure(self.agent)
+        self.assertEqual(self.w.release(self.agent, 'call-1'), first)
+        self.assertEqual(self.w.stops, 1)
+        self.assertEqual(self.w.ensure(self.agent)['generation'], booted['generation'])
+
+    def test_conclusion_first_makes_release_a_no_op_and_never_clears_the_next_lease(self):
+        self.w.run(self.agent, 'call-1', run_request())
+        self.hold_lease('call-2', self.other)
+        self.assertEqual(self.w.release(self.agent, 'call-1'), {'release': 'released', 'effect': 'none'})
+        self.assertEqual(self.w.lease()['call_id'], 'call-2')
+        self.assertEqual(self.w.stops, 0)
+        self.assertEqual(self.state('call-1'), 'concluded')
+
+    def test_release_first_makes_a_late_conclusion_a_no_op(self):
+        self.hold_lease('call-1', self.agent)
+        self.assertEqual(self.w.release(self.agent, 'call-1')['release'], 'released')
+        self.hold_lease('call-2', self.other)
+        self.assertFalse(self.w.conclude('call-1', {'outcome': 'completed', 'exit_code': 0}))
+        self.w.mark_uncertain(self.agent, 'call-1')
+        self.assertEqual(self.state('call-1'), 'released')
+        self.assertEqual(self.w.lease()['call_id'], 'call-2')
+        self.assertIsNone(self.w.one('SELECT 1 FROM quarantine WHERE agent=?', (self.agent,)))
+
+    def test_release_and_conclusion_race_on_one_transition(self):
+        gate, entered = threading.Event(), threading.Event()
+        def slow(key, args):
+            entered.set()
+            gate.wait(5)
+            return {'outcome': 'completed', 'exit_code': 0}
+        self.w.run_result = slow
+        results = {}
+        runner = threading.Thread(target=lambda: results.setdefault('run', self.w.run(self.agent, 'call-1', run_request())))
+        runner.start()
+        entered.wait(5)
+        self.assertEqual(self.w.run_status(self.agent, 'call-1')['state'], 'in_progress')
+        stopped = self.w.stop
+        def stop(agent):
+            stopped(agent)
+            gate.set()
+        self.w.stop = stop
+        released = self.w.release(self.agent, 'call-1')
+        runner.join(5)
+        self.assertEqual(released['release'], 'released')
+        self.assertEqual(self.state('call-1'), 'released')
+        self.assertEqual(results['run']['state'], 'uncertain')
+        self.assertIsNone(self.w.lease()['call_id'])
+
+    def test_release_conflict_only_on_corrupt_state_and_never_touches_the_vm(self):
+        self.hold_lease('call-2', self.other)
+        self.w.db.execute("INSERT INTO run_requests (call_id,agent,state) VALUES ('call-1',?,'uncertain')", (self.agent,))
+        self.assertEqual(self.w.release(self.agent, 'call-1'), {'release': 'release_conflict'})
+        self.assertEqual((self.w.stops, self.w.lease()['call_id']), (0, 'call-2'))
+        self.assertIsNone(self.w.request_row('call-1')['release_result'])
+
+    def test_release_of_a_command_never_dispatched_is_a_no_op(self):
+        self.assertEqual(self.w.release(self.agent, 'never'), {'release': 'released', 'effect': 'none'})
+        self.assertEqual(self.w.run(self.agent, 'never', run_request())['state'], 'not_started')
+        self.assertEqual(self.w.stops, 0)
+
+    def test_release_holds_the_lease_while_the_cgroup_is_busy(self):
+        self.hold_lease('call-1', self.agent, 'uncertain')
+        cgroup = worker.CGROUP / self.agent
+        cgroup.mkdir(parents=True)
+        (cgroup / 'cgroup.procs').write_text('4242\n')
+        with patch('worker.os.kill') as kill, patch('worker.time.sleep'), \
+                patch('worker.time.monotonic', side_effect=[0, 1, 6, 6]):
+            self.assertEqual(self.w.release(self.agent, 'call-1'), {'release': 'release_failed'})
+        self.assertIn(call(4242, signal.SIGKILL), kill.call_args_list)
+        self.assertEqual(self.w.lease()['call_id'], 'call-1')
+        self.assertEqual(self.state('call-1'), 'releasing')
+        (cgroup / 'cgroup.procs').write_text('')
+        self.assertEqual(self.w.release(self.agent, 'call-1')['release'], 'released')
+        self.assertIsNone(self.w.lease()['call_id'])
+
+    def test_startup_quarantines_a_dispatched_lease_and_keeps_queued_requests(self):
+        self.hold_lease('call-1', self.agent)
+        self.w.db.execute("INSERT INTO run_requests (call_id,agent,state) VALUES ('queued-1',?,'queued')", (self.other,))
+        reopened = FakeWorker()
+        self.addCleanup(reopened.db.close)
+        self.assertEqual(reopened.request_row('call-1')['state'], 'uncertain')
+        self.assertEqual(reopened.lease()['call_id'], 'call-1')
+        self.assertTrue(reopened.one('SELECT 1 FROM quarantine WHERE agent=?', (self.agent,)))
+        self.assertEqual(reopened.request_row('queued-1')['state'], 'queued')
+        self.assertEqual(reopened.cancel(self.other, 'queued-1')['state'], 'not_started')
+
+    def test_run_status_tells_recorded_from_uncertain_and_reads_output_from_the_journal(self):
+        self.w.run(self.agent, 'call-1', run_request())
+        status = self.w.run_status(self.agent, 'call-1')
+        self.assertEqual((status['state'], status['stdout']), ('recorded', 'saida'))
+        self.w.running.clear()
+        self.assertTrue(self.w.run_status(self.agent, 'call-1')['output_unavailable'])
+        self.hold_lease('call-2', self.other, 'uncertain')
+        self.assertEqual(self.w.run_status(self.other, 'call-2')['state'], 'uncertain')
+        self.assertEqual(self.w.run_status(self.agent, 'missing')['state'], 'absent')
+
+    def test_ack_is_forwarded_to_the_guest_once(self):
+        self.w.run(self.agent, 'call-1', run_request())
+        self.w.ack(self.agent, ['call-1'])
+        self.assertEqual(self.w.ops.count('ack'), 1)
+        row = self.w.request_row('call-1')
+        self.assertEqual((row['service_acked'], row['guest_acked']), (1, 1))
+        self.w.run(self.agent, 'call-2', run_request())
+        self.assertEqual(self.w.ops.count('ack'), 1)
+
+
+class StopCgroupTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        worker.BASE = Path(self.temp.name)
+        worker.CGROUP = Path(self.temp.name) / 'cgroup'
+        self.w = FakeWorker()
+        self.addCleanup(self.w.db.close)
+        self.agent = str(uuid.uuid4())
+        self.w.ensure(self.agent)
+        self.w.running.clear()
+        self.procs = worker.CGROUP / self.agent / 'cgroup.procs'
+        self.procs.parent.mkdir(parents=True)
+
+    def test_stop_without_recovered_pid_kills_the_cgroup_before_recording_stopped(self):
+        self.procs.write_text('77\n78\n')
+        def kill(pid, sig):
+            self.procs.write_text('')
+        with patch('worker.os.kill', side_effect=kill) as sent, patch('worker.time.sleep'):
+            worker.Worker.stop(self.w, self.agent)
+        self.assertEqual(sent.call_args_list[0], call(77, signal.SIGKILL))
+        self.assertEqual(self.w.get(self.agent)['observed'], 'stopped')
+
+    def test_stop_with_a_cgroup_that_stays_busy_is_uncertain(self):
+        self.procs.write_text('77\n')
+        with patch('worker.os.kill'), patch('worker.time.sleep'), patch('worker.time.monotonic', side_effect=[0, 6]):
+            with self.assertRaisesRegex(ValueError, 'machine_stop_uncertain'):
+                worker.Worker.stop(self.w, self.agent)
+        self.assertEqual(self.w.get(self.agent)['observed'], 'ready')
+
+
+class DiskTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        worker.BASE = Path(self.temp.name)
+        self.w = FakeWorker()
+        self.addCleanup(self.w.db.close)
+        self.root = Path(self.temp.name) / 'root'
+        self.root.mkdir()
+
+    def disks(self):
+        with patch('worker.make_disk', side_effect=lambda path: path.write_bytes(b'')), patch('worker.os.chown'):
+            return self.w.prepare_disks(self.root, 300001)
+
+    def test_new_jail_boots_with_three_disks_in_writeback(self):
+        drives = self.disks()
+        self.assertEqual([d['drive_id'] for d in drives], ['rootfs', 'workspace', 'journal'])
+        self.assertEqual([d.get('cache_type') for d in drives], [None, 'Writeback', 'Writeback'])
+        self.assertEqual(stat.S_IMODE((self.root / 'journal.ext4').stat().st_mode), 0o600)
+
+    def test_v1_jail_without_journal_keeps_two_disks(self):
+        (self.root / 'workspace.ext4').write_bytes(b'old')
+        drives = self.disks()
+        self.assertEqual([d['drive_id'] for d in drives], ['rootfs', 'workspace'])
+        self.assertFalse((self.root / 'journal.ext4').exists())
+
+
+class MaintenanceTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        base = Path(self.temp.name)
+        worker.BASE = base / 'state'
+        worker.ASSETS = base / 'assets'
+        worker.CGROUP = base / 'cgroup'
+        worker.ASSETS.mkdir()
+        for name, content in (('rootfs.ext4', b'v1'), ('rootfs-v2.ext4', b'v2')):
+            (worker.ASSETS / name).write_bytes(content)
+        (worker.ASSETS / 'assets.sha256').write_text(''.join(
+            f'{hashlib.sha256(c).hexdigest()}  {n}\n' for n, c in (('rootfs.ext4', b'v1'), ('rootfs-v2.ext4', b'v2'))))
+        self.w = FakeWorker()
+        self.addCleanup(self.w.db.close)
+        self.agent = str(uuid.uuid4())
+        self.w.protocol = None
+        self.w.ensure(self.agent)
+        self.root = self.w.root(self.agent)
+        self.root.mkdir(parents=True)
+        os.link(worker.ASSETS / 'rootfs.ext4', self.root / 'rootfs.ext4')
+        self.before = b'workspace v1' + bytes(3 << 20) + b'fim'
+        (self.root / 'workspace.ext4').write_bytes(self.before)
+        patcher = patch('worker.os.chown')
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        disk = patch('worker.make_disk', side_effect=lambda path: path.write_bytes(b''))
+        disk.start()
+        self.addCleanup(disk.stop)
+
+    def op(self, op, peer=0, **args):
+        return self.w.handle({'agentId': self.agent, 'op': op, 'requestId': 'm-' + str(uuid.uuid4()), **args},
+                             peer_uid=peer)
+
+    def ordinary_calls_refused(self, code='vm_maintenance'):
+        boots = self.w.boots
+        for op in ('ensure', 'restart', 'read'):
+            with self.subTest(op=op), self.assertRaisesRegex(ValueError, code):
+                self.op(op, peer=1000, path='a.txt')
+        run = self.w.run(self.agent, 'run-' + str(uuid.uuid4()), run_request())
+        self.assertEqual(run['result']['reason'], code)
+        self.assertEqual(self.w.boots, boots)
+
+    def test_only_the_operator_reaches_maintenance(self):
+        with self.assertRaisesRegex(ValueError, 'unauthorized_operator'):
+            self.op('maintenance_begin', peer=1000)
+        self.assertIsNone(self.w.one('SELECT 1 FROM maintenance'))
+
+    def test_upgrade_phases_in_order_with_persisted_refusal_and_exclusive_probe(self):
+        self.op('maintenance_begin')
+        self.assertNotIn(self.agent, self.w.running)
+        with self.assertRaisesRegex(ValueError, 'maintenance_phase'):
+            self.op('maintenance_swap')
+        with self.assertRaisesRegex(ValueError, 'maintenance_phase'):
+            self.op('maintenance_probe')
+        snapshot = self.op('maintenance_snapshot')
+        self.assertEqual(self.w.pre_v2(self.agent).read_bytes(), self.before)
+        self.assertEqual(snapshot['sha256'], hashlib.sha256(self.before).hexdigest())
+        self.op('maintenance_journal')
+        self.assertEqual(self.op('maintenance_swap')['version'], 'v2')
+        # The worker restarts between the rename and the probe: the maintenance is still there.
+        reopened = FakeWorker()
+        self.addCleanup(reopened.db.close)
+        self.w = reopened
+        self.ordinary_calls_refused()
+        self.w.protocol = 2
+        probe = self.op('maintenance_probe', path='a.txt')
+        self.assertEqual(probe['run']['exit_code'], 0)
+        self.ordinary_calls_refused()
+        self.op('maintenance_end')
+        self.assertEqual(self.op('ensure', peer=1000)['protocol'], 2)
+
+    def test_v2_probe_needs_protocol_2(self):
+        for op in ('maintenance_begin', 'maintenance_snapshot', 'maintenance_journal', 'maintenance_swap'):
+            self.op(op)
+        with self.assertRaisesRegex(ValueError, 'probe_failed'):
+            self.op('maintenance_probe')
+        with self.assertRaisesRegex(ValueError, 'maintenance_phase'):
+            self.op('maintenance_end')
+
+    def test_rollback_interrupted_mid_restore_never_boots_v1_on_the_v2_disk(self):
+        for op in ('maintenance_begin', 'maintenance_snapshot', 'maintenance_journal', 'maintenance_swap'):
+            self.op(op)
+        self.w.protocol = 2
+        self.op('maintenance_probe')
+        (self.root / 'workspace.ext4').write_bytes(b'disk touched by the agent UID under v2')
+        def interrupted(source, target):
+            Path(target).write_bytes(b'partial')
+            raise OSError('worker killed')
+        with patch('worker.sparse_copy', side_effect=interrupted), self.assertRaises(OSError):
+            self.op('maintenance_rollback')
+        self.assertEqual(self.w.one('SELECT phase FROM maintenance')[0], 'rollback_restore')
+        self.assertEqual(self.w.rootfs_version(self.agent), 'v1')
+        boots = self.w.boots
+        with self.assertRaisesRegex(ValueError, 'maintenance_phase'):
+            self.op('maintenance_probe')
+        self.ordinary_calls_refused()
+        self.assertEqual(self.w.boots, boots)
+        # Repeated after the interruption: the restored copy is checked before any boot.
+        self.assertEqual(self.op('maintenance_rollback')['phase'], 'rollback_restored')
+        self.assertEqual((self.root / 'workspace.ext4').read_bytes(), self.before)
+        self.w.protocol = None
+        self.op('maintenance_probe', path='a.txt')
+        self.op('maintenance_end')
+        self.assertEqual(self.op('ensure', peer=1000)['protocol'], 1)
+
+    def test_probe_refuses_a_restored_disk_that_does_not_match_the_snapshot(self):
+        for op in ('maintenance_begin', 'maintenance_snapshot', 'maintenance_journal', 'maintenance_swap'):
+            self.op(op)
+        self.op('maintenance_rollback')
+        (self.root / 'workspace.ext4').write_bytes(b'changed after restore')
+        boots = self.w.boots
+        with self.assertRaisesRegex(ValueError, 'restore_unverified'):
+            self.op('maintenance_probe')
+        self.assertEqual(self.w.boots, boots)
+
+    def test_begin_checks_the_asset_hashes(self):
+        (worker.ASSETS / 'rootfs-v2.ext4').write_bytes(b'tampered')
+        with self.assertRaisesRegex(ValueError, 'assets_unverified'):
+            self.op('maintenance_begin')
+        self.assertIsNone(self.w.one('SELECT 1 FROM maintenance'))
 
 
 class JailDeviceTests(unittest.TestCase):
