@@ -6,14 +6,18 @@
 # that a name an artifact makes the browser resolve is recorded. Builds the app first unless SKIP_BUILD=1.
 # The report lands in $ARTIFACT_GATE_OUTPUT (default: a temporary directory), summarised on stdout.
 # Artifacts are shown without scripts, as by default; ARTIFACT_GATE_SCRIPTS=1 shows them as the scripts lab does.
+# Arguments go to `playwright test`, for a closer look at some case; the verdict refuses the report of such a run,
+# since its command line is not the gate's (see reportSchema.ts).
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../../../.." && pwd)"
 output="${ARTIFACT_GATE_OUTPUT:-$(mktemp -d)}"
 version="$(node -p "require('$root/node_modules/@playwright/test/package.json').version")"
 
-# The verdict's and the signals' own tests first: a summary that cannot be trusted makes the run pointless.
-node --test "$root/apps/web/playwright/artifact-gate/verdicts.test.ts" "$root/apps/web/playwright/artifact-gate/signals.test.ts"
+# The verdict's and the signals' own tests first, the verdict's against every mutation of a real report too: a
+# summary that cannot be trusted makes the run pointless.
+gate="$root/apps/web/playwright/artifact-gate"
+node --test "$gate/verdicts.test.ts" "$gate/mutations.test.ts" "$gate/signals.test.ts"
 
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
     (cd "$root/apps/web" && pnpm build)
