@@ -175,6 +175,11 @@ class Worker:
             CREATE TABLE IF NOT EXISTS maintenance (
                 agent TEXT PRIMARY KEY, phase TEXT NOT NULL, started_at REAL NOT NULL, pre_v2_sha256 TEXT, probe TEXT
             );
+            -- The first and only pre-v2 copy of each workspace, taken from a v1 rootfs; kept after the maintenance.
+            CREATE TABLE IF NOT EXISTS pre_v2_snapshots (agent TEXT PRIMARY KEY, sha256 TEXT NOT NULL, created REAL NOT NULL);
+            -- Inode of each disk the worker created in a jail; a boot refuses a disk that is not that file.
+            CREATE TABLE IF NOT EXISTS disks (agent TEXT NOT NULL, name TEXT NOT NULL, inode INTEGER NOT NULL,
+                PRIMARY KEY(agent, name));
         ''')
         if not self.db.execute("SELECT 1 FROM pragma_table_info('machines') WHERE name='protocol_generation'").fetchone():
             # The generation whose guest confirmed protocol 2 by an authenticated status; `run` needs it.
@@ -322,15 +327,38 @@ class Worker:
                 'state': 'ready', 'vcpu': 1, 'memoryMiB': 256, 'workspaceMiB': 256,
                 'protocol': 2 if row['protocol_generation'] == row['generation'] else 1}
 
-    def prepare_disks(self, root, uid):
+    def record_disk(self, agent, path):
+        self.write('INSERT OR REPLACE INTO disks VALUES (?,?,?)', (agent, path.name, path.lstat().st_ino))
+
+    def verified_disk(self, agent, path):
+        """The file the worker created: a regular file, never a link, with the recorded inode."""
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return False
+        recorded = self.one('SELECT inode FROM disks WHERE agent=? AND name=?', (agent, path.name))
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not recorded or recorded[0] != info.st_ino:
+            raise ValueError('disk_unverified')
+        return True
+
+    def prepare_disks(self, root, uid, agent=None):
         """Disks of one boot: rootfs, workspace and, when present, the journal; both writable ones in Writeback."""
+        agent = agent or root.parent.name
         disk = root / 'workspace.ext4'
         journal = root / 'journal.ext4'
         if not disk.exists():
             # A new jail never had a v1 workspace: it starts with its journal.
             if not journal.exists():
                 make_disk(journal)
+                self.record_disk(agent, journal)
             make_disk(disk)
+        if not self.one('SELECT 1 FROM disks WHERE agent=? AND name=?', (agent, disk.name)):
+            # A workspace from before the inode record: taken as it is now, once.
+            self.record_disk(agent, disk)
+        self.verified_disk(agent, disk)
+        has_journal = self.verified_disk(agent, journal)
+        if has_journal and journal.lstat().st_ino == disk.lstat().st_ino:
+            raise ValueError('disk_unverified')
         drives = [
             {'drive_id': 'rootfs', 'path_on_host': '/rootfs.ext4', 'is_root_device': True, 'is_read_only': True},
             # Writeback passes the guest's flushes on to the host file.
@@ -341,7 +369,7 @@ class Worker:
             if path.exists():
                 os.chown(path, uid, uid)
                 os.chmod(path, 0o600)
-        if journal.exists():
+        if has_journal:
             drives.append({'drive_id': 'journal', 'path_on_host': '/journal.ext4', 'is_root_device': False,
                            'is_read_only': False, 'cache_type': 'Writeback'})
         return drives
@@ -358,7 +386,7 @@ class Worker:
             dest = root / name
             if not dest.exists():
                 os.link(ASSETS / name, dest)
-        drives = self.prepare_disks(root, uid)
+        drives = self.prepare_disks(root, uid, agent)
         for name in ('api.sock', 'vsock', 'firecracker.pid'):
             (root / name).unlink(missing_ok=True)
         config = {
@@ -872,22 +900,32 @@ class Worker:
             uid = 300000 + row['sequence']
             root = self.root(agent)
             if op == 'maintenance_snapshot':
-                if phase == 'snapshot':
-                    if sha256_file(self.pre_v2(agent)) != current['pre_v2_sha256']:
-                        raise ValueError('snapshot_mismatch')
-                    return {'phase': phase, 'sha256': current['pre_v2_sha256']}
-                if phase != 'stopped':
+                if phase not in ('stopped', 'snapshot'):
                     raise ValueError('maintenance_phase')
-                self.stopped_for_maintenance(agent)
                 target = self.pre_v2(agent)
-                target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                 partial = target.with_name(target.name + '.partial')
+                first = self.one('SELECT sha256 FROM pre_v2_snapshots WHERE agent=?', (agent,))
+                if first:
+                    # Never overwritten: the first copy, taken under v1, stays the rollback's only source.
+                    if not target.exists() and partial.exists() and sha256_file(partial) == first[0]:
+                        os.replace(partial, target)
+                        fsync_directory(target.parent)
+                    if not target.exists() or sha256_file(target) != first[0]:
+                        raise ValueError('snapshot_mismatch')
+                    self.set_phase(agent, 'snapshot', pre_v2_sha256=first[0])
+                    return {'phase': 'snapshot', 'sha256': first[0], 'reused': True}
+                # The first copy only from a workspace that never ran under v2.
+                if self.rootfs_version(agent) != 'v1':
+                    raise ValueError('snapshot_requires_v1')
+                self.stopped_for_maintenance(agent)
+                target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                 partial.unlink(missing_ok=True)
                 source_hash = sparse_copy(root / 'workspace.ext4', partial)
                 if sha256_file(partial) != source_hash:
                     partial.unlink()
                     raise ValueError('snapshot_mismatch')
                 os.chmod(partial, 0o600)
+                self.write('INSERT INTO pre_v2_snapshots VALUES (?,?,?)', (agent, source_hash, time.time()))
                 os.replace(partial, target)
                 fsync_directory(target.parent)
                 self.set_phase(agent, 'snapshot', pre_v2_sha256=source_hash)
@@ -895,15 +933,21 @@ class Worker:
             if op == 'maintenance_journal':
                 if phase == 'journal':
                     return {'phase': phase}
-                if phase != 'snapshot':
+                if phase not in ('snapshot', 'journal_creating'):
                     raise ValueError('maintenance_phase')
                 journal = root / 'journal.ext4'
-                # Never booted yet in this phase: a journal left by an interruption is still empty.
-                journal.unlink(missing_ok=True)
-                make_disk(journal)
-                os.chown(journal, uid, uid)
-                os.chmod(journal, 0o600)
-                fsync_directory(root)
+                if phase == 'snapshot' and journal.exists():
+                    # A journal a v2 boot already used keeps its receipts.
+                    self.verified_disk(agent, journal)
+                else:
+                    # Recorded first: only a journal this phase was creating is ever recreated.
+                    self.set_phase(agent, 'journal_creating')
+                    journal.unlink(missing_ok=True)
+                    make_disk(journal)
+                    self.record_disk(agent, journal)
+                    os.chown(journal, uid, uid)
+                    os.chmod(journal, 0o600)
+                    fsync_directory(root)
                 self.set_phase(agent, 'journal')
                 return {'phase': 'journal'}
             if op == 'maintenance_swap':
@@ -915,7 +959,8 @@ class Worker:
                 self.set_phase(agent, 'swapped')
                 return {'phase': 'swapped', 'version': self.rootfs_version(agent)}
             if op == 'maintenance_rollback':
-                if not current['pre_v2_sha256'] or phase in ('stopped',):
+                first = self.one('SELECT sha256 FROM pre_v2_snapshots WHERE agent=?', (agent,))
+                if not first or phase in ('stopped',):
                     raise ValueError('maintenance_phase')
                 self.stopped_for_maintenance(agent)
                 # Recorded first: an interruption anywhere below leaves a phase no probe or boot accepts.
@@ -924,15 +969,16 @@ class Worker:
                 restoring = root / 'workspace.ext4.restore'
                 restoring.unlink(missing_ok=True)
                 sparse_copy(self.pre_v2(agent), restoring)
-                if sha256_file(restoring) != current['pre_v2_sha256']:
+                if sha256_file(restoring) != first[0]:
                     restoring.unlink()
                     raise ValueError('restore_mismatch')
                 os.chown(restoring, uid, uid)
                 os.chmod(restoring, 0o600)
                 os.replace(restoring, root / 'workspace.ext4')
                 fsync_directory(root)
+                self.record_disk(agent, root / 'workspace.ext4')
                 self.write('UPDATE machines SET protocol_generation=NULL WHERE id=?', (agent,))
-                self.set_phase(agent, 'rollback_restored')
+                self.set_phase(agent, 'rollback_restored', pre_v2_sha256=first[0])
                 return {'phase': 'rollback_restored', 'version': self.rootfs_version(agent)}
             if op == 'maintenance_probe':
                 return self.probe(agent, current, request)
@@ -948,7 +994,12 @@ class Worker:
         upgrade = phase in ('swapped', 'probed')
         if not upgrade and phase not in ('rollback_restored', 'rollback_probed'):
             raise ValueError('maintenance_phase')
-        if phase == 'rollback_restored' and sha256_file(self.root(agent) / 'workspace.ext4') != current['pre_v2_sha256']:
+        path = request.get('path')
+        if not isinstance(path, str):
+            # A known file read back is part of every probe, upgrade or rollback.
+            raise ValueError('probe_path_required')
+        first = self.one('SELECT sha256 FROM pre_v2_snapshots WHERE agent=?', (agent,))
+        if phase == 'rollback_restored' and (not first or sha256_file(self.root(agent) / 'workspace.ext4') != first[0]):
             # The v1 guest only boots on the disk the agent UID never controlled.
             raise ValueError('restore_unverified')
         status = self._ensure(agent, maintenance=True)
@@ -962,10 +1013,8 @@ class Worker:
             if ran['state'] != 'recorded' or ran['result'].get('exit_code') != 0:
                 raise ValueError('probe_failed')
             report['run'] = ran['result']
-        path = request.get('path')
-        if path is not None:
-            report['read'] = {k: v for k, v in self.guest(self.get(agent), 'read', 'probe-read-' + str(uuid.uuid4()),
-                                                          path=path).items() if k in ('path', 'sha256')}
+        report['read'] = {k: v for k, v in self.guest(self.get(agent), 'read', 'probe-read-' + str(uuid.uuid4()),
+                                                      path=path).items() if k in ('path', 'sha256')}
         self.set_phase(agent, 'probed' if upgrade else 'rollback_probed', probe=json.dumps(report))
         return {'phase': 'probed' if upgrade else 'rollback_probed', **report}
 

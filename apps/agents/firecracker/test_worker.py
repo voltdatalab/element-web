@@ -508,6 +508,18 @@ class DiskTests(unittest.TestCase):
         self.assertFalse((self.root / 'journal.ext4').exists())
 
 
+    def test_a_disk_replaced_after_creation_is_refused(self):
+        self.disks()
+        journal = self.root / 'journal.ext4'
+        journal.unlink()
+        os.link(self.root / 'workspace.ext4', journal)
+        with self.assertRaisesRegex(ValueError, 'disk_unverified'):
+            self.disks()
+        journal.unlink()
+        journal.symlink_to(self.root / 'workspace.ext4')
+        with self.assertRaisesRegex(ValueError, 'disk_unverified'):
+            self.disks()
+
 class MaintenanceTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -562,7 +574,7 @@ class MaintenanceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'maintenance_phase'):
             self.op('maintenance_swap')
         with self.assertRaisesRegex(ValueError, 'maintenance_phase'):
-            self.op('maintenance_probe')
+            self.op('maintenance_probe', path='a.txt')
         snapshot = self.op('maintenance_snapshot')
         self.assertEqual(self.w.pre_v2(self.agent).read_bytes(), self.before)
         self.assertEqual(snapshot['sha256'], hashlib.sha256(self.before).hexdigest())
@@ -583,8 +595,10 @@ class MaintenanceTests(unittest.TestCase):
     def test_v2_probe_needs_protocol_2(self):
         for op in ('maintenance_begin', 'maintenance_snapshot', 'maintenance_journal', 'maintenance_swap'):
             self.op(op)
-        with self.assertRaisesRegex(ValueError, 'probe_failed'):
+        with self.assertRaisesRegex(ValueError, 'probe_path_required'):
             self.op('maintenance_probe')
+        with self.assertRaisesRegex(ValueError, 'probe_failed'):
+            self.op('maintenance_probe', path='a.txt')
         with self.assertRaisesRegex(ValueError, 'maintenance_phase'):
             self.op('maintenance_end')
 
@@ -592,7 +606,7 @@ class MaintenanceTests(unittest.TestCase):
         for op in ('maintenance_begin', 'maintenance_snapshot', 'maintenance_journal', 'maintenance_swap'):
             self.op(op)
         self.w.protocol = 2
-        self.op('maintenance_probe')
+        self.op('maintenance_probe', path='a.txt')
         (self.root / 'workspace.ext4').write_bytes(b'disk touched by the agent UID under v2')
         def interrupted(source, target):
             Path(target).write_bytes(b'partial')
@@ -603,7 +617,7 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(self.w.rootfs_version(self.agent), 'v1')
         boots = self.w.boots
         with self.assertRaisesRegex(ValueError, 'maintenance_phase'):
-            self.op('maintenance_probe')
+            self.op('maintenance_probe', path='a.txt')
         self.ordinary_calls_refused()
         self.assertEqual(self.w.boots, boots)
         # Repeated after the interruption: the restored copy is checked before any boot.
@@ -621,8 +635,46 @@ class MaintenanceTests(unittest.TestCase):
         (self.root / 'workspace.ext4').write_bytes(b'changed after restore')
         boots = self.w.boots
         with self.assertRaisesRegex(ValueError, 'restore_unverified'):
-            self.op('maintenance_probe')
+            self.op('maintenance_probe', path='a.txt')
         self.assertEqual(self.w.boots, boots)
+
+    def upgrade(self):
+        for op in ('maintenance_begin', 'maintenance_snapshot', 'maintenance_journal', 'maintenance_swap'):
+            self.op(op)
+        self.w.protocol = 2
+        self.op('maintenance_probe', path='a.txt')
+        self.op('maintenance_end')
+
+    def test_second_maintenance_never_replaces_the_first_snapshot_and_rollback_restores_it(self):
+        self.upgrade()
+        first = self.w.pre_v2(self.agent).read_bytes()
+        # Under v2 the agent UID controls the workspace.
+        (self.root / 'workspace.ext4').write_bytes(b'workspace the agent UID controlled under v2')
+        self.op('maintenance_begin')
+        self.assertTrue(self.op('maintenance_snapshot')['reused'])
+        self.assertEqual(self.w.pre_v2(self.agent).read_bytes(), first)
+        self.op('maintenance_rollback')
+        self.assertEqual((self.root / 'workspace.ext4').read_bytes(), self.before)
+        self.w.protocol = None
+        self.op('maintenance_probe', path='a.txt')
+        self.op('maintenance_end')
+        self.assertEqual(self.w.pre_v2(self.agent).read_bytes(), first)
+
+    def test_the_first_snapshot_needs_the_v1_rootfs(self):
+        os.unlink(self.root / 'rootfs.ext4')
+        os.link(worker.ASSETS / 'rootfs-v2.ext4', self.root / 'rootfs.ext4')
+        self.op('maintenance_begin')
+        with self.assertRaisesRegex(ValueError, 'snapshot_requires_v1'):
+            self.op('maintenance_snapshot')
+        self.assertFalse(self.w.pre_v2(self.agent).exists())
+
+    def test_a_journal_already_used_by_v2_keeps_its_receipts(self):
+        self.upgrade()
+        (self.root / 'journal.ext4').write_bytes(b'receipts')
+        self.op('maintenance_begin')
+        self.op('maintenance_snapshot')
+        self.op('maintenance_journal')
+        self.assertEqual((self.root / 'journal.ext4').read_bytes(), b'receipts')
 
     def test_begin_checks_the_asset_hashes(self):
         (worker.ASSETS / 'rootfs-v2.ext4').write_bytes(b'tampered')
