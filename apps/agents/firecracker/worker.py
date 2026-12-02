@@ -181,6 +181,9 @@ class Worker:
             CREATE TABLE IF NOT EXISTS disks (agent TEXT NOT NULL, name TEXT NOT NULL, inode INTEGER NOT NULL,
                 PRIMARY KEY(agent, name));
         ''')
+        if not self.db.execute("SELECT 1 FROM pragma_table_info('disks') WHERE name='epoch'").fetchone():
+            # Identity of a workspace's content: renewed whenever the worker creates or restores the disk.
+            self.db.execute('ALTER TABLE disks ADD COLUMN epoch TEXT')
         if not self.db.execute("SELECT 1 FROM pragma_table_info('machines') WHERE name='protocol_generation'").fetchone():
             # The generation whose guest confirmed protocol 2 by an authenticated status; `run` needs it.
             self.db.execute('ALTER TABLE machines ADD COLUMN protocol_generation TEXT')
@@ -328,7 +331,26 @@ class Worker:
                 'protocol': 2 if row['protocol_generation'] == row['generation'] else 1}
 
     def record_disk(self, agent, path):
-        self.write('INSERT OR REPLACE INTO disks VALUES (?,?,?)', (agent, path.name, path.lstat().st_ino))
+        """Inode of a disk the worker just created or restored, with a new epoch: the guest takes ownership of a
+        workspace again whenever its epoch changes (a rollback restores a disk the agent UID does not own)."""
+        self.write('INSERT OR REPLACE INTO disks (agent,name,inode,epoch) VALUES (?,?,?,?)',
+                   (agent, path.name, path.lstat().st_ino, str(uuid.uuid4())))
+
+    def workspace_epoch(self, agent):
+        row = self.one("SELECT epoch FROM disks WHERE agent=? AND name='workspace.ext4'", (agent,))
+        if row and row[0]:
+            return row[0]
+        if row:
+            # A record from before epochs: one epoch from now on.
+            self.write("UPDATE disks SET epoch=? WHERE agent=? AND name='workspace.ext4'", (str(uuid.uuid4()), agent))
+        else:
+            self.record_disk(agent, self.root(agent) / 'workspace.ext4')
+        return self.one("SELECT epoch FROM disks WHERE agent=? AND name='workspace.ext4'", (agent,))[0]
+
+    def boot_args(self, row):
+        return ('console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda ro init=/init '
+                f"clawdia_token={row['token']} clawdia_generation={row['generation']} "
+                f"clawdia_workspace={self.workspace_epoch(row['id'])}")
 
     def verified_disk(self, agent, path):
         """The file the worker created: a regular file, never a link, with the recorded inode."""
@@ -390,9 +412,7 @@ class Worker:
         for name in ('api.sock', 'vsock', 'firecracker.pid'):
             (root / name).unlink(missing_ok=True)
         config = {
-            'boot-source': {'kernel_image_path': '/vmlinux', 'boot_args':
-                'console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda ro init=/init '
-                f"clawdia_token={row['token']} clawdia_generation={row['generation']}"},
+            'boot-source': {'kernel_image_path': '/vmlinux', 'boot_args': self.boot_args(row)},
             'drives': drives,
             'machine-config': {'vcpu_count': 1, 'mem_size_mib': 256, 'smt': False},
             'vsock': {'guest_cid': row['sequence'] + 3, 'uds_path': '/vsock'}
@@ -1013,8 +1033,28 @@ class Worker:
             if ran['state'] != 'recorded' or ran['result'].get('exit_code') != 0:
                 raise ValueError('probe_failed')
             report['run'] = ran['result']
-        report['read'] = {k: v for k, v in self.guest(self.get(agent), 'read', 'probe-read-' + str(uuid.uuid4()),
-                                                      path=path).items() if k in ('path', 'sha256')}
+        machine = self.get(agent)
+        known = self.guest(machine, 'read', 'probe-read-' + str(uuid.uuid4()), path=path)
+        report['read'] = {k: v for k, v in known.items() if k in ('path', 'sha256')}
+        if upgrade:
+            # A write as the agent UID, as write_file does, in a test file the probe then removes.
+            name = f'probe-write-{uuid.uuid4().hex}.txt'
+            written = self.guest(machine, 'write', 'probe-write-' + str(uuid.uuid4()), path=name, content='sonda')
+            key = 'probe-' + str(uuid.uuid4())
+            removed = self.run(agent, key, {'command': f'rm -- {name}', 'timeoutS': 5, 'workdir': '.',
+                                            'eventId': key, 'deadlineMs': (time.time() + 90) * 1000},
+                               maintenance=True)
+            if (written.get('path') != name or removed['state'] != 'recorded'
+                    or removed['result'].get('exit_code') != 0):
+                raise ValueError('probe_failed')
+            report['write'] = {'path': name, 'removed': True}
+        else:
+            # v1 writes as root and has no delete: the known file is written back with its own content.
+            rewritten = self.guest(machine, 'write', 'probe-write-' + str(uuid.uuid4()), path=path,
+                                   content=known.get('content'))
+            if rewritten.get('sha256') != known.get('sha256'):
+                raise ValueError('probe_failed')
+            report['write'] = {'path': path, 'sha256': rewritten.get('sha256')}
         self.set_phase(agent, 'probed' if upgrade else 'rollback_probed', probe=json.dumps(report))
         return {'phase': 'probed' if upgrade else 'rollback_probed', **report}
 

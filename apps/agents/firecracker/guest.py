@@ -539,18 +539,20 @@ def execute(request, database):
     raise ValueError('operation_not_supported')
 
 
-def take_workspace(database, root=None, uid=None):
-    """First v2 boot: the workspace passes to the agent UID, without following any link. The pre-v2 copy was taken
-    by the operator before this boot."""
+def take_workspace(database, root=None, uid=None, epoch=''):
+    """The workspace passes to the agent UID, without following any link, on the first v2 boot of each workspace
+    epoch. The worker renews the epoch when it creates or restores the disk: after a rollback and a new upgrade, the
+    restored disk is taken again even though this journal already took an earlier one."""
     root = root or ROOT
     uid = AGENT_UID if uid is None else uid
-    if database.execute("SELECT 1 FROM meta WHERE key='workspace_owner'").fetchone():
+    owner = json.dumps({'uid': uid, 'epoch': epoch})
+    if database.execute("SELECT 1 FROM meta WHERE key='workspace_owner' AND value=?", (owner,)).fetchone():
         return False
     os.chown(root, uid, uid, follow_symlinks=False)
     for directory, folders, files in os.walk(root, followlinks=False):
         for name in folders + files:
             os.chown(os.path.join(directory, name), uid, uid, follow_symlinks=False)
-    database.execute("INSERT INTO meta VALUES ('workspace_owner', ?)", (str(uid),))
+    database.execute("INSERT OR REPLACE INTO meta VALUES ('workspace_owner', ?)", (owner,))
     return True
 
 
@@ -587,8 +589,8 @@ def serve(conn, peer, token, generation, database):
 def main():
     signal.signal(signal.SIGPIPE, signal.SIG_IGN)
     database = open_journal()
-    take_workspace(database)
     cmdline = dict(x.split('=', 1) for x in Path('/proc/cmdline').read_text().split() if '=' in x)
+    take_workspace(database, epoch=cmdline.get('clawdia_workspace', ''))
     token = cmdline['clawdia_token']
     generation = cmdline['clawdia_generation']
     server = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)

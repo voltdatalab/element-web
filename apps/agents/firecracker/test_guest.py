@@ -410,6 +410,16 @@ class ProtocolTests(GuestBase):
         self.assertFalse([p for p in OPENED if 'clawdia-receipts' in p], OPENED)
         self.assertFalse([p for p in OPENED if p.startswith(str(guest.ROOT)) and 'sqlite' in p], OPENED)
 
+    def test_workspace_ownership_is_taken_again_for_a_new_epoch(self):
+        calls = []
+        with patch('guest.os.chown', side_effect=lambda path, uid, gid, follow_symlinks=True: calls.append(path)):
+            self.assertTrue(guest.take_workspace(self.db, uid=1000, epoch='disco-1'))
+            self.assertFalse(guest.take_workspace(self.db, uid=1000, epoch='disco-1'))
+            # The worker restored the disk (rollback) and renewed its epoch: taken again.
+            self.assertTrue(guest.take_workspace(self.db, uid=1000, epoch='disco-2'))
+            self.assertFalse(guest.take_workspace(self.db, uid=1000, epoch='disco-2'))
+        self.assertEqual(calls.count(str(guest.ROOT)) + calls.count(guest.ROOT), 2)
+
     def test_workspace_ownership_is_taken_once_without_following_links(self):
         (guest.ROOT / 'dir').mkdir()
         (guest.ROOT / 'dir/file').write_text('x')

@@ -13,6 +13,8 @@ from types import SimpleNamespace
 from unittest.mock import call, patch
 import unittest
 import uuid
+import sqlite3
+import guest
 import worker
 
 
@@ -520,6 +522,51 @@ class DiskTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'disk_unverified'):
             self.disks()
 
+class OwnershipWorker(FakeWorker):
+    """Emulates the guest's workspace ownership: each workspace disk (by inode) starts owned by root; a v2 boot runs
+    the real take_workspace with the journal it keeps across boots and the epoch the worker puts on the command line;
+    a v2 write, like write_file as UID 1000, fails on a disk the agent does not own."""
+
+    def __init__(self):
+        super().__init__()
+        self.journal_db = sqlite3.connect(':memory:')
+        self.journal_db.execute('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+        self.owner = {}
+        self.files = {}
+        self.empty = worker.BASE / 'empty-workspace'
+        self.empty.mkdir(exist_ok=True)
+
+    def disk(self, agent):
+        return (self.root(agent) / 'workspace.ext4').stat().st_ino
+
+    def boot(self, row, maintenance=False):
+        super().boot(row, maintenance)
+        agent = row['id']
+        if self.rootfs_version(agent) != 'v2':
+            return
+        inode = self.disk(agent)
+        epoch = self.workspace_epoch(agent)
+        with patch('guest.os.chown', side_effect=lambda path, uid, gid, follow_symlinks=True:
+                   self.owner.__setitem__(inode, uid)):
+            guest.take_workspace(self.journal_db, root=self.empty, uid=1000, epoch=epoch)
+
+    def guest(self, row, op, key, timeout=10, **args):
+        agent = row['id']
+        if op not in ('read', 'write', 'run'):
+            return super().guest(row, op, key, timeout, **args)
+        files = self.files.setdefault(self.disk(agent), {'a.txt': 'conhecido'})
+        if op == 'write':
+            if self.rootfs_version(agent) == 'v2' and self.owner.get(self.disk(agent)) != 1000:
+                raise ValueError('guest_operation_failed')
+            files[args['path']] = args['content']
+        if op in ('read', 'write'):
+            content = files[args['path']]
+            return {'path': args['path'], 'content': content, 'sha256': hashlib.sha256(content.encode()).hexdigest()}
+        if op == 'run' and args['command'].startswith('rm -- '):
+            files.pop(args['command'][len('rm -- '):])
+        return super().guest(row, op, key, timeout, **args)
+
+
 class MaintenanceTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -533,7 +580,7 @@ class MaintenanceTests(unittest.TestCase):
             (worker.ASSETS / name).write_bytes(content)
         (worker.ASSETS / 'assets.sha256').write_text(''.join(
             f'{hashlib.sha256(c).hexdigest()}  {n}\n' for n, c in (('rootfs.ext4', b'v1'), ('rootfs-v2.ext4', b'v2'))))
-        self.w = FakeWorker()
+        self.w = OwnershipWorker()
         self.addCleanup(self.w.db.close)
         self.agent = str(uuid.uuid4())
         self.w.protocol = None
@@ -581,7 +628,7 @@ class MaintenanceTests(unittest.TestCase):
         self.op('maintenance_journal')
         self.assertEqual(self.op('maintenance_swap')['version'], 'v2')
         # The worker restarts between the rename and the probe: the maintenance is still there.
-        reopened = FakeWorker()
+        reopened = OwnershipWorker()
         self.addCleanup(reopened.db.close)
         self.w = reopened
         self.ordinary_calls_refused()
@@ -675,6 +722,44 @@ class MaintenanceTests(unittest.TestCase):
         self.op('maintenance_snapshot')
         self.op('maintenance_journal')
         self.assertEqual((self.root / 'journal.ext4').read_bytes(), b'receipts')
+
+    def test_upgrade_after_a_rollback_takes_the_restored_workspace_again_and_writes(self):
+        self.upgrade()
+        self.assertEqual(self.w.owner[self.w.disk(self.agent)], 1000)
+        self.w.handle({'agentId': self.agent, 'op': 'write', 'requestId': 'w1', 'path': 'b.txt', 'content': 'x'},
+                      peer_uid=1000)
+        # Rollback to v1: the restored disk is not the agent's, and the journal keeps its old mark.
+        self.op('maintenance_begin')
+        self.op('maintenance_snapshot')
+        self.op('maintenance_rollback')
+        self.w.protocol = None
+        rollback = self.op('maintenance_probe', path='a.txt')
+        self.assertEqual(rollback['write']['sha256'], rollback['read']['sha256'])
+        self.op('maintenance_end')
+        # v2 again: the probe writes as the agent, and so does write_file afterwards.
+        for op in ('maintenance_begin', 'maintenance_snapshot', 'maintenance_journal', 'maintenance_swap'):
+            self.op(op)
+        self.w.protocol = 2
+        probe = self.op('maintenance_probe', path='a.txt')
+        self.assertTrue(probe['write']['removed'])
+        self.assertNotIn(probe['write']['path'], self.w.files[self.w.disk(self.agent)])
+        self.op('maintenance_end')
+        self.assertEqual(self.w.owner[self.w.disk(self.agent)], 1000)
+        self.w.handle({'agentId': self.agent, 'op': 'write', 'requestId': 'w2', 'path': 'c.txt', 'content': 'y'},
+                      peer_uid=1000)
+
+    def test_the_workspace_epoch_is_on_the_command_line_and_renewed_by_a_rollback(self):
+        def epoch():
+            args = dict(x.split('=', 1) for x in self.w.boot_args(self.w.get(self.agent)).split() if '=' in x)
+            return args['clawdia_workspace']
+        before = epoch()
+        self.assertEqual(before, self.w.workspace_epoch(self.agent))
+        self.upgrade()
+        self.assertEqual(epoch(), before)
+        self.op('maintenance_begin')
+        self.op('maintenance_snapshot')
+        self.op('maintenance_rollback')
+        self.assertNotEqual(epoch(), before)
 
     def test_begin_checks_the_asset_hashes(self):
         (worker.ASSETS / 'rootfs-v2.ext4').write_bytes(b'tampered')
