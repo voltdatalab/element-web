@@ -761,3 +761,67 @@ void test("the handoff records no delegation or agent marks", async (t) => {
         db.close();
     }
 });
+
+void test("an export with no saved cursor is refused before writing, and says how to proceed", async (t) => {
+    const { dir, store, agentId } = state(t);
+    // Created before the export and never synced by this binary: an empty export would have no inventory.
+    store.close();
+    const json = path.join(dir, agentId, "matrix.json");
+    writeMatrixFile(json, { syncToken: "c0", filter: null, kvStore: {} });
+    const refused = cli("sync-export", dir);
+    assert.equal(refused.status, 1);
+    assert.deepEqual(String(refused.stderr).trim().split("\n"), [
+        "Turn recovery operation refused: sync_export_no_saved_cursor",
+        "Deixe esta versão sincronizar os agentes e salvar os cursores, e repita o sync-export.",
+    ]);
+    assert.equal(String(refused.stdout), "");
+    assert.equal(handoffState(dir, agentId), undefined);
+    assert.deepEqual(readMatrixFile(json), { syncToken: "c0", filter: null, kvStore: {} });
+    await assert.rejects(syncExport(dir), /sync_export_no_saved_cursor/u);
+});
+
+void test("the import keeps saved_at: only a real /sync of this binary moves it", async (t) => {
+    const { dir, agentId, json } = saved(t, "c1", "c0");
+    const before = new AgentStore(path.join(dir, "agents.sqlite"));
+    before.database.prepare("UPDATE matrix_sync SET saved_at=1000 WHERE agent_id=?").run(agentId);
+    before.close();
+    await syncExport(dir);
+    new SimpleFsStorageProvider(json).setSyncToken("c2");
+    assert.deepEqual(await syncImport(dir), { imported: 1, kept: 0, discontinuous: 1 });
+    const after = new AgentStore(path.join(dir, "agents.sqlite"));
+    try {
+        assert.deepEqual(
+            { ...after.database.prepare("SELECT token,saved_at FROM matrix_sync WHERE agent_id=?").get(agentId) },
+            { token: "c2", saved_at: 1000 },
+        );
+    } finally {
+        after.close();
+    }
+});
+
+void test("a matrix.json that is a link is never followed and is a classified refusal", async (t) => {
+    const { dir, agentId, json } = saved(t, "c1", "c0");
+    await syncExport(dir);
+    const elsewhere = path.join(dir, "elsewhere.json");
+    fs.renameSync(json, elsewhere);
+    fs.symlinkSync(elsewhere, json);
+    await assert.rejects(syncImport(dir), /sync_import_unverified/u);
+    const run = cli("sync-import", dir);
+    assert.equal(run.status, 1);
+    assert.equal(String(run.stderr).trim(), "Turn recovery operation refused: sync_import_unverified");
+    const refused = startService(dir);
+    assert.equal(refused.stdout, "");
+    assert.ok(refused.stderr.includes("sync_import_unverified"), refused.stderr);
+    assert.ok(refused.stderr.includes("Agent service startup failed sync_handoff_pending"), refused.stderr);
+    assert.equal(handoffState(dir, agentId), "pending");
+    assert.equal(cursor(dir, agentId), "c1");
+});
+
+void test("cancel-awaiting on a store that never had an export says there is no pending handoff", async (t) => {
+    const { dir, agentId } = saved(t, "c1", "c0");
+    awaiting(dir, agentId, "ffff0001");
+    const run = cli("cancel-awaiting", dir);
+    assert.equal(run.status, 1);
+    assert.equal(String(run.stderr).trim(), "Turn recovery operation refused: sync_cancel_without_pending_handoff");
+    assert.equal(delegationState(dir, agentId, "ffff0001"), "awaiting_owner");
+});
