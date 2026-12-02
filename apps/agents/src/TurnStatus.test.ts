@@ -320,6 +320,8 @@ function managerFixture(
     encrypt: (content: { msgtype?: string }) => Promise<unknown> = async (content) => content,
     /** Each membership lookup takes one turn of the event loop, as a real request would. */
     slowMembers = false,
+    /** `ELEMENT_AGENTS_TURN_STATUS`: these tests cover the status itself, so it is on unless a test turns it off. */
+    turnStatus = true,
 ) {
     const dir = mkdtempSync(path.join(tmpdir(), "turn-status-dm-"));
     const store = new AgentStore(path.join(dir, "agents.sqlite"));
@@ -377,7 +379,14 @@ function managerFixture(
         }
     }
     const manager = new Manager(
-        { stateDir: dir, model: "faux-1", homeserver: "https://invalid.test", serverName: "test", adminToken: "" },
+        {
+            stateDir: dir,
+            model: "faux-1",
+            homeserver: "https://invalid.test",
+            serverName: "test",
+            adminToken: "",
+            turnStatus,
+        },
         store,
     );
     t.after(async () => {
@@ -623,4 +632,58 @@ void test("status: one edit per text across reconciliations, the same transactio
         "Trabalhando · 0 s · ferramenta: read_file · 1 ferramenta",
         "Concluído · 2 s · 1 ferramenta",
     ]);
+});
+
+void test("status off (default): no status is ever encrypted, in long, tool or recovered turns; orphans stay as they are", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+    const encrypted: (string | undefined)[] = [];
+    const f = managerFixture(
+        t,
+        undefined,
+        async (content) => {
+            encrypted.push(content.msgtype);
+            return content;
+        },
+        false,
+        false,
+    );
+    // A status left working by an earlier run with the status on, whose turn has since been delivered.
+    f.store.admit(f.agent, "$old", "pedido antigo");
+    f.store.beginExecution("$old");
+    f.store.answer("$old", "resposta antiga");
+    f.store.beginDelivery("$old");
+    f.store.delivered("$old");
+    f.store.statusSent(f.agent.id, "$old", "turn", "$old-status", "Trabalhando · 30 s", Date.now() - 60_000);
+    f.faux.setResponses([
+        // A turn longer than the 20 s threshold.
+        async () => {
+            await new Promise((resolve) => setTimeout(resolve, 25_000));
+            return fauxAssistantMessage("resposta longa");
+        },
+        fauxAssistantMessage(fauxToolCall("restart_machine", {}), { stopReason: "toolUse" }),
+        fauxAssistantMessage("resposta da ferramenta"),
+    ]);
+    const bot = await f.manager.recover(f.agent);
+    f.emit("$long", "demore");
+    const drained = f.manager.drain(f.agent, bot);
+    for (let i = 0; i < 60 && !f.log.includes("answer:resposta longa"); i++) {
+        t.mock.timers.tick(1_000);
+        await flush();
+    }
+    await drained;
+    f.emit("$tool", "reinicie a máquina");
+    await f.manager.drain(f.agent, bot);
+    for (let i = 0; i < 30; i++) {
+        t.mock.timers.tick(1_000);
+        await flush();
+    }
+    assert.deepEqual(
+        f.log.filter((entry) => !entry.startsWith("typing:")),
+        ["answer:resposta longa", "answer:resposta da ferramenta"],
+    );
+    assert.ok(!encrypted.includes("m.notice"));
+    assert.equal(f.store.workingStatuses(f.agent.id).length, 1);
+    assert.equal(f.store.turnStatus(f.agent.id, "$old")?.sent_text, "Trabalhando · 30 s");
+    assert.equal(f.store.turnStatus(f.agent.id, "$long"), undefined);
+    assert.equal(f.store.turnStatus(f.agent.id, "$tool"), undefined);
 });

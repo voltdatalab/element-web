@@ -52,6 +52,11 @@ export interface AgentConfig {
     modelTiers?: ModelTiers;
     /** The secret barrier; on unless explicitly false (`ELEMENT_AGENTS_SECRET_BARRIER=0`, emergency only). */
     secretBarrier?: boolean;
+    /**
+     * The encrypted DM status message; off unless explicitly true (`ELEMENT_AGENTS_TURN_STATUS=1`). Off, the status
+     * board is never built: no status is encrypted, edited or reconciled, and only typing shows activity.
+     */
+    turnStatus?: boolean;
 }
 
 /** Provision and run the private Matrix device and Pi conversation of each agent. */
@@ -256,23 +261,30 @@ export class AgentManager {
             if (this.config.secretBarrier !== false) this.store.reinspectPending(agent.id);
             if (children) await children.recover();
             this.typing.set(agent.id, matrixTyping(bot, agent.room_id!));
-            const statuses = new StatusBoard(agent.id, this.store, {
-                audience: async () => !this.closing && (await this.privateAudience(agent, bot)),
-                busy: () => this.store.dmReplyPending(agent.id),
-                encrypt: (content) => bot.crypto.encryptRoomEvent(agent.room_id!, "m.room.message", content),
-                send: async (transaction, encrypted) => {
-                    const sent = (await bot.doRequest(
-                        "PUT",
-                        `/_matrix/client/v3/rooms/${encodeURIComponent(agent.room_id!)}/send/m.room.encrypted/${transaction}`,
-                        null,
-                        encrypted,
-                    )) as { event_id?: unknown } | undefined;
-                    return typeof sent?.event_id === "string" ? sent.event_id : undefined;
-                },
-            });
-            this.statuses.set(agent.id, statuses);
-            // Receipts are classified now, after recovery and before any new turn can run.
-            statuses.capture();
+            // An encryption already under way holds the SDK's locks through key queries and claims, which can hold the
+            // answer for minutes: the encrypted status stays off unless the operator turns it on.
+            const statuses =
+                this.config.turnStatus !== true
+                    ? undefined
+                    : new StatusBoard(agent.id, this.store, {
+                          audience: async () => !this.closing && (await this.privateAudience(agent, bot)),
+                          busy: () => this.store.dmReplyPending(agent.id),
+                          encrypt: (content) => bot.crypto.encryptRoomEvent(agent.room_id!, "m.room.message", content),
+                          send: async (transaction, encrypted) => {
+                              const sent = (await bot.doRequest(
+                                  "PUT",
+                                  `/_matrix/client/v3/rooms/${encodeURIComponent(agent.room_id!)}/send/m.room.encrypted/${transaction}`,
+                                  null,
+                                  encrypted,
+                              )) as { event_id?: unknown } | undefined;
+                              return typeof sent?.event_id === "string" ? sent.event_id : undefined;
+                          },
+                      });
+            if (statuses) {
+                this.statuses.set(agent.id, statuses);
+                // Receipts are classified now, after recovery and before any new turn can run.
+                statuses.capture();
+            }
             const machine = this.machine(agent);
             if (machine && !recoveryOnly && !this.store.machineProvisioned(agent.id))
                 await this.prepareMachine(agent.id, machine);
@@ -435,7 +447,7 @@ export class AgentManager {
             );
             await bot.start();
             // The classifications captured before the device started, each confirmed again by its receipt.
-            statuses.reconcile();
+            statuses?.reconcile();
             if (!machine || this.store.machineProvisioned(agent.id)) this.store.status(agent.id, "ready");
             void this.drain(agent, bot);
             return bot;

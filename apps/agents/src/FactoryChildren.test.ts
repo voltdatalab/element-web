@@ -100,8 +100,7 @@ void test("service dispatch binds child usage and orphan recovery to separate SQ
         getJoinedRoomMembers: async () => [a.owner, `@clawdia_${a.id.replaceAll("-", "")}:test`],
         crypto: { encryptRoomEvent: async (_r: string, _t: string, body: unknown) => body },
         doRequest: async (_m: string, _p: string, _q: unknown, b: { body: string }) => {
-            // The DM activity status (TurnStatus.test.ts) is not under test here.
-            if (!b.body.startsWith("Trabalhando · ")) sent.push(b.body);
+            sent.push(b.body);
             return {};
         },
     });
