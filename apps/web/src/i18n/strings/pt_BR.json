@@ -1494,7 +1494,9 @@
         "video_rooms_faq2_answer": "Sim, a linha do tempo do chat é exibida ao lado do vídeo.",
         "video_rooms_faq2_question": "Posso usar o chat de texto junto com a videochamada?",
         "video_rooms_feedbackSubheading": "Obrigado por experimentar a versão beta. Forneça o máximo de detalhes que você puder para que possamos aprimorá-la.",
-        "wysiwyg_composer": "Editor de texto rico"
+        "wysiwyg_composer": "Editor de texto rico",
+        "agent_artifacts": "Artefatos de agentes",
+        "agent_artifacts_description": "Abre no painel lateral, num ambiente isolado, os arquivos HTML escritos por um agente numa conversa direta. Eles não acessam a rede nem a sua sessão."
     },
     "labs_mjolnir": {
         "advanced_warning": "⚠ Essas configurações são destinadas a usuários avançados.",
