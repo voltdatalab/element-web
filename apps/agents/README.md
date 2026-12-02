@@ -273,6 +273,27 @@ Na subida, antes de o dispositivo sincronizar, o serviço reinspeciona o que foi
 
 A barreira não desfaz o que veio antes dela: a mensagem continua no Synapse e nos clientes, linhas já entregues mantêm o corpo, e os backups antigos saem pela rotação. Para contar, por tipo, os corpos antigos que casam com o detector, com o serviço **parado** ou sobre uma cópia: `node src/secretBarrier.ts count <diretório-de-estado>`. A saída tem só tabela, tipo e quantidade, sem valores nem IDs. `ELEMENT_AGENTS_SECRET_BARRIER=0` desliga a detecção e a reinspeção; use só em emergência.
 
+## Indicador de atividade
+
+Enquanto um turno roda, o agente mostra que está trabalhando, sem texto do modelo e sem mexer nas garantias de recuperação.
+
+**Digitação (DM e sala).** Uma fila por agente e sala envia os sinais em ordem: um `true` atrasado nunca chega depois do `false` que encerra o turno. O `true` sai no início e a cada 20 s, com timeout de 30 s no servidor, e só depois da autorização atual: a DM privada (dono e bot) ou `authorize` da sala, que consulta a sala e suspende o vínculo se a audiência mudou. Se a checagem falha, a fila descarta o `true` e envia `false`. O `false` não exige autorização, é enfileirado antes de cifrar a resposta, tem prazo próprio de 10 s e nunca atrasa a resposta; um pedido que passa do prazo é abandonado, e o servidor expira a digitação em até 30 s. A digitação é um EDU fora da timeline e **não cifrado**: o Synapse da instalação e os membros da sala ficam sabendo quando e por quanto tempo o agente trabalha, sem conteúdo.
+
+**Status (só DM).** Quando o turno passa de 20 s ou chama uma ferramenta, o agente envia um `m.notice` cifrado em resposta ao pedido e o edita no lugar (`m.replace`), no máximo a cada 10 s e só quando o texto muda. O texto usa só campos do serviço: tempo, ferramenta de uma lista fixa (`write_file`, `read_file`, `restart_machine`, `delegate`), o caminho devolvido pela máquina depois do sucesso (até 40 caracteres), a delegação com papel e estação do manifesto, a espera pela aprovação do dono e a contagem de ferramentas. A audiência é conferida antes de cifrar e de novo entre cifrar e o PUT; se falhar, o status para. Ao fim, depois do recibo da entrega, o status vira `Concluído · 1 min 12 s · 3 ferramentas` ou `Falhou · 40 s` e fica no histórico. O status corre numa fila própria: a resposta nunca espera por ele.
+
+**Status órfãos.** `turn_status` guarda o evento do status, o número da última edição (reservado antes do PUT) e o estado (`working` ou `final`); a linha nasce depois do primeiro PUT, então uma queda nesse intervalo deixa o status parado. Na subida, depois da recuperação de turnos e filhos, cada status `working` é decidido pelo recibo durável, lido primeiro em `messages`, também para aprovações:
+
+| Recibo                                                                  | Texto                                                            | Estado final         |
+| ----------------------------------------------------------------------- | ---------------------------------------------------------------- | -------------------- |
+| Resposta gravada, `delivered=0`                                         | `Concluído · a resposta será enviada em seguida`                 | Só depois da entrega |
+| `delivered=1`                                                           | `Concluído`                                                      | Sim                  |
+| `delivered=-3`                                                          | Entrega incerta: conferir a conversa antes de pedir de novo      | Sim                  |
+| `delivered=-2` sem resposta                                             | Execução incerta: pode ter tido efeito e não será repetida       | Sim                  |
+| Aprovação com delegação `failed`/`execution_lost` ou fora de `reserved` | Delegação interrompida: pode ter tido efeito e não será repetida | Sim                  |
+| Aprovação ainda `approved` ou `running` em `reserved`                   | Sem edição: o próprio turno retoma                               | Não                  |
+
+A incerteza sempre vence o texto genérico de conclusão, e nenhum texto sugere reenviar. Sem DM privada, o status fica como está. `turn_status` fica fora das cercas: `status`, `downgrade` e `factory-off` a ignoram.
+
 ## Contadores locais por conversa
 
 Na pasta `apps/agents`, execute `node src/conversationUsage.ts counts <diretório-de-estado>`. A CLI abre somente `agents.sqlite` em modo de leitura. Não cria banco, não inicializa Pi, não consulta o provedor e não expõe endpoint HTTP. `[]` significa nenhuma chamada registrada; um banco ausente ou anterior à migração resulta em erro, não em contadores zerados.
