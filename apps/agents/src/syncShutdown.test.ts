@@ -11,28 +11,28 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { SimpleFsStorageProvider } from "matrix-bot-sdk";
 import { AgentMatrixClient } from "./AgentMatrixClient.ts";
 import { loadFactory } from "./FactoryManifest.ts";
 import { AgentManager } from "./matrix.ts";
 import { PiConversation } from "./pi.ts";
 import { AgentStore } from "./store.ts";
-import type { SharingSync } from "./roomSharingTypes.ts";
+import { AgentSyncStorage, matrixFileDefaults, readMatrixFile, writeMatrixFile } from "./syncCursor.ts";
 
 const DM = "!dm:test";
 const SHARED = "!shared:test";
 const PEER = "@peer:test";
 const GATE = "!gate:test";
 
-/** The SDK client of the service, with only homeserver I/O and (for encrypted rooms) the crypto doubled. */
+/**
+ * The service's client and storage (the cursor in agents.sqlite, its copy in matrix.json), with only homeserver I/O
+ * and the crypto doubled. `processing` is the admission of the batch being processed.
+ */
 class Client extends AgentMatrixClient {
     public processing: Promise<void> = Promise.resolve();
-    protected override processSync(
-        batch: SharingSync,
-        emit?: (event: string, ...payload: unknown[]) => Promise<unknown>,
-    ): Promise<void> {
-        this.processing = super.processSync(batch, emit);
-        return this.processing;
+    public constructor(...args: ConstructorParameters<typeof AgentMatrixClient>) {
+        super(...args);
+        const admit = Reflect.get(this, "admit") as (...batch: unknown[]) => Promise<void>;
+        Reflect.set(this, "admit", (...batch: unknown[]) => (this.processing = admit.apply(this, batch)));
     }
 }
 
@@ -48,9 +48,10 @@ const until = async (condition: () => boolean, what: string): Promise<void> => {
 };
 
 /**
- * Reproduce the shutdown race: the `/sync` long-poll is in flight when `close()` begins, its response arrives after
- * `closing` is set, and the listeners drop its events. Neither `matrix.json` nor `owner_sync` may move past it, and
- * the next start must receive and admit the same batch.
+ * The sync cursor of this branch (`matrix_sync` in agents.sqlite, saved with the owner and room cursors in one
+ * transaction, and its copy in matrix.json) under the shutdown race of the published images: the `/sync` long-poll is
+ * in flight when `close()` begins, or the batch is being admitted, and the listeners drop its events. No cursor may
+ * move past the batch, and the next start must receive and admit it again.
  */
 const timings = {
     /** The long-poll answers after `close()` began: the case reproduced against the published images. */
@@ -81,7 +82,10 @@ for (const timing of Object.keys(timings) as (keyof typeof timings)[])
                         .run(agent.id, SHARED, 1, "active", JSON.stringify([PEER]));
                 const folder = path.join(dir, agent.id);
                 mkdirSync(folder, { recursive: true, mode: 0o700 });
-                new SimpleFsStorageProvider(path.join(folder, "matrix.json")).setSyncToken("before");
+                const matrixJson = path.join(folder, "matrix.json");
+                writeMatrixFile(matrixJson, { ...matrixFileDefaults(), syncToken: "before" });
+                store.saveSyncCursor(agent.id, "before");
+                const cursors = () => [store.syncCursor(agent.id), readMatrixFile(matrixJson)?.syncToken];
                 if (decisions) store.ownerSync(agent.id, "before");
                 const factory = decisions
                     ? await loadFactory(path.join(import.meta.dirname, "factories"), "principal")
@@ -143,11 +147,11 @@ for (const timing of Object.keys(timings) as (keyof typeof timings)[])
                     protected override machine() {
                         return undefined;
                     }
-                    protected override createClient(token: string, folder: string): AgentMatrixClient {
+                    protected override createClient(token: string, folder: string, agentId: string): AgentMatrixClient {
                         const client = new Client(
                             "https://invalid.test",
                             token,
-                            new SimpleFsStorageProvider(path.join(folder, "matrix.json")),
+                            new AgentSyncStorage(path.join(folder, "matrix.json"), store, agentId),
                         );
                         Object.assign(client, {
                             crypto: {
@@ -244,7 +248,7 @@ for (const timing of Object.keys(timings) as (keyof typeof timings)[])
                 await sleep(20);
                 // The listeners dropped the late event, so neither cursor may acknowledge its batch.
                 assert.equal(admitted(), false);
-                assert.equal(new SimpleFsStorageProvider(path.join(folder, "matrix.json")).getSyncToken(), "before");
+                assert.deepEqual(cursors(), ["before", "before"]);
                 assert.equal(store.ownerCursor(agent.id) ?? null, decisions ? "before" : null);
 
                 const second = new Manager(config, store);
@@ -256,7 +260,7 @@ for (const timing of Object.keys(timings) as (keyof typeof timings)[])
                     respond!();
                     await until(admitted, "the redelivered event is admitted");
                     await until(
-                        () => new SimpleFsStorageProvider(path.join(folder, "matrix.json")).getSyncToken() === "after",
+                        () => cursors().every((cursor) => cursor === "after"),
                         "the redelivered batch is acknowledged",
                     );
                     assert.equal(store.ownerCursor(agent.id) ?? null, decisions ? "after" : null);
