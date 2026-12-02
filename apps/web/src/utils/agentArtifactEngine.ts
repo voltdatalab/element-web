@@ -11,7 +11,7 @@ Please see LICENSE in the repository root for full details.
  * The security gate (`apps/web/playwright/artifact-gate/`) proves its results in Blink and Gecko. It cannot in
  * WebKit: Playwright's WebKit makes no DNS prefetch, while Safari does on macOS and, since version 26, on iOS and
  * iPadOS, so a control that shows the channel is missing there. Until one runs against real Safari, artifacts do
- * not open in WebKit, and never on an Apple phone or tablet, whatever the browser says it is. See
+ * not open in WebKit, and never on an Apple phone or tablet, whatever the browser or its engine. See
  * docs/usercontent.md.
  */
 export type ArtifactEngine = "blink" | "gecko" | "other";
@@ -30,7 +30,8 @@ export type ArtifactEngine = "blink" | "gecko" | "other";
  * - Either is refused next to a signal of another engine: Gecko's, or WebKit's own `GestureEvent`, `window.safari`
  *   or `webkitConvertPointFromNodeToPage`.
  * - iOS and iPadOS are always `other`, including an iPad asking for desktop sites, which reports `MacIntel` with a
- *   touch screen: every browser there is WebKit.
+ *   touch screen. This goes by the platform, whatever the engine: Apple allows engines other than WebKit there in
+ *   the EU (https://developer.apple.com/support/alternative-browser-engines/), and none has been checked.
  *
  * Self-contained, so that the security gate can run it in each browser as it is.
  */

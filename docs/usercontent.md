@@ -118,8 +118,9 @@ did happen: they are made by hand and checked from the target's CSS state, which
 artifact's frame (pressed, the target must be `:active` and under the pointer; a click releases there, a press
 outside the target's box, so no click lands on it). A target only a script makes must instead be absent. The
 control shows the same HTML in a frame with no sandbox and no policy, and passes only if the case's own bait
-hears from the case; for a case with gestures, it also records whether that happened as the page loaded or after
-the gesture.
+hears from the case. For a case with gestures, it also records whether the first record of that signal, on the
+channel the control needs, came in before or after the first pointer event: an order of arrival, not a cause, since
+a lookup that began as the page loaded can come in after the pointer moved.
 
 A control that a frame does not set off is tried again with the artifact as a page of its own, which records
 that it loaded, that it was parsed to its last element, and which elements each click or press reached. If the
@@ -144,7 +145,9 @@ as the scripts lab does.
 
 ### Safari and other WebKit browsers
 
-Artifacts do not open in WebKit, which is Safari and every browser on iOS and iPadOS. The viewer says
+Artifacts do not open in WebKit, nor on iOS or iPadOS at all. Every browser there used to be WebKit; Apple now
+allows other engines in the EU ([Apple](https://developer.apple.com/support/alternative-browser-engines/)), but
+the refusal goes by the platform, whatever the engine, since none of them has been checked there. The viewer says
 "Visualização de artefatos ainda não disponível neste navegador" (`artifact_viewer|unsupported_browser`) and never
 fetches the file; the download stays, behind its confirmation. `src/utils/agentArtifactEngine.ts` tells the
 engine by what it exposes rather than by its user agent, failing closed, and accepts an engine only on two
@@ -156,8 +159,8 @@ independent signals of its own and nothing of another's:
   ([MDN](https://developer.mozilla.org/docs/Web/API/Navigator/deviceMemory#browser_compatibility)).
 - Gecko: `window.mozInnerScreenX` and the prefixed `-moz-appearance`, with no client hints at all.
 - Anything with WebKit's own globals (`GestureEvent`, `window.safari`, `webkitConvertPointFromNodeToPage`), a mix
-  of engines, or a single signal is refused, and so is iOS and iPadOS whatever the browser says, including an iPad
-  asking for desktop sites (`MacIntel` with a touch screen).
+  of engines, or a single signal is refused, and so is iOS and iPadOS whatever the browser and its engine,
+  including an iPad asking for desktop sites (`MacIntel` with a touch screen).
 
 The gate runs that very function in each browser.
 
