@@ -286,7 +286,7 @@ void test("status: orphaned statuses are settled from the durable receipt; uncer
     ];
     for (const [id, kind, setup] of cases) {
         setup();
-        store.statusSent(agent.id, id, kind, `$status-of-${id}`);
+        store.statusSent(agent.id, id, kind, `$status-of-${id}`, "Trabalhando · 30 s", Date.now() - 60_000);
     }
     // Without a private DM nothing changes.
     const closed = sink({ audience: async () => false });
@@ -399,10 +399,15 @@ void test("DM turn: typing stops before the answer; a tool shows the status, set
         fauxAssistantMessage(fauxToolCall("restart_machine", {}), { stopReason: "toolUse" }),
         fauxAssistantMessage("resposta"),
     ]);
+    // The final text waits 10 s after the first status; move the clock instead of waiting.
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
     const bot = await f.manager.recover(f.agent);
     f.emit("$turn", "reinicie a máquina");
     await f.manager.drain(f.agent, bot);
-    for (let i = 0; i < 100 && !f.log.some((entry) => entry.startsWith("status:Concluído")); i++) await flush();
+    for (let i = 0; i < 100 && !f.log.some((entry) => entry.startsWith("status:Concluído")); i++) {
+        t.mock.timers.tick(1_000);
+        await flush();
+    }
     const answer = f.log.indexOf("answer:resposta");
     assert.ok(f.log.indexOf("typing:true") < f.log.indexOf("typing:false"));
     assert.ok(f.log.indexOf("typing:false") < answer);
@@ -442,7 +447,7 @@ void test("DM restart: a recorded answer's status says it will be sent, then the
     f.store.admit(f.agent, "$turn", "pedido");
     f.store.beginExecution("$turn");
     f.store.answer("$turn", "resposta pronta");
-    f.store.statusSent(f.agent.id, "$turn", "turn", "$old-status");
+    f.store.statusSent(f.agent.id, "$turn", "turn", "$old-status", "Trabalhando · 30 s", Date.now() - 60_000);
     const bot = await f.manager.recover(f.agent);
     await f.manager.drain(f.agent, bot);
     for (let i = 0; i < 100 && f.store.turnStatus(f.agent.id, "$turn")?.state !== "final"; i++) await flush();
@@ -468,7 +473,7 @@ void test("status: nothing is encrypted while a reply of the DM is pending; a de
     store.admit(agent, "$turn", "oi");
     store.beginExecution("$turn");
     store.answer("$turn", "resposta");
-    store.statusSent(agent.id, "$turn", "turn", "$status");
+    store.statusSent(agent.id, "$turn", "turn", "$status", "Trabalhando · 30 s", Date.now() - 60_000);
     board.capture();
     board.reconcile();
     await board.idle();
@@ -501,7 +506,7 @@ void test("DM restart: a key request held by the status never holds the pending 
     f.store.admit(f.agent, "$turn", "pedido");
     f.store.beginExecution("$turn");
     f.store.answer("$turn", "resposta pronta");
-    f.store.statusSent(f.agent.id, "$turn", "turn", "$old-status");
+    f.store.statusSent(f.agent.id, "$turn", "turn", "$old-status", "Trabalhando · 30 s", Date.now() - 60_000);
     try {
         const bot = await f.manager.recover(f.agent);
         await Promise.race([f.manager.drain(f.agent, bot), new Promise((resolve) => setTimeout(resolve, 500))]);
@@ -526,7 +531,7 @@ void test("status: an approval resumed by this process is never settled from a s
         )
         .run(agent.id);
     store.database.prepare("INSERT INTO child_work VALUES (?,'aaaa0001','{}','reserved')").run(agent.id);
-    store.statusSent(agent.id, "$approval", "approval", "$status");
+    store.statusSent(agent.id, "$approval", "approval", "$status", "Trabalhando · 30 s", Date.now() - 60_000);
     const matrix = sink();
     const board = new StatusBoard(agent.id, store, matrix);
     // Classified before the device starts: the approval will resume, so nothing to edit.
@@ -545,4 +550,64 @@ void test("status: an approval resumed by this process is never settled from a s
     board.reconcile();
     await board.idle();
     assert.deepEqual(matrix.sent, []);
+});
+
+void test("status: one edit per text across reconciliations, the same transaction on retry, 10 s before the final text", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 1_000_000 });
+    const { store, agent } = storeFixture(t);
+    store.admit(agent, "$turn", "oi");
+    store.beginExecution("$turn");
+    store.answer("$turn", "resposta");
+    store.statusSent(agent.id, "$turn", "turn", "$status", "Trabalhando · 30 s", Date.now() - 60_000);
+    // The first reconciliation loses the receipt of its edit; the second retries the same transaction.
+    let lose = true;
+    const first = sink({
+        send: async () => {
+            if (lose) {
+                lose = false;
+                throw new Error("receipt_lost");
+            }
+            return "$unused";
+        },
+    });
+    const attempts: string[] = [];
+    const record = (matrix: ReturnType<typeof sink>) => ({
+        ...matrix,
+        send: async (transaction: string, encrypted: unknown) => {
+            attempts.push(transaction);
+            return matrix.send(transaction, encrypted);
+        },
+    });
+    for (const matrix of [first, sink(), sink()]) {
+        const board = new StatusBoard(agent.id, store, record(matrix));
+        board.capture();
+        board.reconcile();
+        await board.idle();
+    }
+    // Lost, retried with the same transaction, and no third edit of the same text.
+    assert.equal(attempts.length, 2);
+    assert.equal(attempts[0], attempts[1]);
+    assert.equal(store.turnStatus(agent.id, "$turn")?.sent_text, statusTexts.answered);
+    // A final text right after an edit waits for the 10 s interval.
+    const matrix = sink();
+    const board = new StatusBoard(agent.id, store, matrix);
+    const observer = board.begin("$next", "turn");
+    store.admit(agent, "$next", "oi");
+    store.beginExecution("$next");
+    observer.toolStarted("read_file");
+    await board.idle();
+    t.mock.timers.tick(2_000);
+    observer.stop();
+    store.answer("$next", "resposta");
+    store.beginDelivery("$next");
+    store.delivered("$next");
+    observer.end();
+    await board.idle();
+    assert.equal(matrix.sent.length, 1);
+    t.mock.timers.tick(8_000);
+    await board.idle();
+    assert.deepEqual(texts(matrix.sent), [
+        "Trabalhando · 0 s · ferramenta: read_file · 1 ferramenta",
+        "Concluído · 2 s · 1 ferramenta",
+    ]);
 });

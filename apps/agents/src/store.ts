@@ -33,6 +33,15 @@ export interface Agent {
     room_id: string | null;
 }
 
+/** A DM status message: its turn, event, state, the last text accepted and when. */
+export interface TurnStatusRow {
+    kind: "turn" | "approval";
+    status_event_id: string;
+    state: string;
+    sent_text: string | null;
+    edited_at: number | null;
+}
+
 /** Durable agent registration and admission queue, owned by one service process. */
 export class AgentStore {
     public readonly database: DatabaseSync;
@@ -142,6 +151,12 @@ export class AgentStore {
                 ON m.agent_id=d.agent_id AND m.event_id=d.request_event_id
                 WHERE d.state='awaiting_owner' AND m.delivered=0;
         `);
+        // Text the homeserver accepted, the edit reserved but not confirmed, and when the last one was accepted.
+        if (!this.database.prepare("SELECT 1 FROM pragma_table_info('turn_status') WHERE name='sent_text'").get())
+            this.database.exec(`ALTER TABLE turn_status ADD COLUMN sent_text TEXT;
+                ALTER TABLE turn_status ADD COLUMN pending_seq INTEGER;
+                ALTER TABLE turn_status ADD COLUMN pending_text TEXT;
+                ALTER TABLE turn_status ADD COLUMN edited_at INTEGER;`);
         // Legacy delivered=0 means eligible. Negative receipts are deliberately invisible to old queues:
         // -1 superseded control, -2 execution started without an API result, -3 external delivery reserved, -4 legacy execution without a fence.
         // The old service calls status(preparing) before opening Pi, including on recovery.
@@ -1113,10 +1128,19 @@ export class AgentStore {
     }
 
     /** A DM status message the homeserver accepted, recorded after its PUT. Outside every turn fence. */
-    public statusSent(agentId: string, eventId: string, kind: "turn" | "approval", statusEvent: string): void {
+    public statusSent(
+        agentId: string,
+        eventId: string,
+        kind: "turn" | "approval",
+        statusEvent: string,
+        text: string,
+        at: number,
+    ): void {
         this.database
-            .prepare("INSERT OR IGNORE INTO turn_status (agent_id,event_id,kind,status_event_id) VALUES (?,?,?,?)")
-            .run(agentId, eventId, kind, statusEvent);
+            .prepare(
+                "INSERT OR IGNORE INTO turn_status (agent_id,event_id,kind,status_event_id,sent_text,edited_at) VALUES (?,?,?,?,?,?)",
+            )
+            .run(agentId, eventId, kind, statusEvent, text, at);
     }
 
     /**
@@ -1131,13 +1155,12 @@ export class AgentStore {
             .get(agentId, agentId, agentId);
     }
 
-    public turnStatus(
-        agentId: string,
-        eventId: string,
-    ): { kind: "turn" | "approval"; status_event_id: string; state: string } | undefined {
+    public turnStatus(agentId: string, eventId: string): TurnStatusRow | undefined {
         return this.database
-            .prepare("SELECT kind,status_event_id,state FROM turn_status WHERE agent_id=? AND event_id=?")
-            .get(agentId, eventId) as { kind: "turn" | "approval"; status_event_id: string; state: string } | undefined;
+            .prepare(
+                "SELECT kind,status_event_id,state,sent_text,edited_at FROM turn_status WHERE agent_id=? AND event_id=?",
+            )
+            .get(agentId, eventId) as TurnStatusRow | undefined;
     }
 
     public workingStatuses(agentId: string): { event_id: string }[] {
@@ -1146,13 +1169,33 @@ export class AgentStore {
             .all(agentId) as { event_id: string }[];
     }
 
-    /** Reserve the next edit number before its PUT, so a lost receipt never reuses a transaction for other text. */
-    public reserveStatusEdit(agentId: string, eventId: string): number {
-        const row = this.database
-            .prepare("UPDATE turn_status SET seq=seq+1 WHERE agent_id=? AND event_id=? RETURNING seq")
-            .get(agentId, eventId);
-        if (typeof row?.seq !== "number") throw new Error("status_unknown");
-        return row.seq;
+    /**
+     * Reserve the edit number of `text` before its PUT. A retry of the same pending text gets the same number, so its
+     * transaction is reused; other text gets a new one, so a lost receipt never reuses a transaction for other text.
+     */
+    public reserveStatusEdit(agentId: string, eventId: string, text: string): number {
+        return this.transaction(() => {
+            const pending = this.database
+                .prepare("SELECT pending_seq FROM turn_status WHERE agent_id=? AND event_id=? AND pending_text IS ?")
+                .get(agentId, eventId, text);
+            if (typeof pending?.pending_seq === "number") return pending.pending_seq;
+            const row = this.database
+                .prepare(
+                    "UPDATE turn_status SET seq=seq+1,pending_seq=seq+1,pending_text=? WHERE agent_id=? AND event_id=? RETURNING seq",
+                )
+                .get(text, agentId, eventId);
+            if (typeof row?.seq !== "number") throw new Error("status_unknown");
+            return row.seq;
+        });
+    }
+
+    /** The homeserver accepted edit `seq` with `text`. */
+    public statusEdited(agentId: string, eventId: string, seq: number, text: string, at: number): void {
+        this.database
+            .prepare(
+                "UPDATE turn_status SET sent_text=?,edited_at=?,pending_seq=NULL,pending_text=NULL WHERE agent_id=? AND event_id=? AND pending_seq=?",
+            )
+            .run(text, at, agentId, eventId, seq);
     }
 
     public statusFinal(agentId: string, eventId: string): void {

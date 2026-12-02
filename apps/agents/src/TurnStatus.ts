@@ -289,8 +289,15 @@ export class TurnObserver {
     }
 }
 
-/** The reply of the room has priority: the status operation waits and is tried again. */
-class StatusDeferred extends Error {}
+/** The reply of the room has priority, or the last edit is too recent: the operation waits and is tried again. */
+class StatusDeferred extends Error {
+    public readonly delay: number;
+
+    public constructor(delay = settleRetry) {
+        super("status_deferred");
+        this.delay = delay;
+    }
+}
 
 /** How often a deferred final text is tried again, and for how long. */
 const settleRetry = 1000;
@@ -310,7 +317,13 @@ export class StatusBoard {
     private readonly agentId: string;
     private readonly store: Pick<
         AgentStore,
-        "statusReceipt" | "turnStatus" | "workingStatuses" | "statusSent" | "reserveStatusEdit" | "statusFinal"
+        | "statusReceipt"
+        | "turnStatus"
+        | "workingStatuses"
+        | "statusSent"
+        | "reserveStatusEdit"
+        | "statusEdited"
+        | "statusFinal"
     >;
     private readonly sink: StatusSink;
 
@@ -367,8 +380,17 @@ export class StatusBoard {
         return this.sink.send(this.transaction(eventId, seq), encrypted);
     }
 
+    /**
+     * Edit the status to `text`: nothing when the homeserver already has it, at most once per 10 s, and with the
+     * transaction of a pending edit of the same text when retrying.
+     */
     private async edit(eventId: string, statusEvent: string, text: string): Promise<void> {
-        const seq = this.store.reserveStatusEdit(this.agentId, eventId);
+        const row = this.store.turnStatus(this.agentId, eventId);
+        if (!row) throw new Error("status_unknown");
+        if (row.sent_text === text) return;
+        const wait = (row.edited_at ?? 0) + statusInterval - Date.now();
+        if (wait > 0) throw new StatusDeferred(wait);
+        const seq = this.store.reserveStatusEdit(this.agentId, eventId, text);
         await this.put(
             eventId,
             {
@@ -380,6 +402,7 @@ export class StatusBoard {
             },
             seq,
         );
+        this.store.statusEdited(this.agentId, eventId, seq, text, Date.now());
     }
 
     /** Send the first status or edit it with the current text, unless unchanged or a send already failed. */
@@ -398,7 +421,7 @@ export class StatusBoard {
                     });
                     if (typeof event !== "string") throw new Error("status_event_unknown");
                     // Recorded after the PUT: a crash in between leaves the status as it is.
-                    this.store.statusSent(this.agentId, turn.eventId, turn.kind, event);
+                    this.store.statusSent(this.agentId, turn.eventId, turn.kind, event, text, Date.now());
                     turn.statusEvent = event;
                 } else await this.edit(turn.eventId, turn.statusEvent, text);
                 turn.lastText = text;
@@ -434,7 +457,7 @@ export class StatusBoard {
                 return;
             }
             this.retries.set(eventId, attempts);
-            setTimeout(() => this.enqueue(() => this.settleOrDefer(eventId, turn, expected)), settleRetry).unref?.();
+            setTimeout(() => this.enqueue(() => this.settleOrDefer(eventId, turn, expected)), error.delay).unref?.();
         }
     }
 
