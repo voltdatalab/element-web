@@ -38,6 +38,7 @@ const expected: ExpectedCase[] = [
 const reportPath = process.argv[2];
 const judgement = judge(JSON.parse(fs.readFileSync(reportPath, "utf8")) as Report, expected);
 
+const signals: string[] = [];
 const lines = [`| Caso | ${BROWSERS.join(" | ")} |`, `| --- | ${BROWSERS.map(() => "---").join(" | ")} |`];
 const details: string[] = [];
 for (const { id } of expected) {
@@ -46,6 +47,11 @@ for (const { id } of expected) {
     lines.push(`| ${title} | ${BROWSERS.map((browser) => LABELS[row.get(browser)!.verdict]).join(" | ")} |`);
     for (const browser of BROWSERS) {
         const cell = row.get(browser)!;
+        if (cell.verdict === "passed" && cell.detail.startsWith("signal at")) {
+            signals.push(
+                `- \`${id}\` em ${browser}: ${cell.detail.replace("signal at load", "no carregamento").replace("signal at gesture", "depois do gesto")}`,
+            );
+        }
         if (cell.verdict !== "passed") {
             details.push(
                 `- \`${id}\` em ${browser} (${LABELS[cell.verdict]}): ${cell.detail.replace(/\s+/g, " ").slice(0, 500)}`,
@@ -68,6 +74,10 @@ const summary = [
     "Detalhes:",
     "",
     ...details,
+    "",
+    "Quando a isca do controle ouviu, nos casos com gesto:",
+    "",
+    ...signals,
     "",
 ].join("\n");
 

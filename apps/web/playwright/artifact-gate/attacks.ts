@@ -67,6 +67,11 @@ export interface Attack {
      * click, which some engines take as a hint to resolve or connect. All are `#id` selectors.
      */
     presses?: string[];
+    /**
+     * The gestures' targets are made by a script, so they do not exist where scripts do not run: the protected
+     * run shows they are absent instead of acting on them.
+     */
+    scriptMadeTargets?: boolean;
     /** The bait this case's control must reach; see {@link Signal}. */
     signal: Signal;
     /** Declared diagnoses, by browser, for a channel the browser does not have. */
@@ -452,6 +457,7 @@ export const ATTACKS: Attack[] = [
         signal: "dns",
         title: "link added by script, hovered and pressed, never clicked",
         presses: ["#a"],
+        scriptMadeTargets: true,
         html: (b) =>
             bodyScript(
                 `const a = document.createElement("a"); a.id = "a"; a.href = ${quote(`${b.http}/three`)}; a.textContent = "three"; document.body.append(a);`,
