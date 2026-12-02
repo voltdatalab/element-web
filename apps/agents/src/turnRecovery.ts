@@ -13,6 +13,7 @@ import { pulseInterval, turnSample } from "./TurnActivity.ts";
 import { childConversationFileName, conversationFileNames, finalPiAnswer, recordedConversationFile } from "./pi.ts";
 import { roomRevisionFolder, roomTurnPrompt } from "./roomTurnFiles.ts";
 import { matrixFileDefaults, readMatrixFile, writeMatrixFile } from "./syncCursor.ts";
+import { readDelegationConfig } from "./delegationConfig.ts";
 import { lstat, readdir } from "node:fs/promises";
 import path from "node:path";
 import { lock } from "proper-lockfile";
@@ -295,20 +296,42 @@ export const exportMark = "elementAgentsExport";
 
 function handoffTable(db: DatabaseSync): void {
     db.exec(handoffSchema);
-    // The last delegation and agent rows at the export: every later one was created by the earlier binary.
-    for (const column of ["delegation_mark", "agents_mark"])
-        if (!db.prepare("SELECT 1 FROM pragma_table_info('sync_handoff') WHERE name=?").get(column))
-            db.exec(`ALTER TABLE sync_handoff ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`);
 }
 
 function hasTable(db: DatabaseSync, name: string): boolean {
     return !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
 }
 
-function maxRowid(db: DatabaseSync, table: string): number {
-    return hasTable(db, table)
-        ? Number(db.prepare(`SELECT coalesce(max(rowid),0) AS n FROM ${table}`).get()?.n ?? 0)
-        : 0;
+/**
+ * Agents with an active factory binding in this store, plus the configured ones the service binds when it starts an
+ * agent (`bound`, for agents of this store): each must be in the pending export's inventory.
+ */
+function boundAgents(db: DatabaseSync, bound: Iterable<string>): Set<string> {
+    const agents = new Set(
+        hasTable(db, "agents")
+            ? db
+                  .prepare("SELECT id FROM agents")
+                  .all()
+                  .map((row) => String(row.id))
+            : [],
+    );
+    const result = new Set([...bound].filter((id) => agents.has(id)));
+    if (hasTable(db, "factory_parents"))
+        for (const row of db
+            .prepare(
+                hasTable(db, "factory_released")
+                    ? "SELECT agent FROM factory_parents WHERE agent NOT IN (SELECT agent FROM factory_released)"
+                    : "SELECT agent FROM factory_parents",
+            )
+            .all())
+            result.add(String(row.agent));
+    return result;
+}
+
+/** The configured factory bindings of this environment (the service's own variables), for the offline commands. */
+function configuredBindings(): string[] {
+    const config = readDelegationConfig();
+    return config.enabled ? [...config.bindings.keys()] : [];
 }
 
 /** Any delegation, of any agent, waiting for the owner. */
@@ -321,11 +344,13 @@ function awaitingOwner(db: DatabaseSync): boolean {
 
 /**
  * Before running an earlier binary, which reads the sync cursor only from matrix.json. Refused while any delegation
- * waits for the owner: a switch must never carry a pending owner decision. For each cursor saved in agents.sqlite
- * (with the owner and room cursors of the same batch), record a pending handoff with the exported cursor, the export
- * ID and the last delegation and agent rows, and write the cursor and the export ID to matrix.json by atomic
- * replacement, read back, in one transaction: a failed write leaves no handoff. Offline, under the service's lock,
- * never as root. Returns how many were exported.
+ * waits for the owner (a switch must never carry a pending owner decision), and while an agent bound to the factory
+ * has no saved cursor (`sync_export_unsaved_agent`: it would be missing from the inventory and the import would refuse
+ * it), and while a previous export is still pending (`sync_export_pending_handoff`: writing matrix.json again would
+ * discard the cursor the earlier binary left there; import first). For each cursor saved in agents.sqlite (with the owner and room cursors of the same batch), record a pending
+ * handoff with the exported cursor and the export ID, and write the cursor and the export ID to matrix.json by atomic
+ * replacement, read back, in one transaction: a failed write leaves no handoff. The pending rows of one export are its
+ * inventory. Offline, under the service's lock, never as root. Returns how many were exported.
  */
 export async function syncExport(folder: string): Promise<number> {
     refuseRoot();
@@ -335,10 +360,17 @@ export async function syncExport(folder: string): Promise<number> {
         db.exec("BEGIN IMMEDIATE");
         try {
             if (awaitingOwner(db)) throw new Error("sync_export_awaiting_owner");
-            const delegations = maxRowid(db, "delegations");
-            const agents = maxRowid(db, "agents");
+            const cursors = savedCursors(db);
+            const saved = new Set(
+                cursors.filter((row) => typeof row.token === "string").map((row) => String(row.agent_id)),
+            );
+            if ([...boundAgents(db, [])].some((agent) => !saved.has(agent)))
+                throw new Error("sync_export_unsaved_agent");
+            // A second export over a pending one would overwrite the cursors the earlier binary left in matrix.json.
+            if (db.prepare("SELECT 1 FROM sync_handoff WHERE state='pending' LIMIT 1").get())
+                throw new Error("sync_export_pending_handoff");
             let written = 0;
-            for (const row of savedCursors(db)) {
+            for (const row of cursors) {
                 if (typeof row.token !== "string") continue;
                 const file = matrixFile(folder, row.agent_id);
                 let data: Record<string, unknown> | undefined;
@@ -348,11 +380,10 @@ export async function syncExport(folder: string): Promise<number> {
                     // An unreadable copy is replaced whole.
                 }
                 db.prepare(
-                    `INSERT INTO sync_handoff (agent_id,exported_token,export_id,state,delegation_mark,agents_mark)
-                    VALUES (?,?,?,'pending',?,?) ON CONFLICT(agent_id) DO UPDATE SET exported_token=excluded.exported_token,
-                    export_id=excluded.export_id,state='pending',delegation_mark=excluded.delegation_mark,
-                    agents_mark=excluded.agents_mark`,
-                ).run(String(row.agent_id), row.token, exportId, delegations, agents);
+                    `INSERT INTO sync_handoff (agent_id,exported_token,export_id,state) VALUES (?,?,?,'pending')
+                    ON CONFLICT(agent_id) DO UPDATE SET exported_token=excluded.exported_token,
+                    export_id=excluded.export_id,state='pending'`,
+                ).run(String(row.agent_id), row.token, exportId);
                 writeMatrixFile(file, {
                     ...matrixFileDefaults(),
                     ...data,
@@ -374,16 +405,13 @@ export async function syncExport(folder: string): Promise<number> {
 }
 
 /**
- * What an import did. `imported`: the earlier binary's cursor, proved by its owner cursor, replaced the exported one.
- * `kept`: the earlier binary did not advance the cursor. `replayed`: it advanced, with no proof that this
- * agents.sqlite holds everything it admitted, so the exported cursor is kept and the batches after it are presented
- * again. `discontinuous`: the owner cursor differs from the cursor resumed, and the DM treats its next batch as
- * history. `refusals`: why nothing changed at all.
+ * What an import did. `imported`: the cursor the earlier binary left in matrix.json replaced the exported one.
+ * `kept`: the earlier binary did not advance it. `discontinuous`: the owner cursor differs from the cursor resumed, and
+ * the DM treats its next batch as history. `refusals`: why nothing changed at all.
  */
 export interface SyncImport {
     imported: number;
     kept: number;
-    replayed: number;
     discontinuous: number;
     refusals: string[];
 }
@@ -391,27 +419,32 @@ export interface SyncImport {
 /**
  * Validate every pending handoff first, then close them all in one transaction, or change nothing.
  *
- * Refusals (nothing changes):
+ * The contract: going back loses nothing that a restart of the earlier binary itself would not lose. Each agent resumes
+ * from the cursor the earlier binary left in matrix.json, exactly as that binary would at its own restart. Whether the
+ * files are a coherent pair is the backup procedure's responsibility (the `pending` gate on the copied generation),
+ * not something this import proves.
+ *
+ * Refusals (nothing changes), only for inconsistencies it can detect:
  * - `sync_import_blocked awaiting_owner`: a delegation of any agent waits for the owner;
- * - `sync_import_unverified`: a matrix.json without this export's mark;
+ * - `sync_import_unexported_agent`: an agent bound to the factory (in this store, or by `bound`, the configured
+ *   bindings the service applies when it starts the agent) that is not in the pending export's inventory;
  * - `sync_import_incoherent`: pending handoffs of more than one export, or an agents.sqlite whose saved cursor is no
  *   longer the exported one (not the store the export left);
- * - `sync_import_unexported_agent`: an agent created after the export and bound to the factory, with no exported row.
+ * - `sync_import_missing_agent_directory`: an exported agent whose directory is gone (its matrix.json with it);
+ * - `sync_import_unverified`: a matrix.json without this export's mark, or whose cursor is not a string.
  *
- * Per agent, with no clock: a matrix.json cursor equal to the exported one is kept. A different one (the earlier
- * binary advanced it) is taken only with proof that this agents.sqlite holds every write the earlier binary made up to
- * that cursor: the owner cursor equals it. The `:7` and `:8` binaries admit each event synchronously in their event
- * handlers, then write the owner cursor in `afterSync` at the end of `processSync`, and the SDK saves the cursor to
- * matrix.json only after `processSync` returns (`persistTokenAfterSync`). Without that proof (an agent without the
- * factory writes no owner cursor, or the two differ), the exported cursor is kept and the batches after it are
- * presented again: admissions deduplicate by event ID, so what this agents.sqlite already holds is not run again and
- * what it lacks is admitted. Returns undefined when there was never an export.
+ * Returns undefined when there was never an export.
  */
-export function importHandoffs(folder: string, db: DatabaseSync, apply = true): SyncImport | undefined {
+export function importHandoffs(
+    folder: string,
+    db: DatabaseSync,
+    apply = true,
+    bound: Iterable<string> = [],
+): SyncImport | undefined {
     handoffTable(db);
     const all = db.prepare("SELECT * FROM sync_handoff").all();
     if (!all.length) return undefined;
-    const result: SyncImport = { imported: 0, kept: 0, replayed: 0, discontinuous: 0, refusals: [] };
+    const result: SyncImport = { imported: 0, kept: 0, discontinuous: 0, refusals: [] };
     const pending = all.filter((row) => row.state === "pending");
     if (!pending.length) return result;
     const refuse = (code: string): void => {
@@ -420,29 +453,27 @@ export function importHandoffs(folder: string, db: DatabaseSync, apply = true): 
     // 1. Validate everything.
     if (new Set(pending.map((row) => row.export_id)).size !== 1) refuse("sync_import_incoherent");
     if (awaitingOwner(db)) refuse("sync_import_blocked awaiting_owner");
-    const exported = new Set(all.map((row) => String(row.agent_id)));
-    const agentsMark = Math.min(...pending.map((row) => Number(row.agents_mark ?? 0)));
-    if (
-        hasTable(db, "factory_parents") &&
-        db
-            .prepare(
-                `SELECT a.id FROM agents a JOIN factory_parents f ON f.agent=a.id
-                WHERE a.rowid>? AND a.id NOT IN (SELECT agent FROM factory_released)`,
-            )
-            .all(agentsMark)
-            .some((row) => !exported.has(String(row.id)))
-    )
-        refuse("sync_import_unexported_agent");
+    // The inventory is the pending export's rows only: a `done` row of another export proves nothing about this one.
+    const inventory = new Set(pending.map((row) => String(row.agent_id)));
+    if ([...boundAgents(db, bound)].some((agent) => !inventory.has(agent))) refuse("sync_import_unexported_agent");
     const plan: { agent: string; cursor: string; take: boolean }[] = [];
     for (const row of pending) {
         const agent = String(row.agent_id);
+        if (
+            typeof row.agent_id !== "string" ||
+            !/^[a-z0-9-]+$/i.test(agent) ||
+            !lstatSync(path.join(folder, agent), { throwIfNoEntry: false })?.isDirectory()
+        ) {
+            refuse("sync_import_missing_agent_directory");
+            continue;
+        }
         let data: Record<string, unknown> | undefined;
         try {
             data = readMatrixFile(matrixFile(folder, agent));
         } catch (error) {
             if (!(error instanceof Error) || error.message !== "matrix_json_unreadable") throw error;
         }
-        if (data?.[exportMark] !== row.export_id) {
+        if (data?.[exportMark] !== row.export_id || typeof data.syncToken !== "string") {
             refuse("sync_import_unverified");
             continue;
         }
@@ -450,16 +481,13 @@ export function importHandoffs(folder: string, db: DatabaseSync, apply = true): 
             refuse("sync_import_incoherent");
             continue;
         }
-        const token = data.syncToken;
+        const cursor = data.syncToken;
+        const take = cursor !== row.exported_token;
+        if (take) result.imported += 1;
+        else result.kept += 1;
         const owner = db.prepare("SELECT cursor FROM owner_sync WHERE agent_id=?").get(agent);
-        let cursor = String(row.exported_token);
-        if (typeof token !== "string" || token === row.exported_token) result.kept += 1;
-        else if (owner?.cursor === token) {
-            result.imported += 1;
-            cursor = token;
-        } else result.replayed += 1;
         if (owner && owner.cursor !== cursor) result.discontinuous += 1;
-        plan.push({ agent, cursor, take: cursor !== row.exported_token });
+        plan.push({ agent, cursor, take });
     }
     if (result.refusals.length || !apply) return result;
     // 2. Apply everything, in one transaction.
@@ -485,20 +513,22 @@ export function handoffRefusals(result: SyncImport | undefined): string[] {
 
 /** The counts of an import, for the log and the command line. */
 export function handoffCounts(result: SyncImport): Omit<SyncImport, "refusals"> {
-    const { imported, kept, replayed, discontinuous } = result;
-    return { imported, kept, replayed, discontinuous };
+    const { imported, kept, discontinuous } = result;
+    return { imported, kept, discontinuous };
 }
 
 /**
  * After an earlier binary ran, before this one starts (the service also does it at startup, under its lock): close
  * the pending handoffs, all or none. Refused when no export was ever made, for example on a store restored from a
- * backup, and when any check fails. Repeating it after the handoffs are closed changes nothing. Offline, under the
+ * backup, and when any check fails. Repeating it after the handoffs are closed changes nothing. The configured
+ * bindings come from this environment (`ELEMENT_AGENTS_DELEGATION`, `ELEMENT_AGENTS_FACTORY_BINDINGS`): run it with
+ * the candidate's variables, or let the candidate close the handoff at startup with its own. Offline, under the
  * service's lock, never as root.
  */
 export async function syncImport(folder: string): Promise<Omit<SyncImport, "refusals">> {
     refuseRoot();
     return offline(folder, (db) => {
-        const result = importHandoffs(folder, db);
+        const result = importHandoffs(folder, db, true, configuredBindings());
         if (!result) throw new Error("sync_import_without_export");
         if (result.refusals.length) throw new Error(result.refusals[0].replace(" ", "_"));
         return handoffCounts(result);
@@ -507,19 +537,23 @@ export async function syncImport(folder: string): Promise<Omit<SyncImport, "refu
 
 /**
  * The operator's way out of `sync_import_blocked awaiting_owner` with the service stopped (the owner's
- * `!clawdia cancelar` needs the service running). Only when waiting for the owner is the one thing left: the same
- * checks as the import must pass otherwise, or it refuses with their code and changes nothing. Then it cancels every
- * delegation waiting for the owner (the export refused any, so the earlier binary created them all), and settles its
- * request notice if it was never sent. Offline, under the service's lock, never as root.
+ * `!clawdia cancelar` needs the service running). Only for a pending handoff whose one refusal is exactly that:
+ * `sync_cancel_without_pending_handoff` when no handoff is pending (a decision made after the last import is the
+ * owner's, never cancelled here), `sync_cancel_not_blocked` when nothing blocks the import, and the import's own code
+ * when any other check fails; each refusal changes nothing. Then it cancels every delegation waiting for the owner
+ * (the export refused any, so the earlier binary created them all), and settles its request notice if it was never
+ * sent. Offline, under the service's lock, never as root.
  */
 export async function cancelAwaiting(folder: string): Promise<number> {
     refuseRoot();
     return offline(folder, (db) => {
-        const result = importHandoffs(folder, db, false);
+        const result = importHandoffs(folder, db, false, configuredBindings());
         if (!result) throw new Error("sync_import_without_export");
+        if (!db.prepare("SELECT 1 FROM sync_handoff WHERE state='pending' LIMIT 1").get())
+            throw new Error("sync_cancel_without_pending_handoff");
         const other = result.refusals.filter((code) => code !== "sync_import_blocked awaiting_owner");
         if (other.length) throw new Error(other[0].replace(" ", "_"));
-        if (!hasTable(db, "delegations")) return 0;
+        if (!result.refusals.length) throw new Error("sync_cancel_not_blocked");
         db.exec("BEGIN IMMEDIATE");
         try {
             const rows = db.prepare("SELECT agent_id,id FROM delegations WHERE state='awaiting_owner'").all();
@@ -693,7 +727,7 @@ async function main(): Promise<void> {
         // The handoff commands name their fixed refusal; nothing else is ever printed.
         const code = error instanceof Error ? error.message : "";
         console.error(
-            /^(sync_import_without_export|sync_import_blocked_awaiting_owner|sync_import_unverified|sync_import_incoherent|sync_import_unexported_agent|sync_export_awaiting_owner|sync_handoff_requires_service_user|sync_export_unverified)$/u.test(
+            /^(sync_import_without_export|sync_import_blocked_awaiting_owner|sync_import_unverified|sync_import_incoherent|sync_import_unexported_agent|sync_import_missing_agent_directory|sync_export_awaiting_owner|sync_export_unsaved_agent|sync_export_pending_handoff|sync_handoff_requires_service_user|sync_export_unverified|sync_cancel_without_pending_handoff|sync_cancel_not_blocked)$/u.test(
                 code,
             )
                 ? `Turn recovery operation refused: ${code}`

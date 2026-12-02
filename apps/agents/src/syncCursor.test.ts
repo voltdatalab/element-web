@@ -199,15 +199,15 @@ void test("rollback: sync-export lets :7 apply a new owner refusal; sync-import 
         oldStore.close();
     }
     assert.ok(fs.statSync(path.join(dir, agentId, "matrix.json")).mtimeMs > exported);
-    // Back to this binary: the pending handoff takes the advanced cursor, coherent with :7's owner cursor.
-    assert.deepEqual(await syncImport(dir), { imported: 1, kept: 0, replayed: 0, discontinuous: 0 });
+    // Back to this binary: the pending handoff takes the cursor :7 left in matrix.json.
+    assert.deepEqual(await syncImport(dir), { imported: 1, kept: 0, discontinuous: 0 });
     const back = new AgentStore(path.join(dir, "agents.sqlite"));
     t.after(() => back.close());
     assert.equal(back.syncCursor(agentId), "c2");
     assert.equal(new AgentSyncStorage(path.join(dir, agentId, "matrix.json"), back, agentId).getSyncToken(), "c2");
     // Repeated, the closed handoff changes nothing.
     back.finishSync(agentId, "c3", () => back.ownerSync(agentId, "c3"));
-    assert.deepEqual(await syncImport(dir), { imported: 0, kept: 0, replayed: 0, discontinuous: 0 });
+    assert.deepEqual(await syncImport(dir), { imported: 0, kept: 0, discontinuous: 0 });
     assert.equal(back.syncCursor(agentId), "c3");
     // The command line prints counts only.
     const run = spawnSync(process.execPath, [path.join(import.meta.dirname, "turnRecovery.ts"), "sync-export", dir], {
@@ -251,7 +251,7 @@ void test("sync-import without an export refuses and changes nothing, even with 
     assert.equal(cursor(dir, agentId), "c2");
 });
 
-void test("sync-import uses the handoff, not the clock: an advance with an older mtime is taken, no advance keeps the store", async (t) => {
+void test("sync-import uses the handoff, not the clock: the cursor the earlier binary left is taken whatever its mtime, no advance keeps the store", async (t) => {
     // The earlier binary advanced to c3 after the clock moved back: the file looks older than the export.
     const advanced = saved(t, "c1", "c0");
     assert.equal(await syncExport(advanced.dir), 1);
@@ -262,24 +262,25 @@ void test("sync-import uses the handoff, not the clock: an advance with an older
     const owner = new AgentStore(path.join(advanced.dir, "agents.sqlite"));
     owner.ownerSync(advanced.agentId, "c3");
     owner.close();
-    assert.deepEqual(await syncImport(advanced.dir), { imported: 1, kept: 0, replayed: 0, discontinuous: 0 });
+    assert.deepEqual(await syncImport(advanced.dir), { imported: 1, kept: 0, discontinuous: 0 });
     assert.equal(cursor(advanced.dir, advanced.agentId), "c3");
-    // No proof (the owner cursor stayed at the export): the exported cursor is kept and the batches are presented again.
+    // No owner cursor at that batch (an agent without the factory writes none): the file's cursor is taken all the
+    // same, exactly as the earlier binary would resume at its own restart. The owner cursor marks the DM discontinuous.
     const behind = saved(t, "c1", "c0");
     await syncExport(behind.dir);
     new SimpleFsStorageProvider(behind.json).setSyncToken("c4");
-    assert.deepEqual(await syncImport(behind.dir), { imported: 0, kept: 0, replayed: 1, discontinuous: 0 });
-    assert.equal(cursor(behind.dir, behind.agentId), "c1");
+    assert.deepEqual(await syncImport(behind.dir), { imported: 1, kept: 0, discontinuous: 1 });
+    assert.equal(cursor(behind.dir, behind.agentId), "c4");
     // The earlier binary did not advance: the store keeps its cursor, whatever the file's mtime.
     const idle = saved(t, "c5", "c0");
     await syncExport(idle.dir);
     const later = new Date(Date.now() + 3_600_000);
     fs.utimesSync(idle.json, later, later);
-    assert.deepEqual(await syncImport(idle.dir), { imported: 0, kept: 1, replayed: 0, discontinuous: 0 });
+    assert.deepEqual(await syncImport(idle.dir), { imported: 0, kept: 1, discontinuous: 0 });
     assert.equal(cursor(idle.dir, idle.agentId), "c5");
     // Idempotent: the handoffs are closed.
     for (const item of [advanced, behind, idle])
-        assert.deepEqual(await syncImport(item.dir), { imported: 0, kept: 0, replayed: 0, discontinuous: 0 });
+        assert.deepEqual(await syncImport(item.dir), { imported: 0, kept: 0, discontinuous: 0 });
 });
 
 void test("sync-export and sync-import refuse to run as root, so matrix.json never becomes root-owned", async (t) => {
@@ -317,13 +318,10 @@ void test("the service closes a pending handoff at startup, under its lock, befo
         },
     );
     assert.equal(run.stdout.trim(), "LISTEN");
-    assert.ok(
-        run.stderr.includes('sync_import_on_start {"imported":0,"kept":0,"replayed":1,"discontinuous":0}'),
-        run.stderr,
-    );
-    assert.equal(cursor(dir, agentId), "c1");
+    assert.ok(run.stderr.includes('sync_import_on_start {"imported":1,"kept":0,"discontinuous":1}'), run.stderr);
+    assert.equal(cursor(dir, agentId), "c2");
     // Closed at startup: a manual import afterwards changes nothing.
-    assert.deepEqual(await syncImport(dir), { imported: 0, kept: 0, replayed: 0, discontinuous: 0 });
+    assert.deepEqual(await syncImport(dir), { imported: 0, kept: 0, discontinuous: 0 });
 });
 
 /** The service's startup over `dir`, stopped at listen: stdout says whether it got that far. */
@@ -442,10 +440,10 @@ void test("an owner decision the earlier binary left pending blocks the handoff 
     const started = startService(dir);
     assert.equal(started.stdout, "LISTEN");
     assert.ok(
-        started.stderr.includes('sync_import_on_start {"imported":0,"kept":0,"replayed":1,"discontinuous":1}'),
+        started.stderr.includes('sync_import_on_start {"imported":1,"kept":0,"discontinuous":1}'),
         started.stderr,
     );
-    assert.equal(cursor(dir, agentId), "c1");
+    assert.equal(cursor(dir, agentId), "c2");
     assert.equal(handoffState(dir, agentId), "done");
 });
 
@@ -473,7 +471,7 @@ void test("the earlier binary saved its owner cursor and stopped before its sync
     const store = new AgentStore(path.join(dir, "agents.sqlite"));
     store.ownerSync(agentId, "c3");
     store.close();
-    assert.deepEqual(await syncImport(dir), { imported: 0, kept: 1, replayed: 0, discontinuous: 1 });
+    assert.deepEqual(await syncImport(dir), { imported: 0, kept: 1, discontinuous: 1 });
     assert.equal(cursor(dir, agentId), "c1");
     assert.equal(handoffState(dir, agentId), "done");
 });
@@ -490,20 +488,15 @@ function handoffs(dir: string): unknown[] {
     }
 }
 
-void test("a mixed copy with this export's mark: an unproved advance is never taken, the exported cursor is replayed", async (t) => {
+void test("a mixed copy with this export's mark is not detectable here: the import takes the file's cursor (the backup gate's job)", async (t) => {
     // agents.sqlite at the export (c1), matrix.json copied after the earlier binary admitted an event and saved c2.
+    // Nothing in the pair tells it apart from a coherent one: the backup procedure gates `pending` on the copied
+    // generation, and this import resumes as the earlier binary would.
     const plain = saved(t, "c1", "c0");
     assert.equal(await syncExport(plain.dir), 1);
     new SimpleFsStorageProvider(plain.json).setSyncToken("c2");
-    // Without the factory the earlier binary writes no owner cursor: nothing proves this store holds that event.
-    assert.deepEqual(await syncImport(plain.dir), { imported: 0, kept: 0, replayed: 1, discontinuous: 0 });
-    assert.equal(cursor(plain.dir, plain.agentId), "c1");
-    // With the factory, an owner cursor that is not the file's proves nothing either.
-    const factory = saved(t, "c1", "c0");
-    await syncExport(factory.dir);
-    new SimpleFsStorageProvider(factory.json).setSyncToken("c2");
-    assert.deepEqual(await syncImport(factory.dir), { imported: 0, kept: 0, replayed: 1, discontinuous: 0 });
-    assert.equal(cursor(factory.dir, factory.agentId), "c1");
+    assert.deepEqual(await syncImport(plain.dir), { imported: 1, kept: 0, discontinuous: 1 });
+    assert.equal(cursor(plain.dir, plain.agentId), "c2");
 });
 
 void test("the import validates every handoff and every agent first: one refusal changes nothing for any agent", async (t) => {
@@ -535,7 +528,7 @@ void test("the import validates every handoff and every agent first: one refusal
         { encoding: "utf8" },
     );
     assert.equal(cancel.stdout.trim(), '{"cancelled":1}');
-    assert.deepEqual(await syncImport(dir), { imported: 0, kept: 2, replayed: 0, discontinuous: 0 });
+    assert.deepEqual(await syncImport(dir), { imported: 0, kept: 2, discontinuous: 0 });
     assert.deepEqual(handoffs(dir), ["done", "done"]);
 });
 
@@ -557,7 +550,7 @@ void test("an agent bound to the factory after the export, with no exported row,
     const extra = new AgentStore(path.join(alone.dir, "agents.sqlite"));
     extra.create(OWNER, "plain", "Plain", "");
     extra.close();
-    assert.deepEqual(await syncImport(alone.dir), { imported: 0, kept: 1, replayed: 0, discontinuous: 0 });
+    assert.deepEqual(await syncImport(alone.dir), { imported: 0, kept: 1, discontinuous: 0 });
 });
 
 void test("an agents.sqlite whose cursor is not the exported one is incoherent; cancel-awaiting refuses unless waiting for the owner is all that is left", async (t) => {

@@ -175,7 +175,8 @@ export async function main(): Promise<void> {
     const store = new AgentStore(path.join(stateDir, "agents.sqlite"));
     // A pending handoff from `sync-export` (a rollback to an earlier binary) is closed under this lock, before any
     // device syncs: the earlier binary has stopped, since it held the same lock.
-    const handoff = importHandoffs(stateDir, store.database);
+    // The agents the configuration binds to the factory are bound when they start: they must be in the inventory too.
+    const handoff = importHandoffs(stateDir, store.database, true, factories ? [...factories.keys()] : []);
     if (handoff && !handoff.refusals.length && Object.values(handoffCounts(handoff)).some(Boolean))
         console.error("sync_import_on_start", JSON.stringify(handoffCounts(handoff)));
     // A handoff left pending (an owner decision possibly in history, or a matrix.json from another copy): never sync.
