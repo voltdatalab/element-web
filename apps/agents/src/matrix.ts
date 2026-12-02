@@ -294,6 +294,8 @@ export class AgentManager {
             let privateAudience = false;
             let anchored = false;
             bot.decisionsEnabled = !!commands;
+            // The listeners below drop events once `closing` is set; a batch that overlaps it is never acknowledged.
+            bot.admissionClosed = () => this.closing;
             bot.beforeSync = !commands
                 ? (batch) => sharing.beforeSync(batch)
                 : async (batch) => {

@@ -66,6 +66,17 @@ export class AgentMatrixClient extends MatrixClient {
     public decisionsEnabled = false;
     public beforeSync?: (batch: SharingSync) => void | Promise<void>;
     public afterSync?: (batch: SharingSync) => void;
+    /**
+     * True once the owner's listeners stopped admitting events (service shutdown). The flag must never go back to
+     * false: a batch that finishes processing while it is true may have lost events, so it is never acknowledged.
+     */
+    public admissionClosed?: () => boolean;
+    private stopRequested = false;
+
+    public override stop(): void {
+        this.stopRequested = true;
+        super.stop();
+    }
 
     protected override async processSync(
         batch: SharingSync,
@@ -75,7 +86,7 @@ export class AgentMatrixClient extends MatrixClient {
             if (!this.decisionsEnabled) {
                 void this.beforeSync?.(batch);
                 await super.processSync(batch, emit);
-                this.afterSync?.(batch);
+                this.acknowledge(batch);
                 return;
             }
             await this.beforeSync?.(batch);
@@ -91,11 +102,22 @@ export class AgentMatrixClient extends MatrixClient {
                 }
             });
             if (failed) throw new Error("matrix_event_admission_failed");
-            this.afterSync?.(batch);
+            this.acknowledge(batch);
         } catch (error) {
             // The SDK advances its in-memory cursor before processing. Stop rather than skip failed admissions.
             this.stop();
             throw error;
         }
+    }
+
+    /**
+     * Save the owner and room cursors (`afterSync`) and let the SDK save `next_batch`, unless a stop or shutdown began
+     * before the batch finished: listeners drop events from then on, so throwing here keeps both cursors at the
+     * previous batch and the homeserver delivers this one again on the next start. Admissions are idempotent by
+     * event ID, so the events admitted before the stop are not repeated as turns.
+     */
+    private acknowledge(batch: SharingSync): void {
+        if (this.stopRequested || this.admissionClosed?.()) throw new Error("matrix_sync_interrupted_by_stop");
+        this.afterSync?.(batch);
     }
 }

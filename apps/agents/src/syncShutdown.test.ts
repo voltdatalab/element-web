@@ -1,0 +1,241 @@
+/*
+Copyright 2026 Volt Data Lab
+
+SPDX-License-Identifier: AGPL-3.0-only
+Please see LICENSE in the repository root for full details.
+*/
+
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { test, type TestContext } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
+import { SimpleFsStorageProvider } from "matrix-bot-sdk";
+import { AgentMatrixClient } from "./AgentMatrixClient.ts";
+import { loadFactory } from "./FactoryManifest.ts";
+import { AgentManager } from "./matrix.ts";
+import { PiConversation } from "./pi.ts";
+import { AgentStore } from "./store.ts";
+import type { SharingSync } from "./roomSharingTypes.ts";
+
+const DM = "!dm:test";
+const SHARED = "!shared:test";
+const PEER = "@peer:test";
+
+/** The SDK client of the service, with only homeserver I/O and (for encrypted rooms) the crypto doubled. */
+class Client extends AgentMatrixClient {
+    public processing: Promise<void> = Promise.resolve();
+    protected override processSync(
+        batch: SharingSync,
+        emit?: (event: string, ...payload: unknown[]) => Promise<unknown>,
+    ): Promise<void> {
+        this.processing = super.processSync(batch, emit);
+        return this.processing;
+    }
+}
+
+const until = async (condition: () => boolean, what: string): Promise<void> => {
+    for (let n = 0; n < 300 && !condition(); n++) await sleep(10);
+    assert.ok(condition(), what);
+};
+
+/**
+ * Reproduce the shutdown race: the `/sync` long-poll is in flight when `close()` begins, its response arrives after
+ * `closing` is set, and the listeners drop its events. Neither `matrix.json` nor `owner_sync` may move past it, and
+ * the next start must receive and admit the same batch.
+ */
+for (const decisions of [false, true]) {
+    for (const channel of ["room.message", "room.decrypted_event"] as const) {
+        void test(`shutdown during /sync keeps the batch for the next start (decisions ${decisions ? "on" : "off"}, ${channel})`, async (t: TestContext) => {
+            const dir = mkdtempSync(path.join(tmpdir(), "sync-shutdown-"));
+            t.after(() => rmSync(dir, { recursive: true, force: true }));
+            const store = new AgentStore(path.join(dir, "agents.sqlite"));
+            t.after(() => store.close());
+            const created = store.create("@owner:test", "key", "Agent", "");
+            store.token(created.id, "fixture");
+            store.room(created.id, DM);
+            const agent = store.get(created.id)!;
+            const self = `@clawdia_${agent.id.replaceAll("-", "")}:test`;
+            const encrypted = channel === "room.decrypted_event";
+            if (encrypted)
+                store.database
+                    .prepare(
+                        "INSERT INTO room_grants (agent_id,room_id,revision,state,audience_json) VALUES (?,?,?,?,?)",
+                    )
+                    .run(agent.id, SHARED, 1, "active", JSON.stringify([PEER]));
+            const folder = path.join(dir, agent.id);
+            mkdirSync(folder, { recursive: true, mode: 0o700 });
+            new SimpleFsStorageProvider(path.join(folder, "matrix.json")).setSyncToken("before");
+            if (decisions) store.ownerSync(agent.id, "before");
+            const factory = decisions
+                ? await loadFactory(path.join(import.meta.dirname, "factories"), "principal")
+                : undefined;
+            t.mock.method(PiConversation, "open", () => Promise.reject(new Error("no_model_in_this_test")));
+            // An owner text in the DM (admitted by `room.message`) or a mention in an active shared room (admitted
+            // by `room.decrypted_event`); the encrypted case goes through the SDK's decryption path.
+            const plain = encrypted
+                ? {
+                      event_id: "$late",
+                      sender: PEER,
+                      type: "m.room.message",
+                      content: { "msgtype": "m.text", "body": "olá", "m.mentions": { user_ids: [self] } },
+                  }
+                : {
+                      event_id: "$late",
+                      sender: agent.owner,
+                      type: "m.room.message",
+                      content: { msgtype: "m.text", body: "olá" },
+                  };
+            const batch = {
+                next_batch: "after",
+                rooms: {
+                    join: {
+                        [encrypted ? SHARED : DM]: {
+                            timeline: {
+                                events: [
+                                    encrypted
+                                        ? { ...plain, type: "m.room.encrypted", content: { sealed: plain.content } }
+                                        : plain,
+                                ],
+                            },
+                        },
+                    },
+                },
+            };
+            const clients: Client[] = [];
+            const since: (string | undefined)[] = [];
+            let respond: (() => void) | undefined;
+            class Manager extends AgentManager {
+                protected override machine() {
+                    return undefined;
+                }
+                protected override createClient(token: string, folder: string): AgentMatrixClient {
+                    const client = new Client(
+                        "https://invalid.test",
+                        token,
+                        new SimpleFsStorageProvider(path.join(folder, "matrix.json")),
+                    );
+                    if (encrypted)
+                        Object.assign(client, {
+                            crypto: {
+                                prepare: async () => {},
+                                updateSyncData: async () => {},
+                                isRoomEncrypted: async () => true,
+                                decryptRoomEvent: async (event: { raw: { content: { sealed: unknown } } }) => ({
+                                    raw: { ...event.raw, type: "m.room.message", content: event.raw.content.sealed },
+                                }),
+                                encryptRoomEvent: async (_r: string, _t: string, body: unknown) => body,
+                            },
+                        });
+                    let polls = 0;
+                    t.mock.method(
+                        client,
+                        "doRequest",
+                        async (method: string, endpoint: string, query?: { since?: string }) => {
+                            if (endpoint === "/_matrix/client/v3/account/whoami") return { user_id: self };
+                            if (endpoint === "/_matrix/client/v3/joined_rooms")
+                                return { joined_rooms: encrypted ? [DM, SHARED] : [DM] };
+                            if (endpoint.endsWith("/joined_members"))
+                                return { joined: { [agent.owner]: {}, [self]: {} } };
+                            if (method === "GET" && endpoint === "/_matrix/client/v3/sync") {
+                                since.push(query?.since);
+                                // The first long-poll of each client answers when the test says; later ones never.
+                                if (polls++) return new Promise(() => {});
+                                return new Promise((resolve) => {
+                                    respond = () => resolve(structuredClone(batch));
+                                });
+                            }
+                            return {};
+                        },
+                    );
+                    clients.push(client);
+                    return client;
+                }
+            }
+            const config = {
+                homeserver: "https://invalid.test",
+                serverName: "test",
+                adminToken: "",
+                stateDir: dir,
+                model: "faux-1",
+                ...(factory ? { delegation: new Map([[agent.id, factory]]) } : {}),
+            };
+            const admitted = () =>
+                store.database
+                    .prepare(
+                        encrypted
+                            ? "SELECT count(*) AS n FROM room_turns WHERE event_id='$late'"
+                            : "SELECT count(*) AS n FROM messages WHERE event_id='$late'",
+                    )
+                    .get()?.n === 1;
+
+            const first = new Manager(config, store);
+            await first.recover(agent);
+            await until(() => respond !== undefined, "the first /sync is in flight");
+            assert.equal(clients[0].decisionsEnabled, decisions);
+            const closed = first.close();
+            const deliver = respond!;
+            respond = undefined;
+            deliver();
+            await closed;
+            await clients[0].processing.catch(() => undefined);
+            await sleep(20);
+            // The listeners dropped the late event, so neither cursor may acknowledge its batch.
+            assert.equal(admitted(), false);
+            assert.equal(new SimpleFsStorageProvider(path.join(folder, "matrix.json")).getSyncToken(), "before");
+            assert.equal(store.ownerCursor(agent.id) ?? null, decisions ? "before" : null);
+
+            const second = new Manager(config, store);
+            try {
+                await second.recover(agent);
+                await until(() => since.length === 2 && respond !== undefined, "the restarted /sync is in flight");
+                assert.deepEqual(since.slice(0, 2), ["before", "before"]);
+                respond!();
+                await until(admitted, "the redelivered event is admitted");
+                await until(
+                    () => new SimpleFsStorageProvider(path.join(folder, "matrix.json")).getSyncToken() === "after",
+                    "the redelivered batch is acknowledged",
+                );
+                assert.equal(store.ownerCursor(agent.id) ?? null, decisions ? "after" : null);
+            } finally {
+                await second.close();
+            }
+        });
+    }
+}
+
+void test("a batch that finishes after stop() is not acknowledged, in both processing paths", async () => {
+    for (const decisions of [false, true]) {
+        const client = new Client("https://invalid.test", "fixture");
+        client.decisionsEnabled = decisions;
+        let acknowledged = 0;
+        client.afterSync = () => {
+            acknowledged++;
+        };
+        client.on("room.message", () => client.stop());
+        await assert.rejects(
+            Reflect.get(client, "processSync").call(client, {
+                next_batch: "after",
+                rooms: {
+                    join: {
+                        [DM]: {
+                            timeline: {
+                                events: [
+                                    {
+                                        event_id: "$x",
+                                        sender: "@owner:test",
+                                        type: "m.room.message",
+                                        content: { msgtype: "m.text", body: "x" },
+                                    },
+                                ],
+                            },
+                        },
+                    },
+                },
+            }),
+            /matrix_sync_interrupted_by_stop/,
+        );
+        assert.equal(acknowledged, 0, `decisions ${decisions}`);
+    }
+});
