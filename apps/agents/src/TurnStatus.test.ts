@@ -743,3 +743,40 @@ void test("store: a turn_status upgrade interrupted after its first column is co
     store.statusSent("agent", "$turn", "turn", "$status", "Trabalhando · 30 s", 1);
     assert.equal(store.reserveStatusEdit("agent", "$turn", "Concluído"), 1);
 });
+
+void test("status: an edit whose receipt was lost still counts for the 10 s interval", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 1_000_000 });
+    const { store, agent } = storeFixture(t);
+    store.admit(agent, "$turn", "oi");
+    store.beginExecution("$turn");
+    store.answer("$turn", "resposta");
+    store.statusSent(agent.id, "$turn", "turn", "$status", "Trabalhando · 30 s", Date.now() - 60_000);
+    const attempts: { at: number; text: string }[] = [];
+    let lose = true;
+    const matrix = sink({
+        send: async (_transaction, encrypted) => {
+            const content = encrypted as { "m.new_content": { body: string } };
+            attempts.push({ at: Date.now(), text: content["m.new_content"].body });
+            if (lose) {
+                lose = false;
+                throw new Error("receipt_lost");
+            }
+            return "$edit";
+        },
+    });
+    const board = new StatusBoard(agent.id, store, matrix);
+    board.capture();
+    board.reconcile();
+    await board.idle();
+    assert.deepEqual(attempts, [{ at: 1_000_000, text: statusTexts.answered }]);
+    // The answer goes out two seconds later; the final text waits for the interval since that attempt.
+    t.mock.timers.tick(2_000);
+    store.beginDelivery("$turn");
+    store.delivered("$turn");
+    board.settle("$turn");
+    await board.idle();
+    assert.equal(attempts.length, 1);
+    t.mock.timers.tick(8_000);
+    await board.idle();
+    assert.deepEqual(attempts.at(-1), { at: 1_010_000, text: statusTexts.delivered });
+});

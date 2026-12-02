@@ -39,6 +39,7 @@ const turnStatusColumns = [
     ["pending_seq", "INTEGER"],
     ["pending_text", "TEXT"],
     ["edited_at", "INTEGER"],
+    ["attempted_at", "INTEGER"],
 ] as const;
 
 /** A DM status message: its turn, event, state, the last text accepted and when. */
@@ -48,6 +49,10 @@ export interface TurnStatusRow {
     state: string;
     sent_text: string | null;
     edited_at: number | null;
+    /** The edit reserved but not confirmed, and when its PUT was last attempted. */
+    pending_seq: number | null;
+    pending_text: string | null;
+    attempted_at: number | null;
 }
 
 /** Durable agent registration and admission queue, owned by one service process. */
@@ -1173,7 +1178,7 @@ export class AgentStore {
     public turnStatus(agentId: string, eventId: string): TurnStatusRow | undefined {
         return this.database
             .prepare(
-                "SELECT kind,status_event_id,state,sent_text,edited_at FROM turn_status WHERE agent_id=? AND event_id=?",
+                "SELECT kind,status_event_id,state,sent_text,edited_at,pending_seq,pending_text,attempted_at FROM turn_status WHERE agent_id=? AND event_id=?",
             )
             .get(agentId, eventId) as TurnStatusRow | undefined;
     }
@@ -1202,6 +1207,13 @@ export class AgentStore {
             if (typeof row?.seq !== "number") throw new Error("status_unknown");
             return row.seq;
         });
+    }
+
+    /** The PUT of pending edit `seq` is about to start: a lost receipt still counts for the 10 s interval. */
+    public statusAttempt(agentId: string, eventId: string, seq: number, at: number): void {
+        this.database
+            .prepare("UPDATE turn_status SET attempted_at=? WHERE agent_id=? AND event_id=? AND pending_seq=?")
+            .run(at, agentId, eventId, seq);
     }
 
     /** The homeserver accepted edit `seq` with `text`. */

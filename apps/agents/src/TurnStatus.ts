@@ -325,6 +325,7 @@ export class StatusBoard {
         | "statusSent"
         | "reserveStatusEdit"
         | "statusEdited"
+        | "statusAttempt"
         | "statusFinal"
     >;
     private readonly sink: StatusSink;
@@ -373,12 +374,18 @@ export class StatusBoard {
      * Audience before encrypting and again between encrypting and the PUT, as for the answers. Nothing is encrypted
      * while a reply of the room is pending or being encrypted.
      */
-    private async put(eventId: string, content: Record<string, unknown>, seq?: number): Promise<string | undefined> {
+    private async put(
+        eventId: string,
+        content: Record<string, unknown>,
+        seq?: number,
+        attempting?: () => void,
+    ): Promise<string | undefined> {
         if (this.sink.busy()) throw new StatusDeferred();
         if (!(await this.sink.audience())) throw new Error("private_audience_changed");
         if (this.sink.busy()) throw new StatusDeferred();
         const encrypted = await this.sink.encrypt(content);
         if (!(await this.sink.audience())) throw new Error("private_audience_changed");
+        attempting?.();
         return this.sink.send(this.transaction(eventId, seq), encrypted);
     }
 
@@ -390,7 +397,13 @@ export class StatusBoard {
         const row = this.store.turnStatus(this.agentId, eventId);
         if (!row) throw new Error("status_unknown");
         if (row.sent_text === text) return;
-        const wait = (row.edited_at ?? 0) + statusInterval - Date.now();
+        // With a receipt pending, the last attempt may have been applied: a different text waits the interval from
+        // it. Retrying the same pending text reuses its transaction, so it never adds an edit.
+        const last = Math.max(
+            row.edited_at ?? -Infinity,
+            row.pending_seq !== null && row.pending_text !== text ? (row.attempted_at ?? -Infinity) : -Infinity,
+        );
+        const wait = last + statusInterval - Date.now();
         if (wait > 0) throw new StatusDeferred(wait);
         const seq = this.store.reserveStatusEdit(this.agentId, eventId, text);
         await this.put(
@@ -403,6 +416,7 @@ export class StatusBoard {
                 "m.relates_to": { rel_type: "m.replace", event_id: statusEvent },
             },
             seq,
+            () => this.store.statusAttempt(this.agentId, eventId, seq, Date.now()),
         );
         this.store.statusEdited(this.agentId, eventId, seq, text, Date.now());
     }
