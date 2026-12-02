@@ -182,6 +182,9 @@ export class AgentStore {
         this.database.exec(memorySchema);
         // The Matrix sync cursor of each device, saved with the owner and room cursors of the same batch.
         this.database.exec("CREATE TABLE IF NOT EXISTS matrix_sync (agent_id TEXT PRIMARY KEY, token TEXT)");
+        // When the cursor was last saved here, so an offline import can tell a newer matrix.json from an older one.
+        if (!this.database.prepare("SELECT 1 FROM pragma_table_info('matrix_sync') WHERE name='saved_at'").get())
+            this.database.exec("ALTER TABLE matrix_sync ADD COLUMN saved_at INTEGER");
         // Legacy delivered=0 means eligible. Negative receipts are deliberately invisible to old queues:
         // -1 superseded control, -2 execution started without an API result, -3 external delivery reserved, -4 legacy execution without a fence.
         // The old service calls status(preparing) before opening Pi, including on recovery.
@@ -966,8 +969,11 @@ export class AgentStore {
 
     public saveSyncCursor(agentId: string, token: string | null): void {
         this.database
-            .prepare("INSERT INTO matrix_sync VALUES (?,?) ON CONFLICT(agent_id) DO UPDATE SET token=excluded.token")
-            .run(agentId, token);
+            .prepare(
+                `INSERT INTO matrix_sync (agent_id,token,saved_at) VALUES (?,?,?)
+                ON CONFLICT(agent_id) DO UPDATE SET token=excluded.token,saved_at=excluded.saved_at`,
+            )
+            .run(agentId, token, Date.now());
     }
 
     /**

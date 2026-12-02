@@ -11,6 +11,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { pulseInterval, turnSample } from "./TurnActivity.ts";
 import { childConversationFileName, conversationFileNames, finalPiAnswer, recordedConversationFile } from "./pi.ts";
 import { roomRevisionFolder, roomTurnPrompt } from "./roomTurnFiles.ts";
+import { matrixFileDefaults, readMatrixFile, writeMatrixFile } from "./syncCursor.ts";
 import { lstat, readdir } from "node:fs/promises";
 import path from "node:path";
 import { lock } from "proper-lockfile";
@@ -238,6 +239,105 @@ export async function downgradeTurns(folder: string, factoryOnly = false): Promi
     }
 }
 
+/** The service's own writer lock: these commands run only while the service is stopped. */
+async function offline<T>(folder: string, work: (db: DatabaseSync) => Promise<T> | T): Promise<T> {
+    const release = await lock(folder, {
+        realpath: true,
+        lockfilePath: path.join(folder, "writer.lock"),
+        retries: 0,
+        stale: 10_000,
+    });
+    try {
+        const file = path.join(folder, "agents.sqlite");
+        if (!(await lstat(file)).isFile()) throw new Error("invalid_store");
+        const db = new DatabaseSync(file);
+        try {
+            return await work(db);
+        } finally {
+            db.close();
+        }
+    } finally {
+        await release();
+    }
+}
+
+/** An agent's matrix.json, inside its checked directory; never a link or other file type. */
+async function matrixFile(folder: string, agentId: unknown): Promise<string> {
+    if (typeof agentId !== "string" || !/^[a-z0-9-]+$/i.test(agentId)) throw new Error("invalid_agent_directory");
+    if (!(await lstat(path.join(folder, agentId))).isDirectory()) throw new Error("invalid_agent_directory");
+    const file = path.join(folder, agentId, "matrix.json");
+    const stat = await lstat(file).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+    });
+    if (stat && !stat.isFile()) throw new Error("unsafe_matrix_json");
+    return file;
+}
+
+function savedCursors(db: DatabaseSync): { agent_id: unknown; token: unknown; saved_at: unknown }[] {
+    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='matrix_sync'").get()) return [];
+    const timed = !!db.prepare("SELECT 1 FROM pragma_table_info('matrix_sync') WHERE name='saved_at'").get();
+    return db.prepare(`SELECT agent_id,token,${timed ? "saved_at" : "NULL AS saved_at"} FROM matrix_sync`).all() as {
+        agent_id: unknown;
+        token: unknown;
+        saved_at: unknown;
+    }[];
+}
+
+/**
+ * Before running an earlier binary, which reads the sync cursor only from matrix.json: copy each cursor saved in
+ * agents.sqlite (with the owner and room cursors of the same batch) to its matrix.json, by atomic replacement, then
+ * read it back. Offline, under the service's lock. Returns how many files were written.
+ */
+export async function syncExport(folder: string): Promise<number> {
+    return offline(folder, async (db) => {
+        let written = 0;
+        for (const row of savedCursors(db)) {
+            if (typeof row.token !== "string") continue;
+            const file = await matrixFile(folder, row.agent_id);
+            let data: Record<string, unknown> | undefined;
+            try {
+                data = readMatrixFile(file);
+            } catch {
+                // An unreadable copy is replaced whole.
+            }
+            writeMatrixFile(file, { ...matrixFileDefaults(), ...data, syncToken: row.token });
+            if (readMatrixFile(file)?.syncToken !== row.token) throw new Error("sync_export_unverified");
+            written += 1;
+        }
+        return written;
+    });
+}
+
+/**
+ * After an earlier binary ran, before this one starts: take each matrix.json cursor that differs from the one in
+ * agents.sqlite and was written after that one was saved (the earlier binary advanced it, with the owner and room
+ * cursors it keeps beside it). Offline, under the service's lock, in one transaction. Returns how many were taken.
+ */
+export async function syncImport(folder: string): Promise<number> {
+    return offline(folder, async (db) => {
+        const updates: { token: string; at: number; agent: string }[] = [];
+        for (const row of savedCursors(db)) {
+            const file = await matrixFile(folder, row.agent_id);
+            const stat = await lstat(file).catch(() => undefined);
+            if (!stat) continue;
+            const token = readMatrixFile(file)?.syncToken;
+            if (typeof token !== "string" || token === row.token) continue;
+            if (stat.mtimeMs <= Number(row.saved_at ?? 0)) continue;
+            updates.push({ token, at: Math.ceil(stat.mtimeMs), agent: String(row.agent_id) });
+        }
+        db.exec("BEGIN IMMEDIATE");
+        try {
+            for (const { token, at, agent } of updates)
+                db.prepare("UPDATE matrix_sync SET token=?,saved_at=? WHERE agent_id=?").run(token, at, agent);
+            db.exec("COMMIT");
+        } catch (error) {
+            db.exec("ROLLBACK");
+            throw error;
+        }
+        return updates.length;
+    });
+}
+
 /** Observe all open DM reservations over one sampling interval, then classify the current database rows. */
 async function observedCounts(folder: string): Promise<ReturnType<typeof recoveryCounts>> {
     const samples = new Map<string, NonNullable<ReturnType<typeof turnSample>>>();
@@ -381,6 +481,8 @@ async function main(): Promise<void> {
         if (command === "status") console.log(JSON.stringify(await observedCounts(folder)));
         else if (command === "factory-off") await downgradeTurns(folder, true);
         else if (command === "downgrade") await downgradeTurns(folder);
+        else if (command === "sync-export") console.log(JSON.stringify({ exported: await syncExport(folder) }));
+        else if (command === "sync-import") console.log(JSON.stringify({ imported: await syncImport(folder) }));
         else throw new Error("invalid_command");
     } catch {
         console.error("Turn recovery operation refused");
