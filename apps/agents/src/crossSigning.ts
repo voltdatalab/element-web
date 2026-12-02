@@ -6,6 +6,7 @@ Please see LICENSE in the repository root for full details.
 */
 
 import { createPrivateKey, createPublicKey, randomBytes, sign, verify, type KeyObject } from "node:crypto";
+import { setTimeout } from "node:timers/promises";
 import type { AgentStore, CrossSigningSeeds } from "./store.ts";
 
 /** One homeserver POST authenticated as the agent itself, never with the administration token. */
@@ -20,6 +21,10 @@ export type CrossSigningOutcome =
     | "device_mismatch"
     | "uia_required"
     | "manual_replacement_required"
+    /** The local master key is published without the rest of the identity; sending it needs user interactive auth. */
+    | "incomplete_publication"
+    /** The homeserver accepted the signature upload but still has no valid signature on the device. */
+    | "manual_repair_required"
     | "failed";
 
 export interface CrossSigningOptions {
@@ -32,11 +37,25 @@ export interface CrossSigningOptions {
     request: CrossSigningRequest;
 }
 
+export interface CrossSigningRetries {
+    /** Aborted at shutdown: cancels the pause and prevents further attempts. */
+    signal: AbortSignal;
+    wait?: (ms: number, signal: AbortSignal) => Promise<unknown>;
+}
+
 type Json = Record<string, unknown>;
+
+interface Attempt {
+    outcome: CrossSigningOutcome;
+    /** The failure may pass by itself, so the whole flow is worth running again. */
+    retry: boolean;
+}
 
 const queryEndpoint = "/_matrix/client/v3/keys/query";
 const identityEndpoint = "/_matrix/client/v3/keys/device_signing/upload";
 const signaturesEndpoint = "/_matrix/client/v3/keys/signatures/upload";
+/** Pauses before each new attempt after a passing failure; their number is also the limit. */
+export const crossSigningRetryDelays: readonly number[] = [10_000, 30_000, 90_000, 300_000, 900_000];
 /** DER header of a PKCS#8 Ed25519 private key; the 32-byte seed follows it. */
 const pkcs8Prefix = Buffer.from("302e020100300506032b657004220420", "hex");
 
@@ -79,6 +98,14 @@ function unpadded(bytes: Buffer): string {
     return bytes.toString("base64").replace(/=+$/u, "");
 }
 
+/** The bytes of `text`, only if it is exactly `length` bytes in unpadded standard base64. */
+function strictBase64(text: unknown, length: number): Buffer | undefined {
+    if (typeof text !== "string") return undefined;
+    // Node's decoder skips what it does not understand, so only an identical re-encoding proves the text.
+    const bytes = Buffer.from(text, "base64");
+    return bytes.length === length && unpadded(bytes) === text ? bytes : undefined;
+}
+
 function privateKey(seed: string): KeyObject {
     const bytes = Buffer.from(seed, "base64");
     if (bytes.length !== 32) throw new Error("invalid_seed");
@@ -98,13 +125,15 @@ export function signJson(object: Json, seed: string): string {
 
 /** Whether `signature` is a valid Ed25519 signature of a Matrix object by `publicKey` (both unpadded base64). */
 export function verifyJson(object: Json, signature: unknown, publicKey: string): boolean {
-    if (typeof signature !== "string") return false;
+    const signatureBytes = strictBase64(signature, 64);
+    const publicBytes = strictBase64(publicKey, 32);
+    if (!signatureBytes || !publicBytes) return false;
     try {
         const key = createPublicKey({
-            key: { kty: "OKP", crv: "Ed25519", x: Buffer.from(publicKey, "base64").toString("base64url") },
+            key: { kty: "OKP", crv: "Ed25519", x: publicBytes.toString("base64url") },
             format: "jwk",
         });
-        return verify(null, signedBytes(object), key, Buffer.from(signature, "base64"));
+        return verify(null, signedBytes(object), key, signatureBytes);
     } catch {
         return false;
     }
@@ -145,6 +174,30 @@ function publishedKey(object: unknown, userId: string, usage: string): string | 
     return entry[1];
 }
 
+/** Whether a `keys/query` answer is complete enough to act on. */
+function isCompleteQuery(body: unknown): boolean {
+    const failures = field(body, "failures");
+    return isRecord(field(body, "device_keys")) && !(isRecord(failures) && Object.keys(failures).length);
+}
+
+/** The agent's device in a `keys/query` answer, only if it is the local one and signed by itself. */
+function publishedDevice(body: unknown, userId: string, deviceId: string, ed25519: string): Json | undefined {
+    // The cross-signature covers the whole object, so require the local device's own signature over it too.
+    const device = field(body, "device_keys", userId, deviceId);
+    return isRecord(device) &&
+        device.user_id === userId &&
+        device.device_id === deviceId &&
+        field(device, "keys", `ed25519:${deviceId}`) === ed25519 &&
+        verifyJson(device, field(device, "signatures", userId, `ed25519:${deviceId}`), ed25519)
+        ? device
+        : undefined;
+}
+
+/** Whether a published device carries a valid signature of the self-signing key. */
+function isCrossSigned(device: Json, userId: string, selfSigning: string): boolean {
+    return verifyJson(device, field(device, "signatures", userId, `ed25519:${selfSigning}`), selfSigning);
+}
+
 /** A key ID safe to log: server-provided text is printed only when it has the shape of a public key. */
 function keyId(publicKey: string | undefined): string {
     return publicKey && /^[A-Za-z0-9+/]{43}$/u.test(publicKey) ? `ed25519:${publicKey}` : "unknown";
@@ -168,12 +221,40 @@ export function homeserverRequest(homeserver: string, token: string, signal: Abo
  *
  * A first identity is stored locally before it is uploaded, which the homeserver accepts without user interactive
  * auth only while the user has no master key (MSC3967). An identity the service holds no private keys for is never
- * replaced. Nothing is written when the published identity and device signature are already in order. Failures are
- * logged (agent ID, public key IDs and a result only) and never thrown.
+ * replaced. Nothing is written when the published identity and device signature are already in order, and success
+ * after a signature upload is only reported once the homeserver publishes a valid signature. Failures are logged
+ * (agent ID, public key IDs and a result only) and never thrown.
  */
 export async function ensureCrossSigning(options: CrossSigningOptions): Promise<CrossSigningOutcome> {
+    return (await attemptCrossSigning(options)).outcome;
+}
+
+/** Wait between two attempts; rejects as soon as `signal` aborts. */
+export function retryPause(ms: number, signal: AbortSignal): Promise<void> {
+    return setTimeout(ms, undefined, { signal, ref: false });
+}
+
+/**
+ * Run `ensureCrossSigning`, and after a failure that may pass (network, timeout, 5xx, 429, unusable answer) run the
+ * whole flow again after each pause of `crossSigningRetryDelays`. Any other result ends the run.
+ */
+export async function keepCrossSigning(
+    options: CrossSigningOptions,
+    { signal, wait = retryPause }: CrossSigningRetries,
+): Promise<CrossSigningOutcome> {
+    for (let retries = 0; ; retries++) {
+        const { outcome, retry } = await attemptCrossSigning(options);
+        const delay = crossSigningRetryDelays[retries];
+        if (!retry || delay === undefined || signal.aborted) return outcome;
+        // A pause only rejects when it is aborted.
+        await wait(delay, signal).catch(() => undefined);
+        if (signal.aborted) return outcome;
+    }
+}
+
+async function attemptCrossSigning(options: CrossSigningOptions): Promise<Attempt> {
     const { agentId, userId, deviceId, localDevice, store, request } = options;
-    const report = (outcome: CrossSigningOutcome, ...details: string[]): CrossSigningOutcome => {
+    const report = (outcome: CrossSigningOutcome, ...details: string[]): Attempt => {
         const log =
             outcome === "failed"
                 ? console.error
@@ -181,30 +262,25 @@ export async function ensureCrossSigning(options: CrossSigningOptions): Promise<
                   ? console.log
                   : console.warn;
         log("Agent cross-signing", agentId, outcome, ...details);
-        return outcome;
+        return { outcome, retry: outcome === "failed" };
     };
     let step = "local_device";
+    /** A refused request. A client error other than rate limiting would only be refused again. */
+    const httpFailure = (status: number, ...details: string[]): Attempt => ({
+        ...report("failed", `${step}_http_${status}`, ...details),
+        retry: status < 400 || status >= 500 || status === 429,
+    });
+    const ownKeys = { device_keys: { [userId]: [] } };
     try {
         const { ed25519 } = localDevice;
         if (localDevice.deviceId !== deviceId || !ed25519) return report("device_mismatch", "local identity");
 
         step = "keys_query";
-        const query = await request(queryEndpoint, { device_keys: { [userId]: [] } });
-        if (query.status !== 200) return report("failed", `${step}_http_${query.status}`);
-        const failures = field(query.body, "failures");
-        if (!isRecord(field(query.body, "device_keys")) || (isRecord(failures) && Object.keys(failures).length))
-            return report("failed", `${step}_incomplete`);
-
-        // The cross-signature covers the whole object, so require the local device's own signature over it too.
-        const device = field(query.body, "device_keys", userId, deviceId);
-        if (
-            !isRecord(device) ||
-            device.user_id !== userId ||
-            device.device_id !== deviceId ||
-            field(device, "keys", `ed25519:${deviceId}`) !== ed25519 ||
-            !verifyJson(device, field(device, "signatures", userId, `ed25519:${deviceId}`), ed25519)
-        )
-            return report("device_mismatch", "published keys");
+        const query = await request(queryEndpoint, ownKeys);
+        if (query.status !== 200) return httpFailure(query.status);
+        if (!isCompleteQuery(query.body)) return report("failed", `${step}_incomplete`);
+        const device = publishedDevice(query.body, userId, deviceId, ed25519);
+        if (!device) return report("device_mismatch", "published keys");
 
         step = "local_keys";
         let seeds = store.crossSigningSeeds(agentId);
@@ -224,13 +300,25 @@ export async function ensureCrossSigning(options: CrossSigningOptions): Promise<
                     `server_master=${keyId(published)}`,
                     `local_master=${seeds ? keyId(publicKeyOf(seeds.master)) : "none"}`,
                 );
-            const selfSigning = publishedKey(field(query.body, "self_signing_keys", userId), userId, "self_signing");
-            if (selfSigning !== publicKeyOf(seeds.selfSigning))
+            const serverSelfSigning = field(query.body, "self_signing_keys", userId);
+            const selfSigning = publishedKey(serverSelfSigning, userId, "self_signing");
+            if (serverSelfSigning !== undefined && selfSigning !== publicKeyOf(seeds.selfSigning))
                 return report(
                     "manual_replacement_required",
                     "chave self-signing do servidor difere da local; troca manual necessária",
                     `server_self_signing=${keyId(selfSigning)}`,
                     `local_self_signing=${keyId(publicKeyOf(seeds.selfSigning))}`,
+                );
+            // Synapse stores the three keys one by one and counts a missing one as a different one.
+            const missing = ["self_signing", "user_signing"].filter(
+                (usage) => field(query.body, `${usage}_keys`, userId) === undefined,
+            );
+            if (missing.length)
+                return report(
+                    "incomplete_publication",
+                    "publicação incompleta da identidade de cross-signing; reenviar exige autenticação (UIA), porque o Synapse trata chave ausente como diferente; identidade preservada",
+                    `server_master=${keyId(published)}`,
+                    `missing=${missing.join(",")}`,
                 );
         } else if (!seeds) {
             // Stored before the upload: an identity the homeserver accepted must never lose its private keys.
@@ -246,8 +334,8 @@ export async function ensureCrossSigning(options: CrossSigningOptions): Promise<
             // The agent keeps no password, so a request for user interactive auth ends here.
             if (upload.status === 401 && Array.isArray(field(upload.body, "flows")))
                 return report("uia_required", ...ids);
-            if (upload.status !== 200) return report("failed", `${step}_http_${upload.status}`, ...ids);
-        } else if (verifyJson(device, field(device, "signatures", userId, `ed25519:${selfSigning}`), selfSigning)) {
+            if (upload.status !== 200) return httpFailure(upload.status, ...ids);
+        } else if (isCrossSigned(device, userId, selfSigning)) {
             return report("unchanged", ...ids);
         }
 
@@ -256,10 +344,35 @@ export async function ensureCrossSigning(options: CrossSigningOptions): Promise<
         const signature = signJson(keys, seeds.selfSigning);
         const signed = { ...keys, signatures: { [userId]: { [`ed25519:${selfSigning}`]: signature } } };
         const upload = await request(signaturesEndpoint, { [userId]: { [deviceId]: signed } });
-        if (upload.status !== 200) return report("failed", `${step}_http_${upload.status}`, ...ids);
+        if (upload.status !== 200) return httpFailure(upload.status, ...ids);
         const rejected = field(upload.body, "failures");
         if (!isRecord(upload.body) || (rejected !== undefined && (!isRecord(rejected) || Object.keys(rejected).length)))
             return report("failed", `${step}_rejected`, ...ids);
+
+        // An empty `failures` proves nothing: Synapse skips a device that already has a signature under this key
+        // ID, even an invalid one.
+        step = "keys_verify";
+        const verification = await request(queryEndpoint, ownKeys);
+        if (verification.status !== 200) return httpFailure(verification.status, ...ids);
+        if (!isCompleteQuery(verification.body)) return report("failed", `${step}_incomplete`, ...ids);
+        const current = publishedDevice(verification.body, userId, deviceId, ed25519);
+        if (!current) return report("device_mismatch", "published keys", ...ids);
+        const master = publishedKey(field(verification.body, "master_keys", userId), userId, "master");
+        const published = publishedKey(field(verification.body, "self_signing_keys", userId), userId, "self_signing");
+        if (master !== publicKeyOf(seeds.master) || published !== selfSigning)
+            return report(
+                "manual_repair_required",
+                "a identidade publicada não confere com a local depois do envio da assinatura; reparo manual necessário; identidade preservada",
+                `server_master=${keyId(master)}`,
+                `server_self_signing=${keyId(published)}`,
+                ...ids,
+            );
+        if (!isCrossSigned(current, userId, selfSigning))
+            return report(
+                "manual_repair_required",
+                "assinatura inválida do dispositivo persiste no servidor depois do envio; reparo manual necessário; identidade preservada",
+                ...ids,
+            );
         return report(publish ? "published" : "signed", ...ids);
     } catch {
         // The error itself is not logged: it may carry request or key material.

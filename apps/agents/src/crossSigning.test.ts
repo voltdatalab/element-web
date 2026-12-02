@@ -6,7 +6,7 @@ Please see LICENSE in the repository root for full details.
 */
 
 import assert from "node:assert/strict";
-import { createPublicKey, generateKeyPairSync, sign, verify, type KeyObject } from "node:crypto";
+import { createHash, createPublicKey, generateKeyPairSync, sign, verify, type KeyObject } from "node:crypto";
 import { once } from "node:events";
 import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
@@ -16,7 +16,17 @@ import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import MatrixBotSdk, { MatrixClient, RustSdkCryptoStorageProvider, SimpleFsStorageProvider } from "matrix-bot-sdk";
-import { canonicalJson, ensureCrossSigning, publicKeyOf, signJson, verifyJson } from "./crossSigning.ts";
+import {
+    canonicalJson,
+    crossSigningRetryDelays,
+    ensureCrossSigning,
+    keepCrossSigning,
+    publicKeyOf,
+    signJson,
+    verifyJson,
+    type CrossSigningOptions,
+    type CrossSigningRetries,
+} from "./crossSigning.ts";
 import type { FirecrackerMachine } from "./FirecrackerMachine.ts";
 import { AgentManager, type AgentConfig } from "./matrix.ts";
 import type { AgentMatrixClient } from "./AgentMatrixClient.ts";
@@ -178,15 +188,20 @@ class FakeHomeserver {
                 const identity = this.identities.get(user);
                 if (!identity) continue;
                 answer.master_keys[user] = identity.master_key;
-                answer.self_signing_keys[user] = identity.self_signing_key;
-                if (user === userId) answer.user_signing_keys[user] = identity.user_signing_key;
+                if (identity.self_signing_key) answer.self_signing_keys[user] = identity.self_signing_key;
+                if (user === userId && identity.user_signing_key)
+                    answer.user_signing_keys[user] = identity.user_signing_key;
             }
             return ok(structuredClone(answer));
         }
         if (route === identityPath) {
             const current = this.identities.get(userId);
-            // MSC3967: only replacing an existing identity asks for user interactive auth.
-            if (current && signedPart(current.master_key) !== signedPart(body.master_key))
+            // MSC3967: a first identity and an identical resend need no auth. Once a master key exists, Synapse asks
+            // for it when any sent key differs from the stored one, and a missing stored key counts as different.
+            const differs = Object.keys(body).some(
+                (name) => JSON.stringify(sorted(current?.[name])) !== JSON.stringify(sorted(body[name])),
+            );
+            if (current && differs)
                 return { status: 401, body: { session: "s", flows: [{ stages: ["m.login.password"] }], params: {} } };
             const master = only(body.master_key.keys);
             for (const key of [body.self_signing_key, body.user_signing_key])
@@ -203,6 +218,9 @@ class FakeHomeserver {
                     const stored = this.devices.get(`${user}|${id}`);
                     const selfSigning = only(this.identities.get(user)!.self_signing_key.keys);
                     const signature = (object as Json).signatures[user][`ed25519:${selfSigning}`];
+                    // Synapse 1.165 skips a device that already has a signature under this key ID, whatever it is
+                    // worth, and reports no failure.
+                    if (user === userId && stored?.signatures[user][`ed25519:${selfSigning}`] !== undefined) continue;
                     if (
                         user !== userId ||
                         !stored ||
@@ -240,15 +258,23 @@ function fixture(t: TestContext) {
     server.login(botToken, userId, deviceId);
     const device = localDevice(userId, deviceId);
     server.publish(userId, deviceId, device.keys);
-    const run = (local = { deviceId: deviceId as string | undefined, ed25519: device.ed25519 as string | undefined }) =>
-        ensureCrossSigning({
-            agentId,
-            userId,
-            deviceId,
-            localDevice: local,
-            store,
-            request: async (endpoint, body) => server.handle("POST", endpoint, botToken, body),
-        });
+    const options = (
+        local = { deviceId: deviceId as string | undefined, ed25519: device.ed25519 as string | undefined },
+    ): CrossSigningOptions => ({
+        agentId,
+        userId,
+        deviceId,
+        localDevice: local,
+        store,
+        request: async (endpoint, body) => server.handle("POST", endpoint, botToken, body),
+    });
+    const run = (local?: CrossSigningOptions["localDevice"]) => ensureCrossSigning(options(local));
+    /** Run with retries on a clock that records each pause and ends it at once. */
+    const keep = async (signal = new AbortController().signal) => {
+        const pauses: number[] = [];
+        const outcome = await keepCrossSigning(options(), { signal, wait: async (ms) => void pauses.push(ms) });
+        return { outcome, pauses };
+    };
     const changes = (): number => Number(store.database.prepare("SELECT total_changes() AS n").get()!.n);
     /** No seed or token may reach any log line. */
     const assertQuiet = (): void => {
@@ -256,7 +282,7 @@ function fixture(t: TestContext) {
         for (const secret of [botToken, seeds?.master, seeds?.selfSigning, seeds?.userSigning])
             if (secret) assert.ok(!logs.join("\n").includes(secret));
     };
-    return { dir, store, server, device, run, changes, logs, assertQuiet };
+    return { dir, store, server, device, options, run, keep, changes, logs, assertQuiet };
 }
 
 void test("canonical JSON follows the Matrix rules", () => {
@@ -303,8 +329,9 @@ void test("a first run stores the identity before uploading it, signs the device
     assert.equal(await run(), "published");
     assert.deepEqual(
         server.calls.map((call) => call.path),
-        [queryPath, identityPath, signaturesPath],
+        [queryPath, identityPath, signaturesPath, queryPath],
     );
+    assert.deepEqual(server.calls[3].body, server.calls[0].body);
     assert.deepEqual(server.calls[0].body, { device_keys: { [userId]: [] } });
     const seeds = store.crossSigningSeeds(agentId)!;
     assert.deepEqual(storedAtUpload, [seeds]);
@@ -379,24 +406,155 @@ void test("a failed identity upload is retried with the same stored keys", async
     assertQuiet();
 });
 
-void test("a published identity with a missing or invalid device signature only signs the device", async (t) => {
+void test("a published identity with a missing device signature only signs the device", async (t) => {
     const { store, server, device, run, changes, assertQuiet } = fixture(t);
     assert.equal(await run(), "published");
     const seeds = store.crossSigningSeeds(agentId)!;
     const id = `ed25519:${publicKeyOf(seeds.selfSigning)}`;
     const writtenBefore = changes();
-    for (const signature of [undefined, unpadded(Buffer.alloc(64, 1))]) {
-        const keys = structuredClone(device.keys);
-        if (signature) keys.signatures[userId][id] = signature;
-        server.publish(userId, deviceId, keys);
-        server.calls.length = 0;
-        assert.equal(await run(), "signed");
-        assert.deepEqual(server.writes(), [signaturesPath]);
-        const stored = server.device(userId, deviceId);
-        assert.ok(checks(stored, stored.signatures[userId][id], publicKeyOf(seeds.selfSigning)));
-    }
+    server.publish(userId, deviceId, device.keys);
+    server.calls.length = 0;
+    assert.equal(await run(), "signed");
+    assert.deepEqual(
+        server.calls.map((call) => call.path),
+        [queryPath, signaturesPath, queryPath],
+    );
+    const stored = server.device(userId, deviceId);
+    assert.ok(checks(stored, stored.signatures[userId][id], publicKeyOf(seeds.selfSigning)));
     assert.equal(changes(), writtenBefore);
     assertQuiet();
+});
+
+void test("an invalid signature the homeserver keeps is never reported as signed", async (t) => {
+    const { store, server, device, run, keep, changes, logs, assertQuiet } = fixture(t);
+    assert.equal(await run(), "published");
+    const seeds = store.crossSigningSeeds(agentId)!;
+    const id = `ed25519:${publicKeyOf(seeds.selfSigning)}`;
+    const valid = server.device(userId, deviceId).signatures[userId][id];
+    const writtenBefore = changes();
+    // A wrong signature, and a valid one with a trailing character that a lenient decoder would skip.
+    for (const broken of [unpadded(Buffer.alloc(64, 1)), `${valid}!`]) {
+        const keys = structuredClone(device.keys);
+        keys.signatures[userId][id] = broken;
+        server.publish(userId, deviceId, keys);
+        server.calls.length = 0;
+        logs.length = 0;
+        assert.deepEqual(await keep(), { outcome: "manual_repair_required", pauses: [] });
+        assert.deepEqual(
+            server.calls.map((call) => call.path),
+            [queryPath, signaturesPath, queryPath],
+        );
+        assert.equal(server.device(userId, deviceId).signatures[userId][id], broken);
+        assert.equal(logs.length, 1);
+        assert.match(
+            logs[0],
+            /manual_repair_required assinatura inválida .* persiste no servidor.*reparo manual.*identidade preservada/,
+        );
+    }
+
+    // The same on a first publication: the device already carries something under the self-signing key ID.
+    server.identities.delete(userId);
+    server.calls.length = 0;
+    assert.equal(await run(), "manual_repair_required");
+    assert.deepEqual(
+        server.calls.map((call) => call.path),
+        [queryPath, identityPath, signaturesPath, queryPath],
+    );
+    assert.equal(changes(), writtenBefore);
+    assert.deepEqual(store.crossSigningSeeds(agentId), seeds);
+    assertQuiet();
+});
+
+void test("success needs the local identity and a valid signature in a new keys query", async (t) => {
+    const { server, device, run, logs, assertQuiet } = fixture(t);
+    // Accepted without a failure, but nothing stored.
+    server.override = (route) => (route === signaturesPath ? { status: 200, body: { failures: {} } } : undefined);
+    assert.equal(await run(), "manual_repair_required");
+    assert.equal(await run(), "manual_repair_required");
+    const published = structuredClone(server.identities.get(userId)!);
+
+    /** Change the homeserver right after it accepts the signature. */
+    const afterSigning = (change: () => void, answer?: Answer): void => {
+        server.identities.set(userId, structuredClone(published));
+        server.publish(userId, deviceId, device.keys);
+        let signed = false;
+        server.override = (route) => {
+            if (route === signaturesPath) {
+                signed = true;
+                return undefined;
+            }
+            if (route !== queryPath || !signed) return undefined;
+            change();
+            return answer;
+        };
+    };
+    const other = publicKeyOf(unpadded(Buffer.alloc(32, 9)));
+    for (const [name, usage] of [
+        ["master_key", "master"],
+        ["self_signing_key", "self_signing"],
+    ]) {
+        afterSigning(() => {
+            const key = { user_id: userId, usage: [usage], keys: { [`ed25519:${other}`]: other } };
+            server.identities.set(userId, { ...published, [name]: key });
+        });
+        assert.equal(await run(), "manual_repair_required");
+        assert.match(logs.at(-1)!, /não confere com a local/);
+    }
+    afterSigning(() => server.publish(userId, deviceId, localDevice(userId, deviceId).keys));
+    assert.equal(await run(), "device_mismatch");
+    for (const [answer, code] of [
+        [{ status: 503, body: {} }, /failed keys_verify_http_503/],
+        [{ status: 200, body: undefined }, /failed keys_verify_incomplete/],
+    ] as const) {
+        afterSigning(() => {}, answer);
+        assert.equal(await run(), "failed");
+        assert.match(logs.at(-1)!, code);
+    }
+    // The signature had reached the homeserver: only the confirmation was lost.
+    server.override = undefined;
+    assert.equal(await run(), "unchanged");
+    assertQuiet();
+});
+
+void test("server signatures and keys must be exact unpadded base64", () => {
+    // A key and a signature that use both characters the URL-safe alphabet replaces.
+    let seed = "";
+    let publicKey = "";
+    let signature = "";
+    const object = { one: 1, two: "Two" };
+    for (let i = 0; i < 10_000; i++) {
+        seed = unpadded(createHash("sha256").update(`seed ${i}`).digest());
+        publicKey = publicKeyOf(seed);
+        signature = signJson(object, seed);
+        if ([publicKey, signature].every((text) => text.includes("+") && text.includes("/"))) break;
+    }
+    assert.ok(verifyJson(object, signature, publicKey));
+    const urlSafe = (text: string): string => text.replaceAll("+", "-").replaceAll("/", "_");
+    const variants = (text: string, padding: string): string[] => [
+        `${text}!`,
+        `!${text}`,
+        `${text}${padding}`,
+        `${text} `,
+        ` ${text}`,
+        `${text.slice(0, 20)}\n${text.slice(20)}`,
+        urlSafe(text),
+    ];
+    for (const [broken, original] of [
+        ...variants(signature, "==").map((text) => [text, signature]),
+        ...variants(publicKey, "=").map((text) => [text, publicKey]),
+    ]) {
+        assert.notEqual(broken, original);
+        // The lenient decoder reads the same bytes, so the text itself has to be refused.
+        assert.deepEqual(Buffer.from(broken, "base64"), Buffer.from(original, "base64"));
+        assert.ok(
+            original === signature ? !verifyJson(object, broken, publicKey) : !verifyJson(object, signature, broken),
+            JSON.stringify(broken),
+        );
+    }
+    for (const length of [63, 65])
+        assert.ok(!verifyJson(object, unpadded(Buffer.alloc(length, 1)), publicKey), `signature of ${length}`);
+    for (const length of [31, 33])
+        assert.ok(!verifyJson(object, signature, unpadded(Buffer.alloc(length, 1))), `key of ${length}`);
 });
 
 void test("an identity without matching local private keys is never replaced", async (t) => {
@@ -434,10 +592,15 @@ void test("an identity without matching local private keys is never replaced", a
     await refused();
     assert.match(logs[0], /identidade de cross-signing existe no servidor sem as chaves privadas locais/);
 
-    // The same master key with another, or no, self-signing key.
-    for (const selfSigning of [identity.self_signing_key, undefined]) {
-        server.identities.set(userId, { ...published, self_signing_key: selfSigning });
+    // The same master key with another self-signing key, even when the publication is also incomplete.
+    for (const userSigning of [published.user_signing_key, undefined]) {
+        server.identities.set(userId, {
+            ...published,
+            self_signing_key: identity.self_signing_key,
+            user_signing_key: userSigning,
+        });
         await refused();
+        assert.match(logs[0], /chave self-signing do servidor difere da local/);
     }
 
     // Local keys recorded for another Matrix user.
@@ -445,6 +608,161 @@ void test("an identity without matching local private keys is never replaced", a
     store.database.prepare("UPDATE agent_cross_signing SET user_id='@other:test'").run();
     await refused();
     assertQuiet();
+});
+
+void test("a partly stored identity is reported as incomplete and nothing is written", async (t) => {
+    const { store, server, run, keep, changes, logs, assertQuiet } = fixture(t);
+    // Synapse stored the master key and then failed.
+    server.override = (route, body) => {
+        if (route !== identityPath) return undefined;
+        server.identities.set(userId, { master_key: structuredClone(body.master_key) });
+        return { status: 500, body: {} };
+    };
+    assert.deepEqual(await keep(), { outcome: "incomplete_publication", pauses: [crossSigningRetryDelays[0]] });
+    assert.deepEqual(server.writes(), [identityPath]);
+    const sent = server.calls.find((call) => call.path === identityPath)!.body;
+    const seeds = store.crossSigningSeeds(agentId)!;
+    const writtenBefore = changes();
+    server.override = undefined;
+    for (const [present, missing] of [
+        [[], "self_signing,user_signing"],
+        [["self_signing_key"], "user_signing"],
+        [["user_signing_key"], "self_signing"],
+    ] as const) {
+        server.identities.set(userId, {
+            master_key: sent.master_key,
+            ...Object.fromEntries(present.map((name) => [name, sent[name]])),
+        });
+        server.calls.length = 0;
+        logs.length = 0;
+        assert.equal(await run(), "incomplete_publication");
+        assert.deepEqual(
+            server.calls.map((call) => call.path),
+            [queryPath],
+        );
+        assert.match(logs[0], /publicação incompleta.*reenviar exige autenticação \(UIA\).*identidade preservada/);
+        assert.ok(logs[0].endsWith(`missing=${missing}`));
+        // Sending the same keys again without auth is exactly what the homeserver refuses.
+        assert.equal(server.handle("POST", identityPath, botToken, sent).status, 401);
+    }
+    assert.equal(changes(), writtenBefore);
+    assert.deepEqual(store.crossSigningSeeds(agentId), seeds);
+    assertQuiet();
+});
+
+void test("a passing failure runs the whole flow again until it succeeds", async (t) => {
+    const { server, keep, logs, assertQuiet } = fixture(t);
+    const failures: [string, () => Answer][] = [
+        [queryPath, () => ({ status: 500, body: {} })],
+        [
+            identityPath,
+            () => {
+                throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+            },
+        ],
+        [
+            identityPath,
+            () => {
+                throw new TypeError(`fetch failed ${botToken}`);
+            },
+        ],
+        [signaturesPath, () => ({ status: 429, body: { errcode: "M_LIMIT_EXCEEDED" } })],
+        [signaturesPath, () => ({ status: 502, body: undefined })],
+    ];
+    server.override = (route) => (route === failures[0]?.[0] ? failures.shift()![1]() : undefined);
+    assert.deepEqual(await keep(), { outcome: "signed", pauses: [10_000, 30_000, 90_000, 300_000, 900_000] });
+    assert.equal(failures.length, 0);
+    // Every attempt starts from a new keys query.
+    const attempts = [
+        [queryPath],
+        [queryPath, identityPath],
+        [queryPath, identityPath],
+        [queryPath, identityPath, signaturesPath],
+        [queryPath, signaturesPath],
+        [queryPath, signaturesPath, queryPath],
+    ];
+    assert.deepEqual(
+        server.calls.map((call) => call.path),
+        attempts.flat(),
+    );
+    assert.deepEqual(logs.map((line) => line.split(" ").slice(3, 5).join(" ")).slice(0, 5), [
+        "failed keys_query_http_500",
+        "failed identity_upload_error",
+        "failed identity_upload_error",
+        "failed signature_upload_http_429",
+        "failed signature_upload_http_502",
+    ]);
+    assert.deepEqual(await keep(), { outcome: "unchanged", pauses: [] });
+    assertQuiet();
+});
+
+void test("retries are limited", async (t) => {
+    const { server, keep } = fixture(t);
+    server.override = () => ({ status: 500, body: {} });
+    assert.deepEqual(await keep(), { outcome: "failed", pauses: [...crossSigningRetryDelays] });
+    assert.equal(crossSigningRetryDelays.length, 5);
+    assert.equal(server.calls.length, 6);
+});
+
+void test("a terminal result is not retried", async (t) => {
+    const { server, device, run, keep } = fixture(t);
+    const once = async (outcome: string): Promise<void> => {
+        server.calls.length = 0;
+        assert.deepEqual(await keep(), { outcome, pauses: [] });
+        assert.equal(server.calls[0].path, queryPath);
+    };
+    // Client errors on each request.
+    for (const [path, status] of [
+        [queryPath, 401],
+        [identityPath, 400],
+        [identityPath, 401],
+        [signaturesPath, 403],
+    ] as const) {
+        server.override = (route) => (route === path ? { status, body: {} } : undefined);
+        await once("failed");
+        assert.equal(server.calls.at(-1)!.path, path);
+    }
+    server.identities.delete(userId);
+    server.override = (route) =>
+        route === identityPath ? { status: 401, body: { flows: [{ stages: ["m.login.password"] }] } } : undefined;
+    await once("uia_required");
+    server.override = undefined;
+    assert.equal(await run(), "published");
+    await once("unchanged");
+    server.publish(userId, deviceId, device.keys);
+    await once("signed");
+    server.publish(userId, deviceId, localDevice(userId, deviceId).keys);
+    await once("device_mismatch");
+    server.publish(userId, deviceId, device.keys);
+    const published = server.identities.get(userId)!;
+    server.identities.set(userId, { master_key: published.master_key });
+    await once("incomplete_publication");
+    server.identities.set(userId, { ...published, self_signing_key: published.user_signing_key });
+    await once("manual_replacement_required");
+    server.identities.set(userId, published);
+    server.publish(userId, deviceId, device.keys);
+    server.override = (route) => (route === signaturesPath ? { status: 200, body: { failures: {} } } : undefined);
+    await once("manual_repair_required");
+});
+
+void test("aborting ends the pause and no further request is made", async (t) => {
+    const { server, options } = fixture(t);
+    server.override = () => ({ status: 500, body: {} });
+    // The real timer: without the abort this would wait ten seconds.
+    const timed = new AbortController();
+    const started = Date.now();
+    const waiting = keepCrossSigning(options(), { signal: timed.signal });
+    await sleep(20);
+    timed.abort();
+    assert.equal(await waiting, "failed");
+    assert.ok(Date.now() - started < 2_000);
+    assert.equal(server.calls.length, 1);
+    // A clock that ends the pause normally although the shutdown began during it.
+    const shutdown = new AbortController();
+    const wait: CrossSigningRetries["wait"] = async () => shutdown.abort();
+    server.calls.length = 0;
+    assert.equal(await keepCrossSigning(options(), { signal: shutdown.signal, wait }), "failed");
+    assert.equal(server.calls.length, 1);
 });
 
 void test("a device that differs from the local identity is not signed", async (t) => {
@@ -592,10 +910,21 @@ async function until(condition: () => boolean): Promise<void> {
 /** The real service manager and Matrix client, without a Firecracker worker. */
 class Manager extends AgentManager {
     private readonly clients: MatrixClient[];
+    private readonly pause: CrossSigningRetries["wait"];
 
-    public constructor(config: AgentConfig, store: AgentStore, clients: MatrixClient[]) {
+    public constructor(
+        config: AgentConfig,
+        store: AgentStore,
+        clients: MatrixClient[],
+        pause?: CrossSigningRetries["wait"],
+    ) {
         super(config, store);
         this.clients = clients;
+        this.pause = pause;
+    }
+
+    protected override crossSigningPause(ms: number, signal: AbortSignal): Promise<unknown> {
+        return this.pause ? this.pause(ms, signal) : super.crossSigningPause(ms, signal);
     }
 
     protected override createClient(token: string, folder: string): AgentMatrixClient {
@@ -631,11 +960,12 @@ function realAgent(t: TestContext) {
         store.close();
         rmSync(dir, { recursive: true, force: true });
     });
-    const manager = (homeserver: string): AgentManager => {
+    const manager = (homeserver: string, pause?: CrossSigningRetries["wait"]): AgentManager => {
         const next = new Manager(
             { homeserver, serverName: "test", adminToken: "synthetic-admin", stateDir: dir, model: "unused" },
             store,
             clients,
+            pause,
         );
         managers.push(next);
         return next;
@@ -754,12 +1084,60 @@ void test("a hanging upload neither delays the agent nor its shutdown", async (t
     let held = 0;
     // Only the cross-signing code calls this endpoint; the SDK's own startup requests are answered.
     const homeserver = await listen(t, server, (route) => route === identityPath && ++held > 0);
-    const running = manager(homeserver);
+    const pauses: number[] = [];
+    const running = manager(homeserver, async (ms) => void pauses.push(ms));
     await running.ensure(agent);
     assert.equal(store.get(agent.id)!.status, "ready");
     await until(() => held > 0);
     await running.close();
     assert.ok(logs.some((line) => line.includes(`${agent.id} failed identity_upload_error`)));
+    // The aborted request is not retried.
+    assert.deepEqual(pauses, []);
+    assert.equal(held, 1);
     // The identity was stored before the upload, so the next start publishes the same one.
     assert.ok(store.crossSigningSeeds(agent.id));
+});
+
+void test("a running agent recovers from a passing failure without a restart", async (t) => {
+    const { store, server, logs, manager, clients, agent, bot } = realAgent(t);
+    const homeserver = await listen(t, server, () => false);
+    const pauses: number[] = [];
+    let resume = (): void => {};
+    let failing = true;
+    server.override = (route) => (failing && route === identityPath ? { status: 500, body: {} } : undefined);
+    const running = manager(homeserver, (ms) => {
+        pauses.push(ms);
+        return new Promise<void>((resolve) => (resume = resolve));
+    });
+    const client = await running.ensure(agent);
+    // The agent is up while the next attempt is still pending.
+    assert.equal(store.get(agent.id)!.status, "ready");
+    await until(() => pauses.length === 1);
+    assert.deepEqual(server.writes(), [identityPath]);
+    failing = false;
+    resume();
+    await until(() => logs.some((line) => line.includes(`${agent.id} published`)));
+    assert.deepEqual(pauses, [crossSigningRetryDelays[0]]);
+    assert.equal(await running.ensure(store.get(agent.id)!), client);
+    assert.equal(clients.length, 1);
+    const selfSigning = publicKeyOf(store.crossSigningSeeds(agent.id)!.selfSigning);
+    const published = server.device(bot, `CLAWDIA_${agent.id}`);
+    assert.ok(checks(published, published.signatures[bot][`ed25519:${selfSigning}`], selfSigning));
+});
+
+void test("closing cancels a pending retry at once and nothing is sent afterwards", async (t) => {
+    const { server, logs, manager, agent } = realAgent(t);
+    const homeserver = await listen(t, server, () => false);
+    server.override = (route) => (route === identityPath ? { status: 500, body: {} } : undefined);
+    // The manager's own timer, whose first pause is ten seconds.
+    const running = manager(homeserver);
+    await running.ensure(agent);
+    await until(() => logs.some((line) => line.includes("identity_upload_http_500")));
+    const started = Date.now();
+    await running.close();
+    assert.ok(Date.now() - started < 5_000);
+    await sleep(500);
+    // Any further attempt would send its requests and log its result.
+    assert.deepEqual(server.writes(), [identityPath]);
+    assert.equal(logs.filter((line) => line.startsWith("Agent cross-signing")).length, 1);
 });

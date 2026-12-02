@@ -24,7 +24,7 @@ import {
     recordedConversationFile,
 } from "./pi.ts";
 import { AgentMatrixClient } from "./AgentMatrixClient.ts";
-import { ensureCrossSigning, homeserverRequest } from "./crossSigning.ts";
+import { homeserverRequest, keepCrossSigning, retryPause } from "./crossSigning.ts";
 import { tierModel, type ModelTiers } from "./modelTiers.ts";
 import { RoomSharing } from "./RoomSharing.ts";
 import type { SharedMessage } from "./roomSharingTypes.ts";
@@ -403,16 +403,24 @@ export class AgentManager {
         }
     }
 
+    /** Pause between cross-signing attempts; `close()` aborts it. */
+    protected crossSigningPause(ms: number, signal: AbortSignal): Promise<unknown> {
+        return retryPause(ms, signal);
+    }
+
     /** Sign the started device with the agent's own identity, without delaying or failing the agent. */
     private crossSign(agent: Agent, userId: string, bot: MatrixClient): void {
-        const work: Promise<unknown> = ensureCrossSigning({
-            agentId: agent.id,
-            userId,
-            deviceId: `CLAWDIA_${agent.id}`,
-            localDevice: { deviceId: bot.crypto?.clientDeviceId, ed25519: bot.crypto?.clientDeviceEd25519 },
-            store: this.store,
-            request: homeserverRequest(this.config.homeserver, agent.bot_token!, this.shutdown.signal),
-        }).finally(() => this.signing.delete(work));
+        const work: Promise<unknown> = keepCrossSigning(
+            {
+                agentId: agent.id,
+                userId,
+                deviceId: `CLAWDIA_${agent.id}`,
+                localDevice: { deviceId: bot.crypto?.clientDeviceId, ed25519: bot.crypto?.clientDeviceEd25519 },
+                store: this.store,
+                request: homeserverRequest(this.config.homeserver, agent.bot_token!, this.shutdown.signal),
+            },
+            { signal: this.shutdown.signal, wait: (ms, signal) => this.crossSigningPause(ms, signal) },
+        ).finally(() => this.signing.delete(work));
         this.signing.add(work);
     }
 
