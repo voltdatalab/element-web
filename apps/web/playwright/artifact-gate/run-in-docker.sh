@@ -23,6 +23,8 @@ docker run --rm --init --ipc=host --dns 127.0.0.1 \
     node node_modules/@playwright/test/cli.js test -c apps/web/playwright/artifact-gate/playwright.config.ts "$@" ||
     status=$?
 
-node "$root/apps/web/playwright/artifact-gate/summarize.ts" "$output/report.json"
+# The summary decides the verdict: passed, failed or inconclusive per case, green only with no failure and no
+# unjustified inconclusive.
+node "$root/apps/web/playwright/artifact-gate/summarize.ts" "$output/report.json" || status="${status:-1}"
 echo "Report: $output/report.json"
 exit "${status:-0}"

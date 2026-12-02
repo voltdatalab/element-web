@@ -47,6 +47,11 @@
                 iframe.style.cssText = "width: 100%; height: 100%; border: 0";
 
                 if (mode === "control") {
+                    // Everything the artifact posts here counts, so that a control can show it reaches the app.
+                    window.addEventListener("message", (event) => {
+                        const fromTarget = event.source === iframe.contentWindow;
+                        window.gate.stray.push({ origin: event.origin, fromTarget, data: describe(event.data) });
+                    });
                     iframe.srcdoc = html;
                     document.getElementById("panel").append(iframe);
                     return;

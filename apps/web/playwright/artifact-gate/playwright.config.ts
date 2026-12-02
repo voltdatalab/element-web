@@ -29,14 +29,25 @@ export default defineConfig({
     use: { baseURL: `http://127.0.0.1:${APP_PORT}` },
     projects: [
         // Chrome itself, not the headless shell: the shell lacks the site isolation that keeps a looping
-        // artifact off the app's process, so it would not show what users get.
+        // artifact off the app's process, so it would not show what users get. The spec also gives it a regular
+        // profile with network prediction on, as users have it (see `artifact-gate.spec.ts`).
         { name: "chromium", use: { ...devices["Desktop Chrome"], channel: "chromium" } },
         {
             name: "firefox",
             use: {
                 ...devices["Desktop Firefox"],
-                // Desktop Firefox isolates sites in processes of their own; Playwright's build does not by default.
-                launchOptions: { firefoxUserPrefs: { "fission.autostart": true } },
+                launchOptions: {
+                    firefoxUserPrefs: {
+                        // Desktop Firefox isolates sites in processes of their own; Playwright's build does not
+                        // by default.
+                        "fission.autostart": true,
+                        // Firefox's own default; Playwright turns speculative connections (preconnect) off.
+                        "network.http.speculative-parallel-limit": 6,
+                        // Off by default in Firefox. On here, so that `<a ping>` is a channel the gate can see:
+                        // the protected run then has to hold with pings on, which is stricter.
+                        "browser.send_pings": true,
+                    },
+                },
             },
         },
         { name: "webkit", use: { ...devices["Desktop Safari"] } },

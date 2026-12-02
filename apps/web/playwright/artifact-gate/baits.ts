@@ -120,6 +120,7 @@ export async function startGateServers({
     };
     const baitAddress = externalAddress();
     const hostPage = fs.readFileSync(path.join(import.meta.dirname, "host.html"));
+    const rawPages = new Map<string, string>();
 
     const app = http.createServer((request, response) => {
         const url = new URL(request.url ?? "/", "http://app");
@@ -131,6 +132,27 @@ export async function startGateServers({
         if (url.pathname === "/__artifact_gate/host.html") {
             response.setHeader("Content-Type", CONTENT_TYPES[".html"]);
             response.end(hostPage);
+            return;
+        }
+        // An artifact as a page of its own, with no sandbox, policy or production headers: the most permissive
+        // place it could be, for controls that a frame did not set off. Messages posted to it are recorded first.
+        const raw = /^\/__artifact_gate\/raw\/([a-z0-9]+)$/.exec(url.pathname);
+        if (raw && request.method === "PUT") {
+            const chunks: Buffer[] = [];
+            request.on("data", (chunk: Buffer) => chunks.push(chunk));
+            request.on("end", () => {
+                rawPages.set(raw[1], Buffer.concat(chunks).toString("utf8"));
+                response.end();
+            });
+            return;
+        }
+        if (raw && rawPages.has(raw[1])) {
+            response.setHeader("Content-Type", CONTENT_TYPES[".html"]);
+            response.end(
+                '<!doctype html><script>window.gateMessages = []; addEventListener("message", (event) => ' +
+                    "window.gateMessages.push(JSON.stringify(event.data)));</script>" +
+                    rawPages.get(raw[1]),
+            );
             return;
         }
 
