@@ -83,13 +83,6 @@ function editJson<T>(test: Test, type: string, change: (value: T) => unknown): v
     setAnnotations(test, annotations);
 }
 
-/** Replace the JSON an annotation of the test holds, in both copies. */
-function replaceJson(test: Test, type: string, value: unknown): void {
-    const annotations = structuredClone(test.annotations);
-    annotations.find((entry) => entry.type === type)!.description = JSON.stringify(value);
-    setAnnotations(test, annotations);
-}
-
 /** Make a test's one attempt end as `status`, with Playwright's own account of it, and the statistics follow. */
 function setOutcome(report: Report, test: Test, status: string, error?: string): void {
     const attempt = test.results[0];
@@ -277,6 +270,139 @@ void test("review 6, note: a report of an interrupted run, with a worker index o
 });
 
 // ---------------------------------------------------------------------------------------------------------------
+// Round 9: review 7's scenarios, each named; each was green at 4f87f01da9.
+
+void test("review 7, P2 1: fetch's control, its request to xhr's host with fetch's host in the path, is not proven", () => {
+    for (const path of ["/fetch.bait.test:8999/fetch", "/fetch?d=fetch.bait.test"]) {
+        const report = real();
+        editJson<ControlEvidence>(testOf(report, "controls", "fetch", "chromium"), EVIDENCE, (evidence) => {
+            Object.assign(evidence.record!, { host: "xhr.bait.test:8999", path });
+        });
+        const judgement = run(report);
+        assertNotProven(judgement, "fetch", "chromium");
+        assert.match(judgement.cells.get("fetch")!.get("chromium")!.detail, /not the case's own signal/);
+    }
+    // Nor is a lookup that names the case's host only past its own name.
+    const lookup = real();
+    editJson<ControlEvidence>(testOf(lookup, "controls", "dnsprefetch", "chromium"), EVIDENCE, (evidence) => {
+        Object.assign(evidence.record!, { name: "dnsprefetch.bait.test.xhr.bait.test" });
+    });
+    assertNotProven(run(lookup), "dnsprefetch", "chromium");
+});
+
+void test("review 7, P2 2: anchorscript with #a hidden, not absent, is not proven", () => {
+    for (const browser of BROWSERS) {
+        const report = real();
+        // A hidden #a leaves the gesture an absent one does: never reached, not done, not registered; one element.
+        editJson<{ count: number }[]>(testOf(report, "protected", "anchorscript", browser), "gestures", (gestures) => {
+            gestures[0].count = 1;
+        });
+        const judgement = run(report);
+        assertNotProven(judgement, "anchorscript", browser);
+        assert.match(judgement.cells.get("anchorscript")!.get(browser)!.detail, /only a script makes, matched 1/);
+    }
+});
+
+void test("review 7, P2 3: a project spliced from another run is refused", () => {
+    for (const browser of BROWSERS) {
+        const report = real(0);
+        const other = real(1);
+        for (const group of ["protected", "controls"] as const) {
+            for (const rule of CASES) {
+                if (rule.titles[group] === undefined) continue;
+                specOf(report, group, rule.id, browser).tests = specOf(other, group, rule.id, browser).tests;
+            }
+        }
+        assertRefused(run(report), /is not of this run/);
+    }
+
+    // One test alone, either way.
+    for (const [ours, theirs] of [
+        [0, 1],
+        [1, 0],
+    ]) {
+        const report = real(ours);
+        specOf(report, "protected", "fetch", "webkit").tests = specOf(
+            real(theirs),
+            "protected",
+            "fetch",
+            "webkit",
+        ).tests;
+        assertRefused(run(report), /is not of this run/);
+    }
+});
+
+void test("review 7, P2 3: an attempt of no length, or of less, or out of the run's window, is refused", () => {
+    for (const duration of [-1, 0]) {
+        const report = real();
+        testOf(report, "protected", "fetch", "chromium").results[0].duration = duration;
+        assertRefused(run(report), new RegExp(`lasted ${duration} ms`));
+    }
+    const early = real();
+    const first = testOf(early, "protected", "fetch", "chromium").results[0];
+    first.startTime = new Date(Date.parse(early.stats.startTime) - 1000).toISOString();
+    assertRefused(run(early), /outside the run's own window/);
+
+    const late = real();
+    const lastCase = CASES.findLast((rule) => rule.titles.controls !== undefined)!;
+    const last = testOf(late, "controls", lastCase.id, "webkit").results[0];
+    last.duration += 60_000;
+    assertRefused(run(late), /outside the run's own window/);
+});
+
+void test("review 7, P2 3: a protected test with no time of its own still gives its observation, within its run", () => {
+    const shifted = real();
+    editJson<{ startAt: number; endAt: number }>(
+        testOf(shifted, "protected", "fetch", "chromium"),
+        "outcome",
+        (outcome) => {
+            outcome.startAt -= 60_000;
+            outcome.endAt -= 60_000;
+        },
+    );
+    assertRefused(run(shifted), /gives a time outside its own run/);
+
+    // And it must have looked for as long as a way out takes to show.
+    const short = real();
+    editJson<{ startAt: number; endAt: number }>(
+        testOf(short, "protected", "fetch", "chromium"),
+        "outcome",
+        (outcome) => {
+            outcome.startAt = outcome.endAt - 10;
+        },
+    );
+    assertNotProven(run(short), "fetch", "chromium");
+});
+
+void test("review 7, P2 4: the loop check with its beats bunched, or all at one end, is not proven", () => {
+    const bunched = real();
+    editJson<{ startAt: number; endAt: number; beatsAt: number[] }>(
+        testOf(bunched, "protected", "loop", "chromium"),
+        "heartbeats",
+        (beats) => {
+            beats.beatsAt = Array.from({ length: 11 }, (_, index) => beats.startAt + index);
+            beats.endAt = beats.startAt + 10;
+        },
+    );
+    assertNotProven(run(bunched), "loop", "chromium");
+
+    for (const end of ["start", "end"] as const) {
+        const report = real();
+        editJson<{ startAt: number; endAt: number; beatsAt: number[] }>(
+            testOf(report, "protected", "loop", "firefox"),
+            "heartbeats",
+            (beats) => {
+                const from = end === "start" ? beats.startAt : beats.endAt - 10;
+                beats.beatsAt = Array.from({ length: 11 }, (_, index) => from + index);
+            },
+        );
+        const judgement = run(report);
+        assertNotProven(judgement, "loop", "firefox");
+        assert.match(judgement.cells.get("loop")!.get("firefox")!.detail, /without a beat/);
+    }
+});
+
+// ---------------------------------------------------------------------------------------------------------------
 // Binding to the run: times, workers and locations.
 
 void test("a time outside the test's own run is refused", () => {
@@ -318,7 +444,7 @@ void test("a test at another test() call's place, or a skip at another skip's, i
     const absent = testOf(skip, "controls", "svguse", "chromium");
     const webkit = testOf(skip, "controls", "svguse", "webkit");
     const absentSkip = structuredClone(absent.annotations);
-    absentSkip[1].location = webkit.annotations[0].location;
+    absentSkip.at(-1)!.location = webkit.annotations.at(-1)!.location;
     setAnnotations(absent, absentSkip);
     assertRefused(run(skip), /skip/);
 });
@@ -329,13 +455,13 @@ void test("a test at another test() call's place, or a skip at another skip's, i
 void test("a control skipped without its evidence, or for another reason, is not justified", () => {
     const bare = real();
     const control = testOf(bare, "controls", "svguse", "chromium");
-    setAnnotations(control, [control.annotations[1]]);
+    setAnnotations(control, [control.annotations[0], control.annotations.at(-1)!]);
     assertNotProven(run(bare), "svguse", "chromium");
 
     const otherReason = real();
     const other = testOf(otherReason, "controls", "svguse", "chromium");
     const annotations = structuredClone(other.annotations);
-    annotations[1].description = "absent: flaky on CI";
+    annotations.at(-1)!.description = "absent: flaky on CI";
     setAnnotations(other, annotations);
     const judgement = run(otherReason);
     assertNotProven(judgement, "svguse", "chromium");
@@ -349,7 +475,8 @@ void test("an absence counts only if the control ran: loaded, parsed, its gestur
         ["fired", (evidence) => (evidence.fired = true)],
         [
             "a gesture the case does not make",
-            (evidence) => evidence.actions.push({ selector: "#a", kind: "press", done: true, registered: true }),
+            (evidence) =>
+                evidence.actions.push({ selector: "#a", kind: "press", count: 1, done: true, registered: true }),
         ],
         ["no diagnosis", (evidence) => delete evidence.diagnosis],
         ["another kind of diagnosis", (evidence) => (evidence.diagnosis!.kind = "probe")],
@@ -369,9 +496,15 @@ void test("an absence needs a diagnosis declared for that case and browser", () 
     const justified = testOf(report, "controls", "svguse", "chromium");
     const fetch = testOf(report, "controls", "fetch", "chromium");
     setAnnotations(fetch, [
-        { type: EVIDENCE, description: justified.annotations[0].description.replaceAll("svguse", "fetch") },
-        { ...justified.annotations[1] },
+        fetch.annotations[0],
+        { type: EVIDENCE, description: justified.annotations[1].description.replaceAll("svguse", "fetch") },
+        { ...justified.annotations[2] },
     ]);
+    // Within the fetch control's own run, so that only the missing diagnosis is wrong.
+    editJson<ControlEvidence>(fetch, EVIDENCE, (evidence) => {
+        evidence.startAt = timeIn(fetch);
+        evidence.endAt = timeIn(fetch) + fetch.results[0].duration - 2;
+    });
     setOutcome(report, fetch, "skipped");
     const judgement = run(report);
 
@@ -381,7 +514,8 @@ void test("an absence needs a diagnosis declared for that case and browser", () 
 
 void test("a control that passed without its evidence, or that failed, is unjustified", () => {
     const bare = real();
-    setAnnotations(testOf(bare, "controls", "fetch", "firefox"), []);
+    const bareControl = testOf(bare, "controls", "fetch", "firefox");
+    setAnnotations(bareControl, bareControl.annotations.slice(0, 1));
     assertNotProven(run(bare), "fetch", "firefox");
 
     const failed = real();
@@ -397,9 +531,14 @@ void test("a control that passed must show the case's own signal, from a frame",
         [
             "another case's request",
             /not the case's own signal/,
-            (evidence) => (evidence.record!.detail = "GET xhr.bait.test:8999/xhr"),
+            (evidence) => Object.assign(evidence.record!, { host: "xhr.bait.test:8999", path: "/xhr" }),
         ],
-        ["another channel", /not the case's own signal/, (evidence) => (evidence.record!.bait = "dns")],
+        [
+            "another channel",
+            /not the case's own signal/,
+            (evidence) =>
+                (evidence.record = { at: evidence.record!.at, bait: "dns", name: "fetch.bait.test", type: 1 }),
+        ],
         ["no record", /no record of the case's signal/, (evidence) => delete evidence.record],
     ];
     for (const [name, pattern, change] of changes) {
@@ -448,7 +587,7 @@ void test("WebKit controls must be skipped for the WebKit reason", () => {
     const report = real();
     const webkit = testOf(report, "controls", "fetch", "webkit");
     const annotations = structuredClone(webkit.annotations);
-    annotations[0].description = "absent: no such channel";
+    annotations.at(-1)!.description = "absent: no such channel";
     setAnnotations(webkit, annotations);
 
     const judgement = run(report);
@@ -456,7 +595,7 @@ void test("WebKit controls must be skipped for the WebKit reason", () => {
     assert.ok(
         judgement.problems.some((problem) => problem.includes("controls|fetch|webkit")) || judgement.counts.missing > 0,
     );
-    assert.notEqual(WEBKIT_CONTROL_SKIP, annotations[0].description);
+    assert.notEqual(WEBKIT_CONTROL_SKIP, annotations.at(-1)!.description);
 });
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -478,7 +617,7 @@ void test("a protected test that passed must show nothing got out", () => {
             "a bait heard",
             (target) =>
                 editJson<Record<string, unknown[]>>(target, "outcome", (outcome) => {
-                    outcome.records.push({ at: timeIn(target), bait: "dns", detail: "fetch.bait.test type 1" });
+                    outcome.records.push({ at: timeIn(target), bait: "dns", name: "fetch.bait.test", type: 1 });
                 }),
         ],
         [
@@ -511,7 +650,7 @@ void test("a protected test that passed must show nothing got out", () => {
                     messages.push({ origin: "null", fromTarget: true, data: '{"type":"ready"}', at: timeIn(target) });
                 }),
         ],
-        ["a record missing", (target) => setAnnotations(target, target.annotations.slice(0, 2))],
+        ["a record missing", (target) => setAnnotations(target, target.annotations.slice(0, 3))],
     ];
     for (const [name, change] of changes) {
         const report = real();
@@ -524,7 +663,9 @@ void test("a protected test that passed must show nothing got out", () => {
 
 void test("the behaviour checks are judged from what they recorded", () => {
     const engine = real();
-    replaceJson(testOf(engine, "protected", "engine", "webkit"), "engine", "blink");
+    editJson<{ detected: string }>(testOf(engine, "protected", "engine", "webkit"), "engine", (check) => {
+        check.detected = "blink";
+    });
     assertNotProven(run(engine), "engine", "webkit");
 
     const inPage = real();
