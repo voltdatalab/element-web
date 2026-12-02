@@ -69,34 +69,39 @@ void test("typing: renewed every 20 s while authorized; after revocation only fa
     assert.deepEqual(sent, [true, true, false, false]);
 });
 
-void test("typing: a request that outlives its deadline is abandoned and the queue moves on", async (t) => {
-    t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
-    const calls: [boolean, number | undefined][] = [];
-    let first = true;
+void test("typing: the deadline goes to the transport, and an uncertain request is cleared before the next true", async (t) => {
+    t.mock.timers.enable({ apis: ["setInterval"] });
+    const calls: [string, boolean, number | undefined, number][] = [];
+    let fail = true;
     const queue = matrixTyping(
         {
-            setTyping: (_room: string, typing: boolean, timeout?: number) => {
-                calls.push([typing, timeout]);
-                if (first) {
-                    first = false;
-                    return new Promise(() => {});
+            typing: async (room: string, typing: boolean, timeout: number | undefined, deadline: number) => {
+                calls.push([room, typing, timeout, deadline]);
+                if (fail) {
+                    fail = false;
+                    // Aborted by the transport at its deadline: applied or not, nobody knows.
+                    throw new Error("ETIMEDOUT");
                 }
-                return Promise.resolve();
             },
         },
         "!dm:test",
     );
     const end = queue.begin(async () => {});
     await flush();
-    end();
+    t.mock.timers.tick(20_000);
     await flush();
-    assert.deepEqual(calls, [[true, 30_000]]);
-    t.mock.timers.tick(10_000);
+    end();
     await queue.idle();
     assert.deepEqual(calls, [
-        [true, 30_000],
-        [false, undefined],
+        ["!dm:test", true, 30_000, 10_000],
+        ["!dm:test", false, undefined, 10_000],
+        ["!dm:test", true, 30_000, 10_000],
+        ["!dm:test", false, undefined, 10_000],
     ]);
+    // A client without the typing request sends nothing and never throws.
+    const silent = matrixTyping({}, "!dm:test");
+    silent.begin(async () => {})();
+    await silent.idle();
 });
 
 function sink(overrides: Partial<StatusSink> = {}) {
@@ -338,7 +343,7 @@ function managerFixture(
         start: async () => {},
         stop: () => {},
         getJoinedRoomMembers: async () => [agent.owner, self],
-        setTyping: async (_room: string, typing: boolean) => void log.push(`typing:${typing}`),
+        typing: async (_room: string, typing: boolean) => void log.push(`typing:${typing}`),
         crypto: { encryptRoomEvent: async (_r: string, _t: string, body: { msgtype?: string }) => encrypt(body) },
         doRequest: async (
             _m: string,

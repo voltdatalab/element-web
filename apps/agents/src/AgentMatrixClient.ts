@@ -62,6 +62,21 @@ export class AgentMatrixClient extends MatrixClient {
         return operation.run(label, () => super.doRequest(...args));
     }
 
+    /**
+     * Set the bot's typing state. `deadline` is the transport timeout: a request still pending then is aborted,
+     * so the caller treats its outcome as uncertain.
+     */
+    public async typing(roomId: string, typing: boolean, timeout: number | undefined, deadline: number): Promise<void> {
+        const user = await this.getUserId();
+        await this.doRequest(
+            "PUT",
+            `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/typing/${encodeURIComponent(user)}`,
+            null,
+            typing ? { typing, timeout } : { typing },
+            deadline,
+        );
+    }
+
     protected override persistTokenAfterSync = true;
     public decisionsEnabled = false;
     public beforeSync?: (batch: SharingSync) => void | Promise<void>;

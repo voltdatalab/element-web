@@ -15,7 +15,7 @@ export const failedAnswer = "Agent response failed. Please send your message aga
 export const typingTimeout = 30_000;
 /** A positive typing signal is renewed this often while the turn runs. */
 export const typingRenewal = 20_000;
-/** A typing request gives up after this long, so a stuck request never holds the queue. */
+/** A typing request is aborted by the transport after this long, so a stuck request never holds the queue. */
 const typingDeadline = 10_000;
 /** The DM status appears once a turn runs this long, or at its first tool call. */
 export const statusThreshold = 20_000;
@@ -32,6 +32,8 @@ const knownTools = new Set(["write_file", "read_file", "restart_machine", "deleg
  */
 export class TypingQueue {
     private chain: Promise<void> = Promise.resolve();
+    /** The outcome of the last request is unknown: it may have been applied, or may still be. */
+    private uncertain = false;
     private readonly send: (typing: boolean, deadline: number) => Promise<unknown>;
 
     public constructor(send: (typing: boolean, deadline: number) => Promise<unknown>) {
@@ -44,8 +46,12 @@ export class TypingQueue {
 
     private put(typing: boolean): Promise<void> {
         return this.send(typing, typingDeadline).then(
-            () => undefined,
-            () => undefined,
+            () => {
+                this.uncertain = false;
+            },
+            () => {
+                this.uncertain = true;
+            },
         );
     }
 
@@ -71,6 +77,9 @@ export class TypingQueue {
                     await this.put(false);
                     return;
                 }
+                if (!active) return;
+                // Never trust a presumed state after an uncertain request: clear it explicitly first.
+                if (this.uncertain) await this.put(false);
                 if (active) await this.put(true);
             });
         const timer = setInterval(positive, typingRenewal);
@@ -464,25 +473,23 @@ export class StatusBoard {
     }
 }
 
-/**
- * A typing queue for one room, through the SDK's own typing call. Each request gets its own deadline; one that
- * outlives it is abandoned so the queue moves on, and the server expires its effect after 30 s at most.
- */
-export function matrixTyping(
-    bot: { setTyping(roomId: string, typing: boolean, timeout?: number): Promise<unknown> },
+/** The bot's typing request with a transport deadline; `AgentMatrixClient.typing` aborts the HTTP request. */
+type TypingTransport = (
     roomId: string,
-): TypingQueue {
-    return new TypingQueue(async (typing, deadline) => {
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        try {
-            await Promise.race([
-                bot.setTyping(roomId, typing, typing ? typingTimeout : undefined),
-                new Promise((_, reject) => {
-                    timer = setTimeout(() => reject(new Error("typing_deadline")), deadline);
-                }),
-            ]);
-        } finally {
-            clearTimeout(timer);
-        }
+    typing: boolean,
+    timeout: number | undefined,
+    deadline: number,
+) => Promise<unknown>;
+
+/**
+ * A typing queue for one room. Each request has a deadline in the transport: a request still pending then is
+ * aborted, its outcome is uncertain, and the queue clears the state before the next positive signal. A client
+ * without that request sends nothing.
+ */
+export function matrixTyping(bot: object, roomId: string): TypingQueue {
+    const typing = (bot as { typing?: TypingTransport }).typing?.bind(bot);
+    return new TypingQueue(async (value, deadline) => {
+        if (!typing) return;
+        await typing(roomId, value, value ? typingTimeout : undefined, deadline);
     });
 }

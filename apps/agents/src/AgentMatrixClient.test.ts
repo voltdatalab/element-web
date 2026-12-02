@@ -66,3 +66,24 @@ void test("failed admission stops sync instead of continuing from an advanced in
     await assert.rejects(bot.run({ next_batch: "cursor" }), /sqlite_failure/);
     assert.equal(stop.mock.callCount(), 1);
 });
+
+void test("typing aborts its request at the transport deadline and carries the server timeout only when on", async () => {
+    const bot = new TestClient("https://test.invalid", "not-a-real-token");
+    mock.method(bot, "getUserId", async () => "@bot:test");
+    const requests = mock.method(bot, "doRequest", async () => ({}));
+    await bot.typing("!room:test", true, 30_000, 10_000);
+    await bot.typing("!room:test", false, undefined, 10_000);
+    assert.deepEqual(
+        requests.mock.calls.map((call) => call.arguments),
+        [
+            [
+                "PUT",
+                "/_matrix/client/v3/rooms/!room%3Atest/typing/%40bot%3Atest",
+                null,
+                { typing: true, timeout: 30_000 },
+                10_000,
+            ],
+            ["PUT", "/_matrix/client/v3/rooms/!room%3Atest/typing/%40bot%3Atest", null, { typing: false }, 10_000],
+        ],
+    );
+});

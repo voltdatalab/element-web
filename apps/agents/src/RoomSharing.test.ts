@@ -69,7 +69,7 @@ async function fixture(
         ownerPower: 100,
     };
     const bot = {
-        setTyping: async (id: string, value: boolean) => void typing.push([id, value]),
+        typing: async (id: string, value: boolean) => void typing.push([id, value]),
         getJoinedRoomMembers: async () => hooks.privateMembers,
         getJoinedRooms: async () => [...joined],
         joinRoom: async (id: string) => {
