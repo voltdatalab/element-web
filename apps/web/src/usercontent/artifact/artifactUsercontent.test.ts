@@ -10,8 +10,8 @@ Please see LICENSE in the repository root for full details.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
-    ARTIFACT_CONTENT_SECURITY_POLICY,
-    ARTIFACT_FRAME_SANDBOX,
+    artifactContentSecurityPolicy,
+    artifactFrameSandbox,
     buildArtifactDocument,
     sanitizeArtifactHtml,
     startArtifactUsercontent,
@@ -43,7 +43,7 @@ interface FakeIframe {
     listeners: Map<string, () => void>;
 }
 
-function fakeIframe({ embedded = true }: { embedded?: boolean } = {}): FakeIframe {
+function fakeIframe({ embedded = true, search = "" }: { embedded?: boolean; search?: string } = {}): FakeIframe {
     document.head.replaceChildren();
     document.body.replaceChildren();
 
@@ -51,7 +51,7 @@ function fakeIframe({ embedded = true }: { embedded?: boolean } = {}): FakeIfram
     const listeners = new Map<string, () => void>();
     const win = {
         document,
-        location: { origin: ORIGIN },
+        location: { origin: ORIGIN, search },
         parent: undefined as unknown,
         addEventListener: (type: string, listener: () => void) => listeners.set(type, listener),
     };
@@ -68,6 +68,9 @@ function fakeIframe({ embedded = true }: { embedded?: boolean } = {}): FakeIfram
     };
 }
 
+const STATIC_POLICY = artifactContentSecurityPolicy(false);
+const SCRIPTS_POLICY = artifactContentSecurityPolicy(true);
+
 const policyMeta = (): HTMLMetaElement | null =>
     document.head.querySelector<HTMLMetaElement>('meta[http-equiv="Content-Security-Policy"]');
 
@@ -83,26 +86,36 @@ describe("artifact usercontent", () => {
     });
 
     describe("policy", () => {
-        it("keeps the artifact off the network and allows only inline code", () => {
-            const directives = ARTIFACT_CONTENT_SECURITY_POLICY.split(";").map((directive) => directive.trim());
-            expect(directives).toEqual(
-                expect.arrayContaining([
-                    "default-src 'none'",
-                    "script-src 'unsafe-inline'",
-                    "style-src 'unsafe-inline'",
-                    "img-src data: blob:",
-                    "connect-src 'none'",
-                    "form-action 'none'",
-                    "base-uri 'none'",
-                    "frame-src 'none'",
-                ]),
-            );
-            // 'self' means nothing for an opaque origin, and no remote source belongs here.
-            expect(ARTIFACT_CONTENT_SECURITY_POLICY).not.toMatch(/'self'|https?:|\*/);
+        const directives = (policy: string): string[] => policy.split(";").map((directive) => directive.trim());
+        const offline = [
+            "default-src 'none'",
+            "style-src 'unsafe-inline'",
+            "img-src data: blob:",
+            "connect-src 'none'",
+            "form-action 'none'",
+            "base-uri 'none'",
+            "frame-src 'none'",
+        ];
+
+        it("keeps a static artifact off the network and forbids every script", () => {
+            expect(directives(STATIC_POLICY)).toEqual(expect.arrayContaining([...offline, "script-src 'none'"]));
+            expect(STATIC_POLICY).not.toMatch(/script-src[^;]*unsafe/);
         });
 
-        it("sandboxes the artifact's frame with scripts only", () => {
-            expect(ARTIFACT_FRAME_SANDBOX).toBe("allow-scripts");
+        it("allows inline scripts only in the scripts mode", () => {
+            expect(directives(SCRIPTS_POLICY)).toEqual(
+                expect.arrayContaining([...offline, "script-src 'unsafe-inline'"]),
+            );
+        });
+
+        it.each([STATIC_POLICY, SCRIPTS_POLICY])("names no remote source: %s", (policy) => {
+            // 'self' means nothing for an opaque origin, and no remote source belongs here.
+            expect(policy).not.toMatch(/'self'|https?:|\*/);
+        });
+
+        it("gives a static artifact's frame no capability, and the scripts mode scripts only", () => {
+            expect(artifactFrameSandbox(false)).toBe("");
+            expect(artifactFrameSandbox(true)).toBe("allow-scripts");
         });
     });
 
@@ -110,7 +123,7 @@ describe("artifact usercontent", () => {
         it("locks the iframe down before saying it is ready", () => {
             const iframe = fakeIframe();
             iframe.parent.postMessage.mockImplementation(() => {
-                expect(policyMeta()?.content).toBe(ARTIFACT_CONTENT_SECURITY_POLICY);
+                expect(policyMeta()?.content).toBe(STATIC_POLICY);
             });
 
             startArtifactUsercontent({ win: iframe.win });
@@ -120,6 +133,18 @@ describe("artifact usercontent", () => {
                 MockMessageChannel.instances[0].port2,
             ]);
             expect(document.querySelector("iframe")).toBeNull();
+        });
+
+        it.each([
+            ["", STATIC_POLICY],
+            ["?scripts=0", STATIC_POLICY],
+            ["?scripts=true", STATIC_POLICY],
+            ["?scripts=1", SCRIPTS_POLICY],
+        ])("takes the mode from its address %j", (search, policy) => {
+            startArtifactUsercontent({ win: fakeIframe({ search }).win });
+
+            expect(document.head.querySelectorAll('meta[http-equiv="Content-Security-Policy"]')).toHaveLength(1);
+            expect(policyMeta()?.content).toBe(policy);
         });
 
         it("does nothing but lock down when opened directly", () => {
@@ -143,12 +168,15 @@ describe("artifact usercontent", () => {
     });
 
     describe("loading", () => {
-        it("puts the artifact in a frame of its own, created after the policy", () => {
-            const iframe = fakeIframe();
+        it.each([
+            ["", false],
+            ["?scripts=1", true],
+        ])("puts the artifact in a frame of its own, created after the policy (%j)", (search, scripts) => {
+            const iframe = fakeIframe({ search });
             startArtifactUsercontent({ win: iframe.win });
             const append = vi.spyOn(document.body, "append").mockImplementation(function (this: HTMLElement, ...nodes) {
                 // The frame inherits the policy only if it is already in place.
-                expect(policyMeta()?.content).toBe(ARTIFACT_CONTENT_SECURITY_POLICY);
+                expect(policyMeta()?.content).toBe(artifactContentSecurityPolicy(scripts));
                 HTMLElement.prototype.append.apply(this, nodes);
             });
 
@@ -156,11 +184,11 @@ describe("artifact usercontent", () => {
 
             expect(append).toHaveBeenCalledOnce();
             const frame = document.querySelector("iframe")!;
-            expect(frame.getAttribute("sandbox")).toBe("allow-scripts");
+            expect(frame.getAttribute("sandbox")).toBe(scripts ? "allow-scripts" : "");
             expect(frame.getAttribute("src")).toBeNull();
             expect(frame.referrerPolicy).toBe("no-referrer");
             expect(frame.getAttribute("allow")).toContain("camera 'none'");
-            expect(frame.srcdoc).toBe(buildArtifactDocument("<p>Olá</p>", "dark"));
+            expect(frame.srcdoc).toBe(buildArtifactDocument("<p>Olá</p>", "dark", scripts));
         });
 
         it("tells the app when the artifact's frame has loaded", () => {
@@ -198,14 +226,25 @@ describe("artifact usercontent", () => {
     });
 
     describe("buildArtifactDocument", () => {
-        it("puts the policy, the theme and the guard ahead of the artifact", () => {
+        it("puts the policy and the theme ahead of a static artifact, with no script of its own", () => {
+            const html = '<html lang="pt-BR"><body><h1 id="title">Painel</h1></body></html>';
+            const built = buildArtifactDocument(html, "light", false);
+
+            const policyAt = built.indexOf(`content="${STATIC_POLICY}"`);
+            expect(policyAt).toBeGreaterThan(0);
+            expect(built.indexOf('<h1 id="title">Painel</h1>')).toBeGreaterThan(built.indexOf("color-scheme: light"));
+            expect(built).not.toContain("<script");
+            expect(built).not.toContain(SCRIPTS_POLICY);
+        });
+
+        it("puts the policy, the theme and the guard ahead of an artifact with scripts", () => {
             const html = '<html lang="pt-BR"><body><h1 id="title">Painel</h1><script>draw()</script></body></html>';
-            const built = buildArtifactDocument(html, "dark");
+            const built = buildArtifactDocument(html, "dark", true);
 
             expect(built.startsWith('<!doctype html><meta http-equiv="x-dns-prefetch-control" content="off">')).toBe(
                 true,
             );
-            const policyAt = built.indexOf(`content="${ARTIFACT_CONTENT_SECURITY_POLICY}"`);
+            const policyAt = built.indexOf(`content="${SCRIPTS_POLICY}"`);
             const themeAt = built.indexOf("color-scheme: dark");
             const guardAt = built.indexOf("installChildGuard");
             const artifactAt = built.indexOf('<h1 id="title">Painel</h1>');
@@ -218,13 +257,13 @@ describe("artifact usercontent", () => {
         });
 
         it("uses the light tokens for the light theme", () => {
-            const built = buildArtifactDocument("<p>x</p>", "light");
+            const built = buildArtifactDocument("<p>x</p>", "light", false);
             expect(built).toContain("color-scheme: light");
             expect(built).toContain("--ea-fundo: #ffffff");
         });
 
         it("stops before the artifact if the guard fails", () => {
-            expect(buildArtifactDocument("<p>x</p>", "light")).toContain(
+            expect(buildArtifactDocument("<p>x</p>", "light", true)).toContain(
                 "catch (error) { window.stop(); throw error; }",
             );
         });
@@ -273,6 +312,13 @@ describe("artifact usercontent", () => {
             expect(sanitized.getElementById("svg")!.getAttributeNames()).toEqual(["id"]);
             const template = sanitized.querySelector("template")!;
             expect(template.content.getElementById("tpl")!.hasAttribute("href")).toBe(false);
+        });
+
+        it("removes <base>", () => {
+            const sanitized = sanitizeArtifactHtml('<base href="https://x.example/"><img src="a.png" alt="">');
+
+            expect(sanitized).not.toContain("<base");
+            expect(sanitized).toContain('src="a.png"');
         });
 
         it("removes refreshes, which navigate", () => {

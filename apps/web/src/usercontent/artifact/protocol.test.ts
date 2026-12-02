@@ -8,6 +8,8 @@ Please see LICENSE in the repository root for full details.
 import { describe, expect, it } from "vitest";
 
 import {
+    ARTIFACT_SCRIPTS_QUERY,
+    artifactScriptsRequested,
     MAX_ARTIFACT_HTML_LENGTH,
     MAX_ERROR_MESSAGE_LENGTH,
     parseArtifactHostMessage,
@@ -60,6 +62,15 @@ describe("artifact protocol", () => {
             ["an error without a message", { type: "error" }],
         ])("rejects %s", (_, data) => {
             expect(parseArtifactUsercontentMessage(data)).toBeUndefined();
+        });
+    });
+    describe("artifactScriptsRequested", () => {
+        it("is on only for exactly scripts=1", () => {
+            expect(artifactScriptsRequested(ARTIFACT_SCRIPTS_QUERY)).toBe(true);
+            expect(artifactScriptsRequested("?theme=dark&scripts=1")).toBe(true);
+            for (const search of ["", "?", "?scripts", "?scripts=0", "?scripts=true", "?scripts=1x", "?Scripts=1"]) {
+                expect(artifactScriptsRequested(search)).toBe(false);
+            }
         });
     });
 });

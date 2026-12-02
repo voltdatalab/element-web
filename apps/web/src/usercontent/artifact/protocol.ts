@@ -18,6 +18,17 @@ Please see LICENSE in the repository root for full details.
  */
 export const ARTIFACT_IFRAME_SANDBOX = "allow-scripts";
 
+/**
+ * Query the app adds to the target's address to let the artifact run scripts (`feature_agent_artifacts_scripts`).
+ * Without it, which is the default, the artifact is static HTML and CSS.
+ */
+export const ARTIFACT_SCRIPTS_QUERY = "?scripts=1";
+
+/** Whether the target's address asks for scripts. Anything but exactly `scripts=1` means no. */
+export function artifactScriptsRequested(search: string): boolean {
+    return new URLSearchParams(search).get("scripts") === "1";
+}
+
 /** The colour scheme the artifact's theme tokens follow. */
 export type ArtifactTheme = "light" | "dark";
 
