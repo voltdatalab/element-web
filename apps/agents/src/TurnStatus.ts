@@ -69,6 +69,11 @@ export class TypingQueue {
         const positive = (): void =>
             this.enqueue(async () => {
                 if (!active) return;
+                // Never trust a presumed state after an uncertain request: clear it first, as a best effort. The
+                // server may still apply an older true it had received, until its own 30 s timeout.
+                if (this.uncertain) await this.put(false);
+                if (!active) return;
+                // The audience is checked right before each true, after any clearing, never from an older check.
                 try {
                     await authorize();
                 } catch {
@@ -77,9 +82,6 @@ export class TypingQueue {
                     await this.put(false);
                     return;
                 }
-                if (!active) return;
-                // Never trust a presumed state after an uncertain request: clear it explicitly first.
-                if (this.uncertain) await this.put(false);
                 if (active) await this.put(true);
             });
         const timer = setInterval(positive, typingRenewal);

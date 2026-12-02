@@ -687,3 +687,33 @@ void test("status off (default): no status is ever encrypted, in long, tool or r
     assert.equal(f.store.turnStatus(f.agent.id, "$long"), undefined);
     assert.equal(f.store.turnStatus(f.agent.id, "$tool"), undefined);
 });
+
+void test("typing: after an uncertain request the audience is checked again after the clearing false, before any true", async () => {
+    const calls: boolean[] = [];
+    let fail = true;
+    let allowed = true;
+    let checks = 0;
+    const queue = new TypingQueue(async (typing) => {
+        calls.push(typing);
+        if (fail) {
+            fail = false;
+            throw new Error("ETIMEDOUT");
+        }
+        // Access is revoked while the clearing false is in flight.
+        if (!typing) allowed = false;
+    });
+    const authorize = async (): Promise<void> => {
+        checks += 1;
+        if (!allowed) throw new Error("room_access_revoked");
+    };
+    queue.begin(authorize);
+    await queue.idle();
+    assert.deepEqual(calls, [true]);
+    // The next turn starts after the uncertain true.
+    const end = queue.begin(authorize);
+    await queue.idle();
+    end();
+    await queue.idle();
+    assert.equal(checks, 2);
+    assert.ok(!calls.slice(1).includes(true), JSON.stringify(calls));
+});
