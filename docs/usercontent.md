@@ -129,18 +129,45 @@ fails. Otherwise it may be skipped as a channel the browser does not have, but o
 for that case and browser in `attacks.ts` (a console line, a probe run in the page, or, for Chromium's
 speculation rules, the reason Chromium gives for not prefetching), and only if the browser shows it.
 
-`summarize.ts` judges the JSON report against the matrix the cases define, not the report's own (`verdicts.ts`,
-tested by `verdicts.test.ts`): a missing, doubled or unexpected cell refuses the report; each cell is passed,
-failed, or inconclusive, justified only when the control's evidence shows it ran and the declared diagnosis
-matches. The gate is green only with nothing refused, failed or unjustified. In WebKit, where artifacts do not
-open (see below), only the protected tests and the engine check count, and the controls are skipped for that
-reason.
+`summarize.ts` judges the JSON report (`verdicts.ts`, tested by `verdicts.test.ts` and `mutations.test.ts`).
+Before any verdict, the report must be, whole, of a closed schema (`reportSchema.ts`): every object has only the
+keys listed there, each of exactly its type, and the JSON the spec writes in its annotations (evidence, its
+actions and diagnosis, gestures, stray messages) is part of it. Fields of Playwright's format that the verdict
+does not use are accepted with their type, and listed in `PLAYWRIGHT_FIELDS_UNUSED`. The report must also be
+coherent: one attempt per test, the test's status the one Playwright gives that attempt (so a failure cannot
+hide behind a pass on a retry), no flaky test, specs `ok` and tagged as their tests and titles say, and
+statistics that add up.
+
+The gate accepts only the raw report of one run, by the Playwright installed in the repository (its version is
+read from the package, not written in the code), with the gate's own configuration: `run-in-docker.sh`'s command
+line with nothing added, no retries (`retries: 0`) and flaky tests failing the run (`failOnFlakyTests`), no
+shard, no filter, and the browser settings below. A merged report (`playwright merge-reports`) is refused: its
+results carry a shard, and its configuration is not the gate's. Its uniqueness rules are the raw report's: each
+project appears exactly once, in order (`chromium`, `firefox`, `webkit`), in `projects` and `filteredProjects`;
+each case has exactly one test per group and project; and each test has each annotation at most once.
+
+The report is then judged against the matrix the cases define, not the report's own: a missing, doubled or
+unexpected cell refuses the report; each cell is passed, failed, or inconclusive, justified only when the
+control's evidence shows it ran and the declared diagnosis matches. A protected test that passed must also
+carry the record of what it did (its gestures, the case's own and reaching their elements, and the messages that
+reached the app), and a control's evidence must say when its signal arrived exactly when the case can have one.
+The gate is green only with nothing refused, failed or unjustified. In WebKit, where artifacts do not open (see
+below), only the protected tests and the engine check count, and the controls are skipped for that reason.
+
+`mutations.test.ts` checks the verdict against a real green report (`fixtures/report.json.gz`), mutated in every
+way that can be generated: every field deleted, given another type and made `null`; a key added to every object;
+`null` added to every list, its first entry repeated and its entries deleted; the same inside the annotations'
+JSON; and, for tests, the combinations of status and attempts that do not go together. No mutation may leave the
+report green; the only exceptions allowed would be deletions of fields Playwright's format has as optional, each
+listed with its reason, and there are none. It mutates one test of each kind; `ARTIFACT_GATE_MUTATE_ALL=1`
+mutates every test. When the cases change, the fixture has to be replaced with the report of a new run.
 
 Browsers run with what users have: Chromium as Chrome itself rather than the headless shell, with a regular
 profile and network prediction on (Playwright's default profile makes no DNS prefetch or preconnect); Firefox
 with site isolation, speculative connections at Firefox's own default, and `<a ping>` on, which is off by
 default, so that the protected run has to hold with it. `run-in-docker.sh` runs the verdict's tests, builds the
-app and runs the gate in the Playwright image, without scripts as by default; `ARTIFACT_GATE_SCRIPTS=1` runs it
+app and runs the gate in the Playwright image, without scripts as by default (arguments go to `playwright test`,
+for a closer look, and make the report one the verdict refuses); `ARTIFACT_GATE_SCRIPTS=1` runs it
 as the scripts lab does.
 
 ### Safari and other WebKit browsers
@@ -180,7 +207,8 @@ participants use:
    long press); the DNS bait must record a lookup of `<case>.bait.test`. That is the positive control.
 4. Open the same case through the app's viewer, as the protected tests do; the DNS bait must record nothing.
 5. Do the same for the rest of the matrix, or drive real Safari through `safaridriver` (WebDriver) with the same
-   cases, and judge the results with `verdicts.ts`.
+   cases, and judge the results by the rules of `verdicts.ts` (its schema is Playwright's report, so another
+   runner's results need a schema of their own).
 
 When every WebKit cell is passed or justified, `artifactEngine` can accept WebKit for the versions tested, and the
 gate's WebKit controls run like the others.
