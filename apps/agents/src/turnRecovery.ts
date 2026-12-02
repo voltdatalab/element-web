@@ -347,12 +347,20 @@ function awaitingOwner(db: DatabaseSync): boolean {
  * waits for the owner (a switch must never carry a pending owner decision), and while an agent bound to the factory
  * has no saved cursor (`sync_export_unsaved_agent`: it would be missing from the inventory and the import would refuse
  * it), and while a previous export is still pending (`sync_export_pending_handoff`: writing matrix.json again would
- * discard the cursor the earlier binary left there; import first). For each cursor saved in agents.sqlite (with the owner and room cursors of the same batch), record a pending
- * handoff with the exported cursor and the export ID, and write the cursor and the export ID to matrix.json by atomic
- * replacement, read back, in one transaction: a failed write leaves no handoff. The pending rows of one export are its
- * inventory. Offline, under the service's lock, never as root. Returns how many were exported.
+ * discard the cursor the earlier binary left there; import first). For each cursor saved in agents.sqlite (with the
+ * owner and room cursors of the same batch), record a pending handoff with the exported cursor and the export ID, and
+ * write the cursor and the export ID to matrix.json by atomic replacement, read back, in one transaction: a failed
+ * write leaves no handoff. The pending rows of one export are its inventory. Offline, under the service's lock, never as root. Returns how many were exported.
  */
 export async function syncExport(folder: string): Promise<number> {
+    return (await syncExportReceipt(folder)).exported;
+}
+
+/**
+ * `syncExport` with the export ID, for the operator's receipt: the import's closing is checked by the `done` state of
+ * this ID's rows. The ID is a random UUID that only links the handoff rows to the mark in matrix.json.
+ */
+export async function syncExportReceipt(folder: string): Promise<{ exported: number; export_id: string }> {
     refuseRoot();
     return offline(folder, (db) => {
         handoffTable(db);
@@ -396,7 +404,7 @@ export async function syncExport(folder: string): Promise<number> {
                 written += 1;
             }
             db.exec("COMMIT");
-            return written;
+            return { exported: written, export_id: exportId };
         } catch (error) {
             db.exec("ROLLBACK");
             throw error;
@@ -718,7 +726,7 @@ async function main(): Promise<void> {
         if (command === "status") console.log(JSON.stringify(await observedCounts(folder)));
         else if (command === "factory-off") await downgradeTurns(folder, true);
         else if (command === "downgrade") await downgradeTurns(folder);
-        else if (command === "sync-export") console.log(JSON.stringify({ exported: await syncExport(folder) }));
+        else if (command === "sync-export") console.log(JSON.stringify(await syncExportReceipt(folder)));
         else if (command === "sync-import") console.log(JSON.stringify(await syncImport(folder)));
         else if (command === "cancel-awaiting")
             console.log(JSON.stringify({ cancelled: await cancelAwaiting(folder) }));

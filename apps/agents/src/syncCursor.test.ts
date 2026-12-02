@@ -214,7 +214,23 @@ void test("rollback: sync-export lets :7 apply a new owner refusal; sync-import 
         encoding: "utf8",
     });
     assert.equal(run.status, 0);
-    assert.equal(run.stdout.trim(), '{"exported":1}');
+    // The receipt names the export: its ID is the mark in matrix.json and the key of the pending rows.
+    const receipt = JSON.parse(run.stdout) as { exported: number; export_id: string };
+    assert.deepEqual(Object.keys(receipt), ["exported", "export_id"]);
+    assert.equal(receipt.exported, 1);
+    assert.equal(readMatrixFile(path.join(dir, agentId, "matrix.json"))?.[exportMark], receipt.export_id);
+    const rows = new AgentStore(path.join(dir, "agents.sqlite"));
+    try {
+        assert.deepEqual(
+            rows.database
+                .prepare("SELECT export_id,state FROM sync_handoff")
+                .all()
+                .map((row) => ({ ...row })),
+            [{ export_id: receipt.export_id, state: "pending" }],
+        );
+    } finally {
+        rows.close();
+    }
     assert.equal(readMatrixFile(path.join(dir, agentId, "matrix.json"))?.syncToken, "c3");
 });
 
