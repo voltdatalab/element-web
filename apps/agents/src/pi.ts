@@ -508,6 +508,22 @@ export class PiConversation {
         return content;
     }
 
+    /**
+     * A manual compaction, for the lab memory probe only: the summarizer runs now and its summary is placed before this
+     * returns. `keepRecentTokens` first sets how much recent history this conversation keeps verbatim, so a short lab
+     * history is really summarized. The service never calls it.
+     */
+    public async compact(keepRecentTokens?: number): Promise<void> {
+        const root = await this.harness.root(BACKGROUND_CONTEXT);
+        if (keepRecentTokens !== undefined)
+            await root.configure({ compaction: { keepRecentTokens } }, BACKGROUND_CONTEXT);
+        await this.authorize?.();
+        const task = await root.compact(undefined, BACKGROUND_CONTEXT);
+        const settled = await this.harness.waitForTask(task, BACKGROUND_CONTEXT);
+        if (settled.state.outcome.status !== "completed") throw new Error("compaction_failed");
+        await this.harness.waitForIdle(BACKGROUND_CONTEXT);
+    }
+
     /** Persist cancellation for a revoked room without touching any other conversation. */
     public async abort(): Promise<void> {
         const root = await this.harness.root(BACKGROUND_CONTEXT);
