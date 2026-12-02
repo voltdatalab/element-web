@@ -43,5 +43,8 @@
         "description": "Descrição (opcional)",
         "preparing": "Preparando seu agente…",
         "retry_error": "Não foi possível abrir a conversa. Tente novamente para continuar criando o mesmo agente."
+    },
+    "artifact_viewer": {
+        "notice": "Artefato gerado pelo agente %(agentName)s. Conteúdo não verificado."
     }
 }

@@ -1,0 +1,29 @@
+/*
+Copyright 2026 Volt Data Lab
+
+SPDX-License-Identifier: AGPL-3.0-only
+Please see LICENSE in the repository root for full details.
+*/
+
+/* The notice fills the bar; it is the only thing in it. */
+.notice {
+    display: flex;
+    align-items: center;
+    gap: var(--cpd-space-2x);
+    min-width: 0;
+    color: var(--cpd-color-text-secondary);
+}
+
+.icon {
+    flex: none;
+    width: var(--cpd-space-4x);
+    height: var(--cpd-space-4x);
+    color: var(--cpd-color-icon-critical-primary);
+}
+
+/* The artifact's frame fills the document surface. */
+.surface {
+    position: absolute;
+    inset: 0;
+    background: var(--cpd-color-bg-canvas-default);
+}
