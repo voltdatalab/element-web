@@ -266,11 +266,12 @@ Os testes `RoomSharing.test.ts`, `AgentMatrixClient.test.ts`, `store.test.ts` e 
 
 ### Controle de conversa entre agentes (modo sombra)
 
-Fatia 1 do desenho 1.6. Um bot por sala com vínculo ativo, o **cronista**, dá a cada evento do próprio sync uma posição e uma época fixas em `agents.sqlite`. Para cada turno de sala que o fluxo atual admitiu de um agente (bots desta instalação e `ELEMENT_AGENTS_OTHER_BOTS`, separados por vírgula), um recibo registra o que a fatia 2 decidiria. Nada muda na admissão, na entrega ou no prompt. O livro nunca interrompe o sync: um erro vira uma linha de log fixa e um contador, e o lote seguinte abre uma pausa. A coluna `room_turns.sender_kind` (`'pessoa'` ou `'agente'`) é preenchida logo depois da admissão.
+Fatia 1 do desenho 1.6. Um bot por sala com vínculo ativo, o **cronista**, dá a cada evento do próprio sync uma posição e uma época fixas em `agents.sqlite`. Para cada turno de sala que o fluxo atual admitiu de um agente (bots desta instalação e `ELEMENT_AGENTS_OTHER_BOTS`, separados por vírgula), um recibo registra o que a fatia 2 decidiria. Nada muda na admissão, na entrega ou no prompt. O livro nunca interrompe o sync. Um erro vira a linha de log fixa `room_ledger_error <rótulo>` e um contador, e o lote seguinte abre uma pausa. Se o próprio contador não puder ser gravado, ele fica em memória até a próxima escrita bem-sucedida. Enquanto isso, o arquivo `room-ledger-retained.json`, ao lado de `agents.sqlite`, avisa o relatório. A coluna `room_turns.sender_kind` (`'pessoa'` ou `'agente'`) é preenchida logo depois da admissão.
 
-**Relatório.** `node src/turnRecovery.ts agents <diretório-de-estado>` imprime um JSON só com contagens, sem IDs nem textos:
+**Relatório.** `node src/turnRecovery.ts agents <diretório-de-estado>` imprime um JSON só com contagens, sem IDs nem textos. Todas as consultas rodam numa única transação de leitura, então um `tick` concorrente não desloca uma observação entre duas delas:
 
-- `schema`: `ok`, `ausente` (o livro nunca criou o esquema) ou `falhou`, com a última mensagem de erro e o horário;
+- `schema`: `ok`, `ausente` (o livro nunca criou o esquema) ou `falhou`, com a última mensagem de erro e o horário. Com `falhou`, ou com uma coluna que o relatório lê ausente (`schema_incompatible`), o relatório traz só esse diagnóstico, sem métricas;
+- `retained_errors`: contadores de erro que o serviço ainda não conseguiu gravar, com o início da retenção; `null` quando não há nenhum;
 - `rooms`: salas com cronista, divididas em `valid`, `revoked` (vínculo do cronista não está mais ativo na revisão gravada) e `expired` (arrendamento vencido pelo relógio de parede), e quantas estão em pausa ou em época de pessoa;
 - `contexts.normal`, `contexts.retomada` e `contexts.troca`: medições separadas por contexto. `normal` é tráfego com cronista válido fora de pausa; `retomada` é lacuna, retomada forçada por `agents-off` e suas reapresentações; `troca` é termo novo ou sala sem cronista válido. Cada contexto traz `covered`, `expired`, `pending`, `coverage`, `latency` (baldes até 5, 30, 60 e 600 s), `receipts` (decisões por estado e motivo), `simulated_notices` e `window_person`;
 - `pending`: observações ainda sem posição e recibos aguardando, com a idade da mais antiga em segundos;
@@ -278,13 +279,25 @@ Fatia 1 do desenho 1.6. Um bot por sala com vínculo ativo, o **cronista**, dá 
 
 **Cobertura.** Por contexto: `coverage = covered / (covered + expired + pending)`. `covered` soma os eventos que um bot não cronista viu já posicionados com os que foram posicionados depois de vistos (os baldes de `latency`). `expired` são eventos vistos e nunca posicionados em 600 s. `pending` são os ainda sem posição, atribuídos ao contexto atual da sala. Toda recusa em `receipts` é uma discordância com o comportamento atual, porque só há recibo para turno que o fluxo atual admitiu.
 
-**Critério para ligar a fatia 2** (desenho 1.6, §9), lido só em `contexts.normal` depois de 7 dias:
+**Critério para ligar a fatia 2** (desenho 1.6, §9). O período de 7 dias é delimitado por duas leituras:
 
-- `schema.state = ok`;
-- `ledger_errors = 0`;
-- `coverage = 1` com `pending = 0` na leitura;
-- 95% das posições em até 60 s (`le_5s + le_30s + le_60s ≥ 0,95 × soma dos baldes`);
-- toda recusa em `receipts` explicada.
+1. No início, salve o relatório: `node src/turnRecovery.ts agents /data > inicio.json`.
+2. Ao fim de 7 dias, salve outro: `... > fim.json`.
+3. Compare os dois. Em `contexts.normal`, o período vale a **diferença** entre os relatórios, e a cobertura do período é:
+    - `Δcovered = fim.covered − inicio.covered`;
+    - `Δexpired = fim.expired − inicio.expired`;
+    - cobertura = `Δcovered / (Δcovered + Δexpired + fim.pending)`.
+
+    Faça o mesmo com cada balde de `latency`, com cada chave de `receipts` e com `counters`.
+
+O critério exige:
+
+- `schema.state = ok` e `retained_errors = null` nas duas leituras;
+- `Δledger_errors = 0` e `Δschema_errors = 0`;
+- **zero linhas `room_ledger_error` no log do serviço no período**, por exemplo `docker service logs --since 168h <serviço> | grep -c room_ledger_error`. Uma falha antes de o contador ser gravado só aparece no log;
+- cobertura do período igual a 1, com `fim.pending = 0`;
+- `Δle_5s + Δle_30s + Δle_60s ≥ 0,95 ×` a soma das diferenças dos baldes (95% das posições em até 60 s);
+- toda diferença em `receipts` explicada.
 
 `retomada` e `troca` mostram quanto tempo o serviço passou em pausa ou sem cronista e não entram no critério.
 
