@@ -7,8 +7,9 @@ Please see LICENSE in the repository root for full details.
 
 import { test, mock } from "node:test";
 import assert from "node:assert/strict";
+import { MemoryStorageProvider } from "matrix-bot-sdk";
 import { AgentMatrixClient } from "./AgentMatrixClient.ts";
-import type { SharingSync } from "./roomSharingTypes.ts";
+import type { SharedMessage, SharingSync } from "./roomSharingTypes.ts";
 
 class TestClient extends AgentMatrixClient {
     public run(batch: SharingSync): Promise<void> {
@@ -17,6 +18,34 @@ class TestClient extends AgentMatrixClient {
     public get savesAfterAdmission(): boolean {
         return this.persistTokenAfterSync;
     }
+}
+
+/** The real sync loop over scripted `/sync` responses, retrying after 1 ms. */
+class LoopClient extends AgentMatrixClient {
+    public sync: (token: string) => Promise<SharingSync> = async () => new Promise(() => {});
+    public constructor(homeserver: string, token: string, storage: MemoryStorageProvider) {
+        super(homeserver, token, storage);
+        this.syncRetryMs = 1;
+        this.syncRetryMaxMs = 2;
+    }
+    protected override doSync(token: string): Promise<SharingSync> {
+        return this.sync(token);
+    }
+    public begin(): Promise<void> {
+        return this.startSync();
+    }
+    public halt(): void {
+        AgentMatrixClient.prototype.stop.call(this);
+    }
+}
+
+function message(id: string): SharedMessage {
+    return { event_id: id, sender: "@a:test", type: "m.room.message", content: { msgtype: "m.text", body: "x" } };
+}
+
+async function until(done: () => boolean): Promise<void> {
+    for (let i = 0; i < 400 && !done(); i++) await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.ok(done(), "condition not reached");
 }
 
 void test("sync brackets event admission, persists its cursor afterwards, and never autojoins invitations", async () => {
@@ -57,14 +86,99 @@ void test("sync brackets event admission, persists its cursor afterwards, and ne
     assert.equal(joins.mock.callCount(), 0);
 });
 
-void test("failed admission stops sync instead of continuing from an advanced in-memory cursor", async () => {
-    const bot = new TestClient("https://test.invalid", "not-a-real-token");
-    const stop = mock.method(bot, "stop");
-    bot.beforeSync = () => {
-        throw new Error("sqlite_failure");
-    };
-    await assert.rejects(bot.run({ next_batch: "cursor" }), /sqlite_failure/);
-    assert.equal(stop.mock.callCount(), 1);
+void test("a failed batch is fetched again from the saved cursor, never from the advanced one", async (t) => {
+    for (const decisions of [false, true]) {
+        const storage = new MemoryStorageProvider();
+        storage.setSyncToken("saved");
+        const bot = new LoopClient("https://test.invalid", "not-a-real-token", storage);
+        bot.decisionsEnabled = decisions;
+        const stop = t.mock.method(bot, "stop");
+        const asked: string[] = [];
+        let fail = true;
+        bot.sync = async (token) => {
+            asked.push(token);
+            return asked.length <= 2 ? { next_batch: "next" } : new Promise(() => {});
+        };
+        bot.beforeSync = () => {
+            if (fail) {
+                fail = false;
+                throw new Error("sqlite_failure");
+            }
+        };
+        await bot.begin();
+        await until(() => asked.length === 3);
+        bot.halt();
+        assert.deepEqual(asked, ["saved", "saved", "next"]);
+        assert.equal(storage.getSyncToken(), "next");
+        assert.equal(stop.mock.callCount(), 0);
+    }
+});
+
+void test("an admission held past its event fails mid-batch without an unhandled rejection; sync resumes and the event is presented again", async (t) => {
+    for (const decisions of [false, true]) {
+        const unhandled: unknown[] = [];
+        const listener = (reason: unknown): void => void unhandled.push(reason);
+        process.on("unhandledRejection", listener);
+        t.after(() => process.off("unhandledRejection", listener));
+        const storage = new MemoryStorageProvider();
+        storage.setSyncToken("saved");
+        const bot = new LoopClient("https://test.invalid", "not-a-real-token", storage);
+        bot.decisionsEnabled = decisions;
+        // The SDK is still processing the batch (a slow lookup per member event) when the admission fails.
+        t.mock.method(bot, "getUserId", async () => {
+            await new Promise((resolve) => setTimeout(resolve, 20));
+            return "@bot:test";
+        });
+        const asked: string[] = [];
+        bot.sync = async (token) => {
+            asked.push(token);
+            if (asked.length > 2) return new Promise(() => {});
+            return {
+                next_batch: "next",
+                rooms: {
+                    join: {
+                        "!room:test": {
+                            timeline: {
+                                events: [
+                                    message("$cmd"),
+                                    {
+                                        event_id: "$member",
+                                        sender: "@a:test",
+                                        type: "m.room.member",
+                                        state_key: "@a:test",
+                                        content: { membership: "join" },
+                                    },
+                                    message("$later"),
+                                ],
+                            },
+                        },
+                    },
+                },
+            };
+        };
+        const admitted: string[] = [];
+        let attempt = 0;
+        bot.on("room.message", (_room: string, event: { event_id: string }) => {
+            admitted.push(event.event_id);
+            if (event.event_id !== "$cmd") return;
+            attempt += 1;
+            bot.holdSync(
+                attempt === 1
+                    ? new Promise((_resolve, reject) => setTimeout(() => reject(new Error("receipt_insert_failed")), 5))
+                    : Promise.resolve(),
+            );
+        });
+        const after: string[] = [];
+        bot.afterSync = (batch) => after.push(batch.next_batch);
+        await bot.begin();
+        await until(() => after.length === 1);
+        bot.halt();
+        assert.deepEqual(unhandled, [], `decisions=${decisions}`);
+        assert.deepEqual(asked.slice(0, 2), ["saved", "saved"]);
+        // The failed pass suppresses the rest of the batch; the second pass admits every event in order.
+        assert.deepEqual(admitted, ["$cmd", "$cmd", "$later"]);
+        assert.equal(storage.getSyncToken(), "next");
+    }
 });
 
 void test("typing aborts its request at the transport deadline and carries the server timeout only when on", async () => {

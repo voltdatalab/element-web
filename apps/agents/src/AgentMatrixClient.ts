@@ -81,41 +81,97 @@ export class AgentMatrixClient extends MatrixClient {
     public decisionsEnabled = false;
     public beforeSync?: (batch: SharingSync) => void | Promise<void>;
     public afterSync?: (batch: SharingSync) => void;
-    private held: Promise<unknown>[] = [];
+    /** First wait before a failed batch is fetched again from the saved cursor; it doubles up to the maximum. */
+    protected syncRetryMs = 1_000;
+    protected syncRetryMaxMs = 60_000;
+    /** How long the held admissions of one batch may take together; after that, a new lookup gets no time. */
+    public holdBudgetMs = 30_000;
+    private held: Promise<boolean>[] = [];
+    private batchStarted = 0;
+    private halted = false;
 
     /**
      * Keep the batch being processed, and so its cursor, waiting for `work`, such as an owner command whose commit
-     * follows an asynchronous check. A rejection stops sync like a failed admission: the batch is processed again.
+     * follows an asynchronous check. The outcome is observed here, so a rejection is never unhandled; it fails the
+     * batch, which is fetched again from the saved cursor.
      */
     public holdSync(work: Promise<unknown>): void {
-        this.held.push(work);
+        this.held.push(
+            work.then(
+                () => true,
+                () => false,
+            ),
+        );
     }
 
-    private async settleHeld(): Promise<void> {
-        while (this.held.length) {
-            const results = await Promise.allSettled(this.held.splice(0));
-            if (results.some((result) => result.status === "rejected"))
-                throw new Error("matrix_event_admission_failed");
-        }
+    /** What is left of the current batch's budget for held admissions, in milliseconds. */
+    public holdBudget(): number {
+        return Math.max(0, this.holdBudgetMs - (Date.now() - this.batchStarted));
+    }
+
+    /** Wait for every held admission; false when any failed. */
+    private async drainHeld(): Promise<boolean> {
+        let ok = true;
+        while (this.held.length) for (const done of await Promise.all(this.held.splice(0))) ok &&= done;
+        return ok;
+    }
+
+    public override stop(): void {
+        this.halted = true;
+        super.stop();
+    }
+
+    /**
+     * The SDK loop advances its cursor in memory before processing a batch and keeps going after a failure, which
+     * would skip the failed batch. This loop saves the cursor only after a batch is fully admitted and, after any
+     * failure, reads the saved cursor again and retries with a growing wait, so the failed batch is presented again.
+     */
+    protected override async startSync(
+        emit?: (event: string, ...payload: unknown[]) => Promise<unknown>,
+    ): Promise<void> {
+        this.halted = false;
+        let token = (await Promise.resolve(this.storageProvider.getSyncToken()))!;
+        let wait = this.syncRetryMs;
+        const loop = async (): Promise<void> => {
+            while (!this.halted) {
+                try {
+                    const batch = (await this.doSync(token)) as SharingSync;
+                    if (this.halted) return;
+                    await this.processSync(batch, emit);
+                    await Promise.resolve(this.storageProvider.setSyncToken(batch.next_batch));
+                    token = batch.next_batch;
+                    wait = this.syncRetryMs;
+                } catch (error) {
+                    if (this.halted) return;
+                    logMatrixError("MatrixHttpClient", "sync", error);
+                    await new Promise((resolve) => setTimeout(resolve, wait));
+                    wait = Math.min(wait * 2, this.syncRetryMaxMs);
+                    try {
+                        token = (await Promise.resolve(this.storageProvider.getSyncToken()))!;
+                    } catch {
+                        // Keep the last saved cursor this loop knows.
+                    }
+                }
+            }
+        };
+        void loop();
     }
 
     protected override async processSync(
         batch: SharingSync,
         emit?: (event: string, ...payload: unknown[]) => Promise<unknown>,
     ): Promise<void> {
+        this.batchStarted = Date.now();
+        this.held = [];
+        // The SDK catches exceptions from decrypted-event listeners as decryption errors. Keep an admission failure
+        // outside that catch and suppress subsequent dispatch of the batch.
+        let failed = false;
         try {
-            if (!this.decisionsEnabled) {
-                void this.beforeSync?.(batch);
-                await super.processSync(batch, emit);
-                await this.settleHeld();
-                this.afterSync?.(batch);
-                return;
-            }
-            await this.beforeSync?.(batch);
-            // The SDK catches exceptions from decrypted-event listeners as decryption errors. Keep an admission
-            // failure outside that catch and suppress subsequent dispatch until the sync loop has stopped.
-            let failed = false;
+            if (this.decisionsEnabled) await this.beforeSync?.(batch);
+            else void this.beforeSync?.(batch);
             await super.processSync(batch, async (name, ...payload) => {
+                // Each event is dispatched only after the admissions before it committed: commits keep event order.
+                if (!failed && !(await this.drainHeld())) failed = true;
                 if (failed) return;
                 try {
                     return emit ? await emit(name, ...payload) : this.emit(name, ...payload);
@@ -123,13 +179,12 @@ export class AgentMatrixClient extends MatrixClient {
                     failed = true;
                 }
             });
+            if (!(await this.drainHeld())) failed = true;
             if (failed) throw new Error("matrix_event_admission_failed");
-            await this.settleHeld();
             this.afterSync?.(batch);
         } catch (error) {
-            this.held = [];
-            // The SDK advances its in-memory cursor before processing. Stop rather than skip failed admissions.
-            this.stop();
+            // Admissions already started settle before the batch is presented again.
+            await this.drainHeld();
             throw error;
         }
     }

@@ -1610,18 +1610,22 @@ void test("owner DM: pending notices precede the model answer; exact, scoped dec
             f.store.delegations(agent.id).map((r) => r.state),
             ["aborted", "done"],
         );
-        // Run the SDK loop itself: a transaction failure during a decrypted listener must not save next_batch.
+        // Run the sync loop itself: a transaction failure during a decrypted listener must not save next_batch; the
+        // batch is fetched again from the saved cursor, without stopping the client.
         const cancel = `!clawdia cancelar ${second.id}`;
         const prior = await restarted.storageProvider.getSyncToken();
         const saves = t.mock.method(restarted.storageProvider, "setSyncToken");
         const stopped = stops.mock.callCount();
         f.store.database.exec(`CREATE TEMP TRIGGER fail_admission BEFORE INSERT ON delegation_commands
             BEGIN SELECT RAISE(ABORT,'simulated write failure'); END`);
+        let syncs = 0;
+        Reflect.set(restarted, "syncRetryMs", 5);
         t.mock.method(restarted, "doRequest", async (method: string, endpoint: string, query: { since?: string }) => {
             if (endpoint.endsWith("/joined_members")) return { joined: { [agent.owner]: {}, [self]: {} } };
             assert.equal(method, "GET");
             assert.ok(endpoint.endsWith("/sync"));
             assert.equal(query.since, prior);
+            syncs += 1;
             return {
                 next_batch: "must-not-advance",
                 rooms: {
@@ -1643,7 +1647,9 @@ void test("owner DM: pending notices precede the model answer; exact, scoped dec
             };
         });
         await Reflect.get(restarted, "startSync").call(restarted);
-        await until(() => stops.mock.callCount() > stopped);
+        await until(() => syncs >= 3);
+        assert.equal(stops.mock.callCount(), stopped);
+        restarted.stop();
         assert.equal(saves.mock.callCount(), 0);
         assert.equal(await restarted.storageProvider.getSyncToken(), prior);
         assert.equal(f.store.ownerCursor(agent.id), prior);

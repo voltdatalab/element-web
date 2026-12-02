@@ -388,7 +388,8 @@ void test("memory: the sync batch waits for an owner command's commit; a crash b
         );
         release(true);
         await assert.rejects(running, /matrix_event_admission_failed/);
-        assert.equal(first.stopped(), 1);
+        // The batch fails and is fetched again from the saved cursor; the client keeps running.
+        assert.equal(first.stopped(), 0);
         assert.deepEqual(first.after, []);
         assert.equal(f.store.database.prepare("SELECT count(*) AS n FROM memory_events").get()?.n, 0);
         f.store.database.exec("DROP TRIGGER crash");
