@@ -8,6 +8,7 @@ Please see LICENSE in the repository root for full details.
 import { defineConfig, devices } from "@playwright/test";
 
 import { APP_PORT } from "./baits";
+import { FIREFOX_USER_PREFS, SPEC_FILE, TEST_TIMEOUT } from "./gateConfig";
 
 /**
  * The agent artifact security gate. Runs against `apps/web/webapp`, so build first; `run-in-docker.sh`
@@ -17,13 +18,16 @@ const outputDir = process.env.ARTIFACT_GATE_OUTPUT ?? "/tmp/artifact-gate";
 
 export default defineConfig({
     testDir: ".",
-    testMatch: "artifact-gate.spec.ts",
+    testMatch: SPEC_FILE,
     globalSetup: "./global-setup.ts",
     // The baits are shared, so one artifact at a time: a record is attributed to whichever case is running.
     workers: 1,
     fullyParallel: false,
+    // One attempt per test, and a test that passes only on another attempt fails the run: the verdict refuses
+    // a report with retries or flaky tests (see `reportSchema.ts`).
     retries: 0,
-    timeout: 60_000,
+    failOnFlakyTests: true,
+    timeout: TEST_TIMEOUT,
     outputDir: `${outputDir}/results`,
     reporter: [["list"], ["json", { outputFile: `${outputDir}/report.json` }]],
     use: { baseURL: `http://127.0.0.1:${APP_PORT}` },
@@ -36,18 +40,7 @@ export default defineConfig({
             name: "firefox",
             use: {
                 ...devices["Desktop Firefox"],
-                launchOptions: {
-                    firefoxUserPrefs: {
-                        // Desktop Firefox isolates sites in processes of their own; Playwright's build does not
-                        // by default.
-                        "fission.autostart": true,
-                        // Firefox's own default (157); Playwright turns speculative connections (preconnect) off.
-                        "network.http.speculative-parallel-limit": 20,
-                        // Off by default in Firefox. On here, so that `<a ping>` is a channel the gate can see:
-                        // the protected run then has to hold with pings on, which is stricter.
-                        "browser.send_pings": true,
-                    },
-                },
+                launchOptions: { firefoxUserPrefs: { ...FIREFOX_USER_PREFS } },
             },
         },
         { name: "webkit", use: { ...devices["Desktop Safari"] } },
