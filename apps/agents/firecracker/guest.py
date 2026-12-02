@@ -277,19 +277,19 @@ def spawn(command, workdir, timeout_s):
 
 
 def capture(process, timeout_s, clock=time.monotonic):
-    """Drain both pipes continuously, keep at most STREAM_LIMIT bytes of each, and kill the group at the deadline."""
+    """Drain both pipes continuously, keep at most STREAM_LIMIT bytes of each, then wait for the leader itself until
+    the deadline, which kills the group. A stream not read to its end is reported incomplete."""
     kept = {'stdout': bytearray(), 'stderr': bytearray()}
     total = {'stdout': 0, 'stderr': 0}
+    open_streams = {'stdout', 'stderr'}
     selector = selectors.DefaultSelector()
     selector.register(process.stdout, selectors.EVENT_READ, 'stdout')
     selector.register(process.stderr, selectors.EVENT_READ, 'stderr')
     deadline = clock() + timeout_s
-    timed_out = False
     exited_at = None
     while selector.get_map():
         now = clock()
         if now >= deadline:
-            timed_out = process.poll() is None
             break
         if process.poll() is not None:
             # A background child may hold the pipes open: give it a moment, then the cleanup kills it.
@@ -298,32 +298,42 @@ def capture(process, timeout_s, clock=time.monotonic):
                 break
         for key, _ in selector.select(timeout=min(0.1, max(0.0, deadline - now))):
             chunk = os.read(key.fileobj.fileno(), 65536)
+            name = key.data
             if not chunk:
                 selector.unregister(key.fileobj)
+                open_streams.discard(name)
                 continue
-            name = key.data
             total[name] += len(chunk)
             room = STREAM_LIMIT + 1 - len(kept[name])
             if room > 0:
                 kept[name] += chunk[:room]
     selector.close()
-    if timed_out:
+    # Closed pipes do not end the command: the leader keeps its time until the deadline.
+    timed_out = False
+    try:
+        code = process.wait(timeout=max(0.0, deadline - clock()))
+    except subprocess.TimeoutExpired:
+        timed_out = True
         try:
             os.killpg(process.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-    try:
-        code = process.wait(timeout=1)
-    except subprocess.TimeoutExpired:
-        code = None
+        try:
+            code = process.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            code = None
     for stream in (process.stdout, process.stderr):
         stream.close()
-    return timed_out, code, kept, total
+    return timed_out, code, kept, total, open_streams
 
 
-def stream_view(kept, total):
+def stream_view(kept, total, incomplete=False):
     data = bytes(kept[:STREAM_LIMIT])
-    return data, {'bytes': total, 'truncated': total > STREAM_LIMIT}
+    meta = {'bytes': total, 'truncated': total > STREAM_LIMIT}
+    if incomplete:
+        # Not read to its end: the service suppresses it.
+        meta['incomplete'] = True
+    return data, meta
 
 
 def receipt_size(result, stdout, stderr):
@@ -396,8 +406,12 @@ def run(request, database, execute=None, cleanup_agent=None, clock=time.monotoni
         return {'outcome': 'not_started', 'reason': 'journal_unavailable'}
     # From here on, a failure is never `not_started`.
     started = clock()
+    incomplete = set()
     try:
-        timed_out, code, kept, total = (execute or execute_command)(command, str(target), timeout_s)
+        captured = (execute or execute_command)(command, str(target), timeout_s)
+        timed_out, code, kept, total = captured[:4]
+        if len(captured) > 4:
+            incomplete = captured[4]
     except (OSError, ValueError, subprocess.SubprocessError):
         timed_out, code, kept, total = None, None, None, None
     clean = (cleanup_agent or cleanup)()
@@ -406,8 +420,8 @@ def run(request, database, execute=None, cleanup_agent=None, clock=time.monotoni
         return {'outcome': 'execution_uncertain', 'reason': 'cleanup_pending'}
     if kept is None:
         return {'outcome': 'execution_uncertain', 'reason': 'execution_failed'}
-    stdout, out_meta = stream_view(kept['stdout'], total['stdout'])
-    stderr, err_meta = stream_view(kept['stderr'], total['stderr'])
+    stdout, out_meta = stream_view(kept['stdout'], total['stdout'], 'stdout' in incomplete)
+    stderr, err_meta = stream_view(kept['stderr'], total['stderr'], 'stderr' in incomplete)
     result = {'outcome': 'timed_out' if timed_out else 'completed', 'run_ms': int((clock() - started) * 1000),
               'stdout_meta': out_meta, 'stderr_meta': err_meta}
     if not timed_out:

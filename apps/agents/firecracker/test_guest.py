@@ -268,6 +268,17 @@ class RealCommandTests(GuestBase):
         self.assertEqual(result['outcome'], 'timed_out')
         self.assertLess(result['run_ms'], 5000)
 
+    def test_closing_both_pipes_does_not_end_the_command_before_its_deadline(self):
+        result = self.real('a', 'exec >/dev/null 2>&1; sleep 2; echo feito > marca', timeout_s=10)
+        self.assertEqual((result['outcome'], result['exit_code']), ('completed', 0))
+        self.assertGreaterEqual(result['run_ms'], 1900)
+        self.assertEqual((guest.ROOT / 'marca').read_text(), 'feito\n')
+
+    def test_a_stream_held_open_after_the_leader_exits_is_reported_incomplete(self):
+        result = self.real('a', '(sleep 3; echo tarde) & echo cedo')
+        self.assertEqual(result['outcome'], 'completed')
+        self.assertTrue(result['stdout_meta']['incomplete'])
+
     def test_command_runs_in_the_workspace(self):
         self.assertEqual(self.real('a', 'pwd')['stdout'].strip(), str(guest.ROOT.resolve()))
 
