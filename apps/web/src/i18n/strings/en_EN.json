@@ -152,6 +152,10 @@
         "download_confirm_button": "Download anyway",
         "download_confirm_description": "This file is code written by the agent. Opening it outside Element runs it without protection, with access to the network.",
         "download_confirm_title": "Download the agent's code?",
+        "export_confirm_button": "Include them",
+        "export_confirm_description": "This export contains HTML files written by an agent. Opening one outside Element runs it without protection, with access to the network. Left out, their messages are still exported.",
+        "export_confirm_omit": "Leave them out",
+        "export_confirm_title": "Include the agent's code in the export?",
         "open": "Open artifact",
         "title": "Artifact"
     },

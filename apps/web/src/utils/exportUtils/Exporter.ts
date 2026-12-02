@@ -19,6 +19,9 @@ import { mediaFromContent } from "../../customisations/Media";
 import { formatFullDateNoDay, formatFullDateNoDayISO } from "../../DateUtils";
 import { _t } from "../../languageHandler";
 import SdkConfig from "../../SdkConfig";
+import SettingsStore from "../../settings/SettingsStore";
+import { isAgentArtifactEvent } from "../agentArtifact";
+import { confirmAgentArtifactExport } from "../confirmAgentArtifactDownload";
 
 type BlobFile = {
     name: string;
@@ -37,6 +40,8 @@ export default abstract class Exporter {
     protected files: BlobFile[] = [];
     protected fileNames: Map<string, number> = new Map();
     protected cancelled = false;
+    /** Whether the user chose to leave agent artifacts' files out; see {@link confirmAgentArtifacts}. */
+    private omitAgentArtifacts = false;
 
     protected constructor(
         protected room: Room,
@@ -208,7 +213,21 @@ export default abstract class Exporter {
 
         for (let i = 0; i < events.length; i++) this.setEventMetadata(events[i]);
 
+        await this.confirmAgentArtifacts(events);
         return events;
+    }
+
+    /**
+     * Ask once, before any file is written, whether agent artifacts in the export should be included as files.
+     * Outside Element an artifact is just an HTML file, and opening it runs the agent's code in an ordinary browser
+     * tab. Asked only with the artifacts lab on, like a download of a single artifact. Left out, an artifact keeps
+     * its message but not its file.
+     */
+    protected async confirmAgentArtifacts(events: MatrixEvent[]): Promise<void> {
+        if (!this.exportOptions.attachmentsIncluded || !SettingsStore.getValue("feature_agent_artifacts")) return;
+        if (!events.some((event) => isAgentArtifactEvent(event))) return;
+
+        this.omitAgentArtifacts = !(await confirmAgentArtifactExport());
     }
 
     /**
@@ -333,6 +352,8 @@ export default abstract class Exporter {
     }
 
     protected isAttachment(mxEv: MatrixEvent): boolean {
+        // An artifact the user chose to leave out is exported as its message only.
+        if (this.omitAgentArtifacts && isAgentArtifactEvent(mxEv)) return false;
         const attachmentTypes = ["m.sticker", "m.image", "m.file", "m.video", "m.audio"];
         return mxEv.getType() === attachmentTypes[0] || attachmentTypes.includes(mxEv.getContent().msgtype!);
     }

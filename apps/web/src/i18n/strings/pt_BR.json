@@ -3930,6 +3930,10 @@
         "title": "Artefato",
         "download_confirm_title": "Baixar o código do agente?",
         "download_confirm_description": "Este arquivo é código escrito pelo agente. Abri-lo fora do Element o executa sem proteção e com acesso à rede.",
-        "download_confirm_button": "Baixar mesmo assim"
+        "download_confirm_button": "Baixar mesmo assim",
+        "export_confirm_title": "Incluir o código do agente na exportação?",
+        "export_confirm_description": "Esta exportação contém arquivos HTML escritos por um agente. Abrir um deles fora do Element o executa sem proteção e com acesso à rede. Se ficarem de fora, as mensagens deles continuam na exportação.",
+        "export_confirm_button": "Incluir",
+        "export_confirm_omit": "Deixar de fora"
     }
 }

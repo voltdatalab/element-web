@@ -36,9 +36,16 @@ import HTMLExporter from "./HtmlExport";
 import DMRoomMap from "../DMRoomMap";
 import { mediaFromMxc } from "../../customisations/Media";
 import SettingsStore from "../../settings/SettingsStore";
+import { confirmAgentArtifactExport } from "../confirmAgentArtifactDownload";
 import { SDKContextClass } from "../../contexts/SDKContextClass";
 
 vi.mock("jszip");
+vi.mock("../agentArtifact", async (importOriginal) => ({
+    ...(await importOriginal<typeof import("../agentArtifact")>()),
+    // The DM checks are covered in agentArtifact.test.ts; here the key alone decides.
+    isAgentArtifactEvent: (event: MatrixEvent) => "org.voltdatalab.agent_artifact" in event.getContent(),
+}));
+vi.mock("../confirmAgentArtifactDownload", () => ({ confirmAgentArtifactExport: vi.fn() }));
 vi.mock("../../settings/SettingsStore");
 
 const EVENT_MESSAGE: IRoomEvent = {
@@ -500,6 +507,68 @@ describe("HTMLExport", () => {
         // Ensure that the attachment has the expected content
         const text = await file.text();
         expect(text).toBe(attachmentBody);
+    });
+
+    describe("with agent artifacts", () => {
+        const ARTIFACT: IRoomEvent = {
+            ...EVENT_ATTACHMENT,
+            event_id: "$artifact",
+            content: {
+                ...EVENT_ATTACHMENT.content,
+                body: "painel.html.txt",
+                filename: "painel.html.txt",
+                url: "mxc://example.org/painel",
+                ["org.voltdatalab.agent_artifact"]: { v: 1, kind: "html", name: "painel.html" },
+            },
+        };
+
+        /** The attachments the export wrote, by content. */
+        const exportWithArtifacts = async (artifactsLab: boolean): Promise<string[]> => {
+            const originalMock = vi.mocked(SettingsStore).getValue.getMockImplementation();
+            vi.mocked(SettingsStore).getValue.mockImplementation(
+                (name: any, roomId?: any, excludeDefault?: any): any =>
+                    name === "feature_agent_artifacts" ? artifactsLab : originalMock!(name, roomId, excludeDefault),
+            );
+            mockMessages(EVENT_MESSAGE, ARTIFACT, { ...ARTIFACT, event_id: "$artifact2" }, EVENT_ATTACHMENT);
+            mockMxc("mxc://example.org/painel", "<!doctype html><p>painel</p>");
+            mockMxc("mxc://example.org/test-id", "Lorem ipsum dolor sit amet");
+
+            const exporter = new HTMLExporter(
+                room,
+                ExportType.LastNMessages,
+                { attachmentsIncluded: true, maxSize: 1_024 * 1_024, numberOfMessages: 40 },
+                () => {},
+            );
+            await exporter.export();
+            const files = getFiles(exporter);
+            const attachments = Object.keys(files).filter((name) => name.startsWith("files/"));
+            return Promise.all(attachments.map((name) => files[name].text()));
+        };
+
+        it("asks once, and leaves the artifacts' files out when the user says so", async () => {
+            vi.mocked(confirmAgentArtifactExport).mockResolvedValueOnce(false);
+
+            const attachments = await exportWithArtifacts(true);
+
+            expect(confirmAgentArtifactExport).toHaveBeenCalledOnce();
+            expect(attachments).toEqual(["Lorem ipsum dolor sit amet"]);
+        });
+
+        it("includes them when the user agrees", async () => {
+            vi.mocked(confirmAgentArtifactExport).mockResolvedValueOnce(true);
+
+            const attachments = await exportWithArtifacts(true);
+
+            expect(confirmAgentArtifactExport).toHaveBeenCalledOnce();
+            expect(attachments.filter((text) => text.includes("painel"))).toHaveLength(2);
+        });
+
+        it("does not ask while the artifacts lab is off", async () => {
+            const attachments = await exportWithArtifacts(false);
+
+            expect(confirmAgentArtifactExport).not.toHaveBeenCalled();
+            expect(attachments.filter((text) => text.includes("painel"))).toHaveLength(2);
+        });
     });
 
     it("should escape HTML in attachment filenames", async () => {
