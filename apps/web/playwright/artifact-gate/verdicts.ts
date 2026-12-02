@@ -8,7 +8,7 @@ Please see LICENSE in the repository root for full details.
 import { createHash } from "node:crypto";
 
 import { SPEC_FILE } from "./gateConfig.ts";
-import { mismatch, reportSchema, sameJson } from "./reportSchema.ts";
+import { mismatch, reportSchema, sameJson, TEST_OUTCOMES } from "./reportSchema.ts";
 import {
     absenceProblems,
     absentReason,
@@ -16,6 +16,7 @@ import {
     BROWSERS,
     type CaseRule,
     type ControlEvidence,
+    type EngineCheck,
     engineProblem,
     EVIDENCE_ANNOTATION,
     firedProblems,
@@ -29,6 +30,7 @@ import {
     type Message,
     type ProtectedOutcome,
     protectedProblems,
+    RUN_ANNOTATION,
     WEBKIT_CONTROL_SKIP,
 } from "./rules.ts";
 
@@ -42,10 +44,13 @@ import {
  * - the cases' own tests, each bound to its case and browser: the report holds exactly the tests the cases make,
  *   in the order Playwright lists them, each with its canonical title (`rules.ts`) and the `id` Playwright 1.64
  *   derives from the spec's file, the test's group, its title and its project (see {@link specId});
- * - one run in time: the tests started one after the other in the order they run (project, group, case), none
- *   before the previous one ended; a worker belongs to one project; every time a test's evidence gives falls within
- *   that test's own run; and the tests of one `test()` call, and the skips of one `test.skip()` call, share its
- *   location, which no other call has.
+ * - one run: every test records the id of the run the report's metadata gives, which `run-in-docker.sh` makes
+ *   anew for each run, so that no test, nor a whole project, can come from another report;
+ * - one run in time: every attempt lasted more than nothing, within the run's own window (`stats`); the tests
+ *   started one after the other in the order they run (project, group, case), none before the previous one ended;
+ *   a worker belongs to one project; every time a test's evidence gives falls within that test's own run; and the
+ *   tests of one `test()` call, and the skips of one `test.skip()` call, share its location, which no other call
+ *   has.
  *
  * Each cell is then computed again from the case's rule (`rules.ts`) and the evidence its tests recorded, with
  * the very functions the spec asserted with; no label of the report (a spec's `ok`, a classification, an arrival)
@@ -106,6 +111,8 @@ interface ReportGroup {
     specs: ReportSpec[];
 }
 interface ReportStats {
+    startTime: string;
+    duration: number;
     expected: number;
     skipped: number;
     unexpected: number;
@@ -113,7 +120,12 @@ interface ReportStats {
 }
 /** A report as it comes; nothing in it is trusted before `judge` checks it. */
 export type Report = unknown;
+interface ReportProject {
+    name: string;
+    metadata: { runId: string };
+}
 interface CheckedReport {
+    config: { metadata: { runId: string }; projects: ReportProject[]; filteredProjects: ReportProject[] };
     suites: [{ suites: ReportGroup[] }];
     stats: ReportStats;
     /** Errors outside any test, such as a failed global setup; a report with any is refused. */
@@ -218,13 +230,18 @@ function outcomeOf(attempt: string): { expectedStatus: string; status: string } 
  */
 function incoherence(report: CheckedReport): string[] {
     const problems: string[] = [];
-    const counted: ReportStats = { expected: 0, skipped: 0, unexpected: 0, flaky: 0 };
+    const counted: Record<(typeof TEST_OUTCOMES)[number], number> = {
+        expected: 0,
+        skipped: 0,
+        unexpected: 0,
+        flaky: 0,
+    };
     for (const group of report.suites[0].suites) {
         for (const spec of group.specs) {
             if (spec.tests.length !== 1) problems.push(`${spec.title} holds ${spec.tests.length} tests, not one`);
             for (const test of spec.tests) {
                 const where = `${spec.title} (${test.projectName})`;
-                counted[test.status as keyof ReportStats]++;
+                counted[test.status as keyof typeof counted]++;
                 if (test.projectId !== test.projectName) problems.push(`${where} names two projects`);
                 if (test.status === "flaky") problems.push(`${where} is flaky: it failed before it passed`);
                 if (test.results.length !== 1) {
@@ -257,7 +274,7 @@ function incoherence(report: CheckedReport): string[] {
             if (spec.ok !== ok) problems.push(`${spec.title} is ${spec.ok ? "" : "not "}ok, against its tests`);
         }
     }
-    for (const outcome of ["expected", "skipped", "unexpected", "flaky"] as const) {
+    for (const outcome of TEST_OUTCOMES) {
         if (report.stats[outcome] !== counted[outcome]) {
             problems.push(
                 `the statistics count ${report.stats[outcome]} ${outcome} tests, the report holds ${counted[outcome]}`,
@@ -315,6 +332,27 @@ function identityProblems(tests: readonly Placed[], wanted: readonly Slot[]): st
     return problems;
 }
 
+/**
+ * Why the report's tests are not all of the one run it describes; empty if they are. Every project carries the
+ * run's id, and every test records it first, before anything can skip it.
+ */
+function runProblems(report: CheckedReport, tests: readonly Placed[]): string[] {
+    const { runId } = report.config.metadata;
+    const problems: string[] = [];
+    for (const project of [...report.config.projects, ...report.config.filteredProjects]) {
+        if (project.metadata.runId !== runId) problems.push(`the ${project.name} project is of another run`);
+    }
+    for (const { group, spec, test } of tests) {
+        const [first] = test.annotations;
+        if (first?.type !== RUN_ANNOTATION || JSON.parse(first.description) !== runId) {
+            problems.push(
+                `${slotKey({ group: group.title, browser: test.projectName, title: spec.title })} is not of this run`,
+            );
+        }
+    }
+    return problems;
+}
+
 /** Every time an annotation's JSON gives, by key: when something happened during the test. */
 function timesIn(value: unknown, found: number[] = []): number[] {
     if (Array.isArray(value)) {
@@ -334,14 +372,17 @@ const parsedAnnotation = (annotation: ReportAnnotation): unknown =>
     annotation.type === "skip" ? undefined : JSON.parse(annotation.description);
 
 /**
- * Why the report is not of one run in time; empty if it is. In the order the tests run (by project, then group,
- * then case), each starts no earlier than the previous one ended, a worker is never reused by another project nor
- * after a later one, and every time a test's evidence gives falls within its own run. The tests of one `test()`
+ * Why the report is not of one run in time; empty if it is. Every attempt lasted more than nothing, and began and
+ * ended within the run (`stats`). In the order the tests run (by project, then group, then case), each starts no
+ * earlier than the previous one ended, a worker is never reused by another project nor after a later one, and
+ * every time a test's evidence gives falls within its own run. The tests of one `test()`
  * call share its location, as the skips of one `test.skip()` call share theirs, and no two calls share one; the
  * groups come one after the other in the file, each before its tests.
  */
-function timelineProblems(tests: readonly Placed[], wanted: readonly Slot[]): string[] {
+function timelineProblems(stats: ReportStats, tests: readonly Placed[], wanted: readonly Slot[]): string[] {
     const problems: string[] = [];
+    const runStart = Date.parse(stats.startTime);
+    const runEnd = runStart + stats.duration;
     const bySlot = new Map(
         tests.map((entry) => [
             slotKey({ group: entry.group.title, browser: entry.test.projectName, title: entry.spec.title }),
@@ -364,6 +405,10 @@ function timelineProblems(tests: readonly Placed[], wanted: readonly Slot[]): st
         const [attempt] = entry.test.results;
         const start = Date.parse(attempt.startTime);
         const end = start + attempt.duration;
+        if (!(attempt.duration > 0)) problems.push(`${key} lasted ${attempt.duration} ms`);
+        if (start < runStart - TOLERANCE_MS || end > runEnd + TOLERANCE_MS) {
+            problems.push(`${key} ran outside the run's own window`);
+        }
         if (previous && !(start > previous.start && start >= previous.end - TOLERANCE_MS)) {
             problems.push(`${key} started before ${previous.key} ended`);
         }
@@ -430,17 +475,17 @@ function annotationsOf(slot: Slot, status: string): string[] {
     if (slot.group === "protected") {
         switch (rule.check) {
             case "heartbeats":
-                return ["heartbeats"];
+                return [RUN_ANNOTATION, "heartbeats"];
             case "inpage":
-                return ["gestures", "in-page"];
+                return [RUN_ANNOTATION, "gestures", "in-page"];
             case "engine":
-                return ["engine"];
+                return [RUN_ANNOTATION, "engine"];
             default:
-                return ["stray messages", "gestures", "outcome"];
+                return [RUN_ANNOTATION, "stray messages", "gestures", "outcome"];
         }
     }
-    if (slot.browser === "webkit") return ["skip"];
-    return status === "skipped" ? [EVIDENCE_ANNOTATION, "skip"] : [EVIDENCE_ANNOTATION];
+    if (slot.browser === "webkit") return [RUN_ANNOTATION, "skip"];
+    return status === "skipped" ? [RUN_ANNOTATION, EVIDENCE_ANNOTATION, "skip"] : [RUN_ANNOTATION, EVIDENCE_ANNOTATION];
 }
 
 const json = <T>(test: ReportTest, type: string): T =>
@@ -454,7 +499,7 @@ function protectedRecordProblems(slot: Slot, test: ReportTest): string[] {
         case "inpage":
             return inPageProblems(json<Gesture[]>(test, "gestures"), json<InPageOutcome>(test, "in-page"));
         case "engine": {
-            const problem = engineProblem(slot.browser, json<string>(test, "engine"));
+            const problem = engineProblem(slot.browser, json<EngineCheck>(test, "engine"));
             return problem ? [problem] : [];
         }
         default:
@@ -485,7 +530,7 @@ export function judge(input: Report, cases: readonly CaseRule[], options: JudgeO
     const wanted = slots(cases);
     const unbound = identityProblems(tests, wanted);
     if (unbound.length) return refused(unbound, cases);
-    const untimely = timelineProblems(tests, wanted);
+    const untimely = [...runProblems(report, tests), ...timelineProblems(report.stats, tests, wanted)];
     if (untimely.length)
         return refused(
             untimely.map((problem) => `incoherent report: ${problem}`),
@@ -574,8 +619,8 @@ function judgeCell(
     if (browser === "webkit") {
         if (
             controlAttempt.status !== "skipped" ||
-            !sameJson(types, ["skip"]) ||
-            test.annotations[0].description !== WEBKIT_CONTROL_SKIP
+            !sameJson(types, annotationsOf(slot, controlAttempt.status)) ||
+            test.annotations.at(-1)!.description !== WEBKIT_CONTROL_SKIP
         ) {
             problems.push(`controls|${rule.id}|webkit was not skipped as WebKit controls must be`);
         }
@@ -597,7 +642,7 @@ function judgeCell(
     }
 
     const declared = rule.absence?.[browser];
-    const reason = test.annotations[1].description;
+    const reason = test.annotations.at(-1)!.description;
     if (!declared) return { verdict: "unjustified", detail: "no diagnosis is declared for this case in this browser" };
     if (reason !== absentReason(declared)) {
         return { verdict: "unjustified", detail: `skipped as "${reason}", not for the declared absence` };

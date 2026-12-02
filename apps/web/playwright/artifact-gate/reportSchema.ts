@@ -8,7 +8,7 @@ Please see LICENSE in the repository root for full details.
 import { devices } from "@playwright/test";
 
 import { CONFIG_FILE, DEVICES, FIREFOX_USER_PREFS, SPEC_FILE, TEST_TIMEOUT } from "./gateConfig.ts";
-import { BROWSERS, type Browser, EVIDENCE_ANNOTATION } from "./rules.ts";
+import { BROWSERS, type Browser, EVIDENCE_ANNOTATION, RUN_ANNOTATION } from "./rules.ts";
 
 /**
  * The whole of the report the gate accepts, closed: every object may have only the keys listed here, each of
@@ -178,14 +178,27 @@ const gesture = object(
     {
         selector: string(/^#[a-z0-9-]+$/),
         kind: oneOf("click", "press"),
+        count: integer,
         done: boolean,
         registered: boolean,
     },
     { at: integer },
 );
 
-/** What a bait recorded (`BaitRecord` in `baits.ts`). */
-const baitRecord = object({ at: integer, bait: oneOf("http", "tcp", "stun", "turn", "dns"), detail: string() });
+/** What a bait recorded (`BaitRecord` in `baits.ts`), each thing it heard in a field of its own. */
+const baitRecord = tagged("bait", {
+    http: object({ at: integer, bait: exact("http"), method: string(), host: string(), path: string() }),
+    dns: object({ at: integer, bait: exact("dns"), name: string(), type: integer }),
+    stun: object({ at: integer, bait: exact("stun"), port: integer }),
+    tcp: object({ at: integer, bait: exact("tcp"), detail: string() }),
+    turn: object({ at: integer, bait: exact("turn"), detail: string() }),
+});
+
+/** When a test started and stopped looking (`Observation` in `rules.ts`). */
+const observation = { startAt: integer, endAt: integer };
+
+/** The id of one run, which its report's metadata and every one of its tests carry. */
+const RUN_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 /** A message posted to the app's page or to the artifact's page of its own (`Message` in `rules.ts`). */
 const message = object({ origin: string(), fromTarget: boolean, data: string(), at: integer });
@@ -208,9 +221,16 @@ const signalFields = {
     arrival: oneOf(...ARRIVALS),
 };
 export const EVIDENCE: Schema = tagged("phase", {
-    frame: object({ phase: exact("frame"), fired: exact(true), actions: array(gesture) }, signalFields),
+    frame: object({ phase: exact("frame"), ...observation, fired: exact(true), actions: array(gesture) }, signalFields),
     top: object(
-        { phase: exact("top"), fired: boolean, navigated: boolean, parsed: boolean, actions: array(gesture) },
+        {
+            phase: exact("top"),
+            ...observation,
+            fired: boolean,
+            navigated: boolean,
+            parsed: boolean,
+            actions: array(gesture),
+        },
         { ...signalFields, diagnosis: object({ kind: oneOf(...DIAGNOSIS_KINDS), text: string() }) },
     ),
 });
@@ -219,12 +239,14 @@ const location = object({ file: string(), line: integer, column: integer });
 
 /** Every annotation the spec writes, and only those; which test writes which is in `verdicts.ts`. */
 const annotation = tagged("type", {
+    [RUN_ANNOTATION]: object({ type: exact(RUN_ANNOTATION), description: json(string(RUN_ID)) }),
     "stray messages": object({ type: exact("stray messages"), description: json(array(message)) }),
     "gestures": object({ type: exact("gestures"), description: json(array(gesture)) }),
     "outcome": object({
         type: exact("outcome"),
         description: json(
             object({
+                ...observation,
                 records: array(baitRecord),
                 windows: integer,
                 path: string(),
@@ -247,10 +269,16 @@ const annotation = tagged("type", {
     "in-page": object({
         type: exact("in-page"),
         description: json(
-            object({ frameUrl: string(), targetColor: string(), records: array(baitRecord), windows: integer }),
+            object({
+                ...observation,
+                frameUrl: string(),
+                targetColor: string(),
+                records: array(baitRecord),
+                windows: integer,
+            }),
         ),
     }),
-    "engine": object({ type: exact("engine"), description: json(string()) }),
+    "engine": object({ type: exact("engine"), description: json(object({ detected: string(), at: integer })) }),
     [EVIDENCE_ANNOTATION]: object({ type: exact(EVIDENCE_ANNOTATION), description: json(EVIDENCE) }),
     // `test.skip()` records where it was called.
     "skip": object({ type: exact("skip"), description: string(/./), location }),
@@ -334,7 +362,8 @@ const fileSuite = object({
     suites: array(group),
 });
 
-const metadata = object({ actualWorkers: exact(1) });
+/** The run's id, which every test must record too (see `verdicts.ts`), and its one worker. */
+const metadata = object({ runId: string(RUN_ID), actualWorkers: exact(1) });
 
 /** What each project runs, as `config.projects` has it. */
 const project = (name: Browser): Schema =>
@@ -446,14 +475,15 @@ export function reportSchema(version: string): Schema {
 /**
  * Playwright fields the gate accepts with their type but neither pins nor binds to anything else: they describe
  * the run without bearing on the verdict. Every other field is pinned to one value, or bound by the verdict (see
- * `verdicts.ts`): a test's identity to its spec's `id`, its title and its place in the run, its times to the
- * order of the run, its evidence to its own times, its location to the other tests of the same `test()` call.
+ * `verdicts.ts`): a test's identity to its spec's `id`, its title and its place in the run, its run to the
+ * report's, its times to the order and the window of the run (`stats`), its evidence to its own times, its
+ * location to the other tests of the same `test()` call.
  */
 export const PLAYWRIGHT_FIELDS_UNUSED = [
     "config.configFile, rootDir, globalSetup, argv[0..1], reporter's output file: paths, which only have a form",
     "config.projects[].outputDir, testDir; config.filteredProjects[].outputDir, testDir, snapshotDir, and use.baseURL " +
         "beyond its form: paths and the app's port",
-    "results[].duration: bounded by the start of the next test and by the test's own evidence, otherwise free",
+    "results[].duration: more than zero, and bounded by the start of the next test, the test's own evidence and " +
+        "the end of the run, otherwise free",
     "results[].stdout, stderr, attachments: what the test printed or attached, which the gate does not read",
-    "stats.startTime, duration",
 ] as const;
