@@ -66,53 +66,60 @@ Two consequences of the opaque origin are worth knowing about:
 The agent artifact viewer (behind the `feature_agent_artifacts` lab) shows a self-contained HTML file that an
 agent in a direct message wrote: a chart, a timeline, a small slide deck. It is a third usercontent target,
 expected at `usercontent/artifact/` relative to the root of the app, embedded with `sandbox="allow-scripts"`
-only, so it has an opaque origin and can neither open popups, submit forms nor navigate the app.
+only (the target runs its own script), so it has an opaque origin and can neither open popups, submit forms nor
+navigate the app.
 
-Unlike the PDF viewer, the untrusted content is code, so it never runs in the target's own document. The app
-(`ArtifactViewer.tsx`) decrypts the attachment and sends its text with `{ type: "load", html, theme }`
+Artifacts are **static**: HTML, CSS and SVG, with no script at all. The target can show them with scripts too,
+but only when the app loads it as `usercontent/artifact/?scripts=1`, which it does only with the
+`feature_agent_artifacts_scripts` lab on as well. That mode has known leaks, listed below, and is not for use.
+
+The app (`ArtifactViewer.tsx`) decrypts the attachment and sends its text with `{ type: "load", html, theme }`
 (`src/usercontent/artifact/protocol.ts`); the target answers `ready`, `loaded` and `error` only, over the same
 `MessageChannel` handshake as the PDF viewer. The target then:
 
-- applies its Content-Security-Policy from script, **before** it creates anything else. The policy allows inline
-  scripts and styles and `data:`/`blob:` images, fonts and media, and nothing that leaves the frame:
-  `connect-src`, `form-action`, `base-uri` and `frame-src` are all `'none'`;
-- puts the artifact in a frame of its own, an `iframe` with `sandbox="allow-scripts"` and a `srcdoc`. A `srcdoc`
-  document inherits the policy of the document that creates it, so the target's policy is the artifact's, and the
-  artifact's frame never gets the channel to the app;
+- reads the mode from its address and applies its Content-Security-Policy from script, **before** it creates
+  anything else. The policy allows inline styles and `data:`/`blob:` images, fonts and media, and nothing that
+  leaves the frame: `connect-src`, `form-action`, `base-uri` and `frame-src` are all `'none'`. `script-src` is
+  `'none'` too: the target's own script has already run when the policy goes in. Only the scripts mode has
+  `script-src 'unsafe-inline'` instead;
+- puts the artifact in a frame of its own, an `iframe` with a `srcdoc` and an empty `sandbox` (`allow-scripts` in
+  the scripts mode). A `srcdoc` document inherits the policy of the document that creates it, so the target's
+  policy is the artifact's, and the artifact's frame never gets the channel to the app;
 - puts theme tokens (`--ea-fundo`, `--ea-texto`, `--ea-destaque`, …) for Element's light or dark theme ahead of
-  the artifact's markup, and a guard script ahead of that.
+  the artifact's markup.
 
-The guard exists because the policy does not cover everything. WebRTC reaches a STUN or TURN server whatever
-`connect-src` says, and `frame-src` does not stop a nested `srcdoc` frame, which would come with WebRTC of its
-own. Some engines also resolve, or connect to, a host named by `<link rel="dns-prefetch">` or `"preconnect"`, or
-by a link, before the policy has a say. So the guard removes the `RTC*` constructors; removes any nested frame and
-any `<link>` as soon as it is inserted; strips every link target that is not in the page (`#…`) or a script URL,
-and every `ping`; and refuses `attachShadow`, `setHTMLUnsafe` and `document.write`, which would put markup out of
-its sight. DNS prefetching is turned off before anything else. The target does the same to the markup before the
-frame parses it, and also drops declarative shadow roots and `<meta http-equiv="refresh">`. If the guard fails,
-the frame stops parsing before it reaches the artifact.
+Some engines resolve, or connect to, a host named by `<link rel="dns-prefetch">` or `"preconnect"`, by a link,
+or by a navigation, before the policy has a say. So, scripts or not, DNS prefetching is turned off before
+anything else, and the target takes out of the markup before the frame parses it: nested frames, `<object>`,
+`<embed>`, every `<link>`, `<base>`, `<meta http-equiv="refresh">`, declarative shadow roots, every `ping` and
+every link target that is not in the page (`#…`) or a script URL. Links in an artifact therefore do nothing.
+
+In the scripts mode a guard script also runs in the artifact's frame before the artifact. The policy does not
+cover WebRTC, which reaches a STUN or TURN server whatever `connect-src` says, and `frame-src` does not stop a
+nested `srcdoc` frame, which would come with WebRTC of its own. So the guard removes the `RTC*` constructors,
+does what the target does to the markup as markup is inserted, and refuses `attachShadow`, `setHTMLUnsafe` and
+`document.write`, which would put markup out of its sight. If the guard fails, the frame stops parsing before it
+reaches the artifact.
 
 ### Security gate
 
 `apps/web/playwright/artifact-gate/` shows an attack artifact for each way out through a built app, as production
-serves it, in Chromium, Firefox and WebKit, and checks that no bait hears from it: an HTTP server that records
-every connection, STUN and TURN servers, and a DNS server that is the browser's only resolver. Each attack also
-runs as a control, without the target's protection, to show the bait can see that channel in that browser.
-`run-in-docker.sh` builds the app and runs the gate in the Playwright image. Chromium runs as Chrome itself
-rather than the headless shell, and Firefox with site isolation, as users have them.
+serves it, in Chromium, Firefox and WebKit, and checks that no bait hears from it and no script in it runs: an
+HTTP server that records every connection, STUN and TURN servers, and a DNS server that is the browser's only
+resolver. A script that runs proves it by posting to the app and opening a peer connection. Each attack also
+runs as a control, in a frame with no sandbox and no policy, to show the bait can see that channel in that
+browser. `run-in-docker.sh` builds the app and runs the gate in the Playwright image, without scripts as by
+default; `ARTIFACT_GATE_SCRIPTS=1` runs it as the scripts lab does. Chromium runs as Chrome itself rather than
+the headless shell, and Firefox with site isolation, as users have them.
 
-What the gate leaves open, as of the first run:
+What the scripts mode leaves open (the gate run of 02/12 with `ARTIFACT_GATE_SCRIPTS=1`):
 
 - **Chromium resolves and connects to the host of a navigation the policy then refuses.** `location = …`, a
   refresh inserted by script, or a frame with a `src` inserted by script makes Chrome look up the host and open
   a TCP connection to it before showing "This content is blocked". No request is sent, but the host name itself
-  can carry data to whoever runs its DNS. `location` cannot be overridden from script, so the guard cannot stop
-  this; only the markup's own refreshes and frames are removed.
+  can carry data to whoever runs its DNS. `location` cannot be overridden from script.
 - **WebKit connects to the host of a `<link rel="preconnect">` inserted by script**, as it is inserted and so
-  before the guard removes it. Links in the markup itself are removed before parsing.
+  before the guard removes it.
 - **A looping artifact stalls the app in WebKit, and in Firefox while the target is on the app's own site.**
-  Chrome runs the sandboxed frames in a process of their own; Firefox does too only for a target on another site.
-  Closing the panel then needs the browser's own "stop script".
 
-These are why the lab stays off. Running artifacts without scripts (`sandbox=""` on the artifact's frame) would
-close the first two, which need a script, and the loop.
+All three need a script, which is why artifacts are static.
