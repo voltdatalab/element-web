@@ -112,17 +112,17 @@ export class FirecrackerMachine {
         ) as Promise<WorkerRunState>;
     }
 
-    public cancel(callId: string): Promise<WorkerRunState> {
-        return this.request("cancel", callId, {}, reconcileMs) as Promise<WorkerRunState>;
+    /** Reconciliation calls take the caller's remaining window, never a fresh one of their own. */
+    public cancel(callId: string, timeoutMs: number): Promise<WorkerRunState> {
+        return this.request("cancel", callId, {}, timeoutMs) as Promise<WorkerRunState>;
     }
 
-    public runStatus(callId: string): Promise<WorkerRunState> {
-        return this.request("run_status", callId, {}, reconcileMs) as Promise<WorkerRunState>;
+    public runStatus(callId: string, timeoutMs: number): Promise<WorkerRunState> {
+        return this.request("run_status", callId, {}, timeoutMs) as Promise<WorkerRunState>;
     }
 
-    /** Stops the VM of an uncertain command: SIGTERM, SIGKILL and the cgroup wait fit in 45 s. */
-    public release(callId: string): Promise<{ release?: unknown }> {
-        return this.request("release", callId, {}, 45_000) as Promise<{ release?: unknown }>;
+    public release(callId: string, timeoutMs: number): Promise<{ release?: unknown }> {
+        return this.request("release", callId, {}, timeoutMs) as Promise<{ release?: unknown }>;
     }
 
     public ack(callIds: string[]): Promise<unknown> {

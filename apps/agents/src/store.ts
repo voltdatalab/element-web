@@ -63,6 +63,7 @@ export interface MachineCommand {
     pi_call_id: string;
     state: "reserved" | "completed" | "timed_out" | "not_started" | "uncertain";
     release_state: "pending" | "done" | null;
+    ack_state: "pending" | "done" | null;
     deadline: number;
     result_json: string | null;
     created: number;
@@ -163,7 +164,7 @@ export class AgentStore {
                 call_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, event_id TEXT NOT NULL, pi_call_id TEXT NOT NULL,
                 state TEXT NOT NULL CHECK(state IN ('reserved','completed','timed_out','not_started','uncertain')),
                 release_state TEXT CHECK(release_state IN ('pending','done')), deadline INTEGER NOT NULL,
-                result_json TEXT, created INTEGER NOT NULL
+                result_json TEXT, created INTEGER NOT NULL, ack_state TEXT CHECK(ack_state IN ('pending','done'))
             );
             CREATE TABLE IF NOT EXISTS turn_blocks (
                 agent_id TEXT NOT NULL, event_id TEXT NOT NULL, call_id TEXT NOT NULL, at INTEGER NOT NULL,
@@ -1324,13 +1325,35 @@ export class AgentStore {
             | undefined;
     }
 
-    /** A conclusive result (metadata only): the output itself is never stored. */
+    /**
+     * A conclusive result (metadata only): the output itself is never stored. A command that ran keeps an
+     * acknowledgement pending until the worker confirms it, also across restarts.
+     */
     public commandRecorded(callId: string, state: "completed" | "timed_out" | "not_started", result: object): boolean {
         return (
             this.database
-                .prepare("UPDATE machine_commands SET state=?,result_json=? WHERE call_id=? AND state='reserved'")
-                .run(state, JSON.stringify(result), callId).changes === 1
+                .prepare(
+                    "UPDATE machine_commands SET state=?,result_json=?,ack_state=? WHERE call_id=? AND state='reserved'",
+                )
+                .run(state, JSON.stringify(result), state === "not_started" ? null : "pending", callId).changes === 1
         );
+    }
+
+    public pendingAcks(agentId: string): string[] {
+        return (
+            this.database
+                .prepare(
+                    "SELECT call_id FROM machine_commands WHERE agent_id=? AND ack_state='pending' ORDER BY created LIMIT 256",
+                )
+                .all(agentId) as { call_id: string }[]
+        ).map((row) => row.call_id);
+    }
+
+    public ackDone(callIds: readonly string[]): void {
+        const done = this.database.prepare(
+            "UPDATE machine_commands SET ack_state='done' WHERE call_id=? AND ack_state='pending'",
+        );
+        for (const callId of callIds) done.run(callId);
     }
 
     /**

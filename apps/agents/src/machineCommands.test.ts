@@ -246,6 +246,69 @@ void test("run_command: doubt blocks the turn, keeps the release pending and ret
     assert.deepEqual(calls, ["run", "cancel", "runStatus", "release", "release"]);
 });
 
+void test("run_command: a lost acknowledgement stays pending and is sent again after a restart", async (t) => {
+    const f = storeFixture(t);
+    f.turn("$turn");
+    const { machine, calls } = fakeMachine({ ack: async () => Promise.reject(new Error("machine_operation_failed")) });
+    const result = await new MachineCommands(f.store, f.agent.id, machine, () => true).run("$turn", "p", {
+        command: "true",
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(f.store.command(result.receipt)!.ack_state, "pending");
+    assert.deepEqual(f.store.pendingAcks(f.agent.id), [result.receipt]);
+    // A new process: the recovery sends it again until the worker confirms.
+    const sent: string[][] = [];
+    const restarted = fakeMachine({ ack: async (ids: string[]) => void sent.push(ids) });
+    await new MachineCommands(f.store, f.agent.id, restarted.machine, () => false).recover();
+    assert.deepEqual(sent, [[result.receipt]]);
+    assert.equal(f.store.command(result.receipt)!.ack_state, "done");
+    await new MachineCommands(f.store, f.agent.id, restarted.machine, () => false).recover();
+    assert.equal(sent.length, 1);
+    assert.deepEqual(calls, ["run", "ack"]);
+});
+
+void test("run_command: every reconciliation call shares the command's absolute window", async (t) => {
+    const f = storeFixture(t);
+    f.turn("$turn");
+    let clock = 0;
+    const seen: [string, number, number][] = [];
+    const deadline = 90_000;
+    const step =
+        <T>(name: string, cost: number, answer: () => Promise<T>) =>
+        async (_id: string, timeoutMs: number): Promise<T> => {
+            seen.push([name, timeoutMs, deadline - clock]);
+            clock += cost;
+            return answer();
+        };
+    const { machine, calls } = fakeMachine({
+        run: async () => {
+            clock = deadline - 20_000;
+            throw new Error("machine_operation_failed");
+        },
+        cancel: step("cancel", 4000, async () => ({ state: "uncertain" })),
+        runStatus: step("runStatus", 5000, async () => ({ state: "in_progress" })),
+        release: step("release", 1000, async () => ({ release: "released" })),
+    });
+    const result = await new MachineCommands(
+        f.store,
+        f.agent.id,
+        machine,
+        () => true,
+        () => clock,
+        async (ms) => {
+            clock += ms;
+        },
+    ).run("$turn", "p", { command: "sleep 30" });
+    assert.equal(result.outcome, "execution_uncertain");
+    for (const [name, timeout, left] of seen) assert.ok(timeout > 0 && timeout <= left, `${name} ${timeout} ${left}`);
+    assert.ok(clock <= deadline + 1000, String(clock));
+    // The window ran out before the release: the block and the pending release are persisted for the recovery.
+    assert.ok(!calls.includes("release"));
+    const row = f.store.command(result.receipt)!;
+    assert.deepEqual([row.state, row.release_state], ["uncertain", "pending"]);
+    assert.ok(f.store.turnBlocked(f.agent.id, "$turn"));
+});
+
 void test("run_command: startup reconciles open reservations and settles a turn no longer running", async (t) => {
     const f = storeFixture(t);
     f.turn("$turn");

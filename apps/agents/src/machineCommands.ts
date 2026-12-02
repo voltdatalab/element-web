@@ -8,7 +8,7 @@ Please see LICENSE in the repository root for full details.
 import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { presentStream } from "./commandOutput.ts";
-import type { WorkerRunState } from "./FirecrackerMachine.ts";
+import { reconcileMs, type WorkerRunState } from "./FirecrackerMachine.ts";
 import type { AgentStore, MachineCommand } from "./store.ts";
 
 /** Final answer of a turn that a command left uncertain; it never suggests sending the request again. */
@@ -30,6 +30,9 @@ export function runCommandAgents(env: NodeJS.ProcessEnv = process.env): Readonly
     return new Set(ids);
 }
 
+/** A release stops the VM: SIGTERM, SIGKILL and the cgroup wait fit in 45 s. */
+export const releaseMs = 45_000;
+
 /** The deadline leaves 60 s around the command's own timeout: the first RPC, then 20 s of reconciliation. */
 export const deadlineSlackMs = 60_000;
 export const commandLimit = 4096;
@@ -43,9 +46,9 @@ export interface CommandMachine {
         args: { command: string; timeoutS: number; workdir: string },
         deadline: number,
     ): Promise<WorkerRunState>;
-    cancel(callId: string): Promise<WorkerRunState>;
-    runStatus(callId: string): Promise<WorkerRunState>;
-    release(callId: string): Promise<{ release?: unknown }>;
+    cancel(callId: string, timeoutMs: number): Promise<WorkerRunState>;
+    runStatus(callId: string, timeoutMs: number): Promise<WorkerRunState>;
+    release(callId: string, timeoutMs: number): Promise<{ release?: unknown }>;
     ack(callIds: string[]): Promise<unknown>;
 }
 
@@ -151,27 +154,42 @@ export class MachineCommands {
                     deadline,
                 );
             } catch {
-                return await this.reconcile(row);
+                return await this.reconcile(row, row.deadline);
             }
             const settled = this.settle(row, response);
-            return settled ?? (await this.reconcile(row));
+            return settled ?? (await this.reconcile(row, row.deadline));
         } finally {
             this.active.delete(callId);
         }
     }
 
-    /** At startup and every few minutes: open reservations, then pending releases. */
+    /**
+     * At startup and every few minutes, whether or not the tool is on: open reservations (with their own window once
+     * the command's has passed), pending releases, then acknowledgements the worker has not confirmed.
+     */
     public async recover(): Promise<void> {
         for (const row of this.store.openCommands(this.agentId)) {
             if (this.active.has(row.call_id)) continue;
             this.active.add(row.call_id);
             try {
-                await this.reconcile(row);
+                await this.reconcile(row, Math.max(row.deadline, this.now() + reconcileMs));
             } finally {
                 this.active.delete(row.call_id);
             }
         }
-        for (const row of this.store.pendingReleases(this.agentId)) await this.release(row.call_id);
+        for (const row of this.store.pendingReleases(this.agentId)) await this.release(row.call_id, releaseMs);
+        const acks = this.store.pendingAcks(this.agentId);
+        if (acks.length) await this.acknowledge(acks);
+    }
+
+    /** The worker may let the guest prune these receipts; confirmed only when it answers. */
+    private async acknowledge(callIds: string[]): Promise<void> {
+        try {
+            await this.machine.ack(callIds);
+            this.store.ackDone(callIds);
+        } catch {
+            // Still pending in machine_commands: sent again by the next recovery.
+        }
     }
 
     /** A conclusive worker answer is recorded; anything else returns undefined for reconciliation. */
@@ -190,9 +208,9 @@ export class MachineCommands {
             boot_ms: number(result.boot_ms),
             wait_ms: number(result.wait_ms),
         };
+        // Recorded with its pending acknowledgement: only then may the guest prune its receipt.
         this.store.commandRecorded(row.call_id, result.outcome, meta);
-        // Recorded first: only now may the guest prune its receipt.
-        this.machine.ack([row.call_id]).catch(() => undefined);
+        void this.acknowledge([row.call_id]);
         const unavailable = response.output_unavailable === true || response.output_pruned === true;
         return this.outcome(row.call_id, row.deadline - row.created, {
             outcome: result.outcome,
@@ -202,25 +220,31 @@ export class MachineCommands {
         });
     }
 
-    private async reconcile(row: MachineCommand): Promise<CommandOutcome> {
-        let state = await this.machine.cancel(row.call_id).catch(() => undefined);
+    /**
+     * cancel → run_status → uncertainty, every call bounded by the same absolute `end`. When the window is over, the
+     * block and the pending release are persisted and the answer returns; the release goes on in the recovery.
+     */
+    private async reconcile(row: MachineCommand, end: number): Promise<CommandOutcome> {
+        const left = (): number => end - this.now();
+        let state: WorkerRunState | undefined;
+        if (left() > 0) state = await this.machine.cancel(row.call_id, left()).catch(() => undefined);
         if (state?.state === "not_started") return this.settle(row, state)!;
-        state = await this.machine.runStatus(row.call_id).catch(() => undefined);
-        // Still running in a live worker: wait for its result while the deadline lasts.
-        while (state?.state === "in_progress" && this.now() < row.deadline) {
-            await this.pause(1000);
-            state = await this.machine.runStatus(row.call_id).catch(() => undefined);
+        state = left() > 0 ? await this.machine.runStatus(row.call_id, left()).catch(() => undefined) : undefined;
+        // Still running in a live worker: wait for its result while the window lasts.
+        while (state?.state === "in_progress" && left() > 0) {
+            await this.pause(Math.min(1000, left()));
+            state = left() > 0 ? await this.machine.runStatus(row.call_id, left()).catch(() => undefined) : undefined;
         }
         const settled = this.settle(row, state);
         if (settled) return settled;
         this.store.commandUncertain(row.call_id, blockedTurnAnswer, !this.executing(row.event_id));
-        await this.release(row.call_id);
+        if (left() > 0) await this.release(row.call_id, left());
         return this.outcome(row.call_id, row.deadline - row.created, { outcome: "execution_uncertain" });
     }
 
-    private async release(callId: string): Promise<void> {
+    private async release(callId: string, timeoutMs: number): Promise<void> {
         try {
-            const released = await this.machine.release(callId);
+            const released = await this.machine.release(callId, timeoutMs);
             if (released?.release === "released") this.store.releaseDone(callId);
         } catch {
             // Still pending: retried at the next startup and by the periodic recovery.
