@@ -65,7 +65,7 @@ CGROUP_SECONDS = 5
 OPERATOR_UID = 0
 # Codes the service may see; anything else is the generic failure.
 CODES = {'vm_quarantined', 'vm_maintenance', 'vm_busy', 'machine_retired', 'machine_capacity_exceeded',
-         'request_conflict', 'unauthorized_operator'}
+         'request_conflict', 'unauthorized_operator', 'disk_unverified'}
 MAINTENANCE_OPS = {'maintenance_begin', 'maintenance_snapshot', 'maintenance_journal', 'maintenance_swap',
                    'maintenance_probe', 'maintenance_rollback', 'maintenance_end', 'maintenance_status'}
 _ZERO = bytes(1 << 20)

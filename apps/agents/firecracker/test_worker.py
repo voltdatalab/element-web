@@ -510,6 +510,13 @@ class DiskTests(unittest.TestCase):
         self.assertFalse((self.root / 'journal.ext4').exists())
 
 
+    def test_a_journal_from_an_earlier_round_of_this_branch_is_refused_with_its_own_code(self):
+        (self.root / 'workspace.ext4').write_bytes(b'old')
+        (self.root / 'journal.ext4').write_bytes(b'unrecorded')
+        with self.assertRaisesRegex(ValueError, 'disk_unverified'):
+            self.disks()
+        self.assertIn('disk_unverified', worker.CODES)
+
     def test_a_disk_replaced_after_creation_is_refused(self):
         self.disks()
         journal = self.root / 'journal.ext4'
