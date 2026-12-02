@@ -91,6 +91,11 @@ export class TypingQueue {
 export interface StatusSink {
     /** True only while the DM is exactly the owner and the bot. */
     audience(): Promise<boolean>;
+    /**
+     * True while a reply of the same room (answer, owner notice or control reply) is pending or being encrypted.
+     * Encryption shares the SDK's locks and may start key requests, so the status never encrypts then.
+     */
+    busy(): boolean;
     encrypt(content: Record<string, unknown>): Promise<unknown>;
     /** PUT an encrypted event under a stable transaction ID; resolves to the homeserver's event ID. */
     send(transaction: string, encrypted: unknown): Promise<string | undefined>;
@@ -275,12 +280,20 @@ export class TurnObserver {
     }
 }
 
+/** The reply of the room has priority: the status operation waits and is tried again. */
+class StatusDeferred extends Error {}
+
+/** How often a deferred final text is tried again, and for how long. */
+const settleRetry = 1000;
+const settleAttempts = 600;
+
 /**
  * The DM status of one agent: a single queue for its first message, edits, final texts and startup reconciliation.
  * Nothing here takes part in the turn fences, and no caller waits for it.
  */
 export class StatusBoard {
     private chain: Promise<void> = Promise.resolve();
+    private readonly retries = new Map<string, number>();
     private readonly agentId: string;
     private readonly store: Pick<
         AgentStore,
@@ -313,9 +326,14 @@ export class StatusBoard {
             .digest("hex");
     }
 
-    /** Audience before encrypting and again between encrypting and the PUT, as for the answers. */
+    /**
+     * Audience before encrypting and again between encrypting and the PUT, as for the answers. Nothing is encrypted
+     * while a reply of the room is pending or being encrypted.
+     */
     private async put(eventId: string, content: Record<string, unknown>, seq?: number): Promise<string | undefined> {
+        if (this.sink.busy()) throw new StatusDeferred();
         if (!(await this.sink.audience())) throw new Error("private_audience_changed");
+        if (this.sink.busy()) throw new StatusDeferred();
         const encrypted = await this.sink.encrypt(content);
         if (!(await this.sink.audience())) throw new Error("private_audience_changed");
         return this.sink.send(this.transaction(eventId, seq), encrypted);
@@ -356,8 +374,9 @@ export class StatusBoard {
                     turn.statusEvent = event;
                 } else await this.edit(turn.eventId, turn.statusEvent, text);
                 turn.lastText = text;
-            } catch {
-                turn.failed = true;
+            } catch (error) {
+                // A deferred edit is tried again by the next tick; any other failure stops the status.
+                if (!(error instanceof StatusDeferred)) turn.failed = true;
             }
         });
     }
@@ -367,7 +386,24 @@ export class StatusBoard {
      * that shows a receipt that cannot change any more.
      */
     public settle(eventId: string, turn?: TurnObserver): void {
-        this.enqueue(() => this.settleNow(eventId, turn));
+        this.enqueue(() => this.settleOrDefer(eventId, turn));
+    }
+
+    /** A final text deferred by a pending reply is tried again later, for a bounded time. */
+    private async settleOrDefer(eventId: string, turn?: TurnObserver): Promise<void> {
+        try {
+            await this.settleNow(eventId, turn);
+            this.retries.delete(eventId);
+        } catch (error) {
+            if (!(error instanceof StatusDeferred)) throw error;
+            const attempts = (this.retries.get(eventId) ?? 0) + 1;
+            if (attempts > settleAttempts) {
+                this.retries.delete(eventId);
+                return;
+            }
+            this.retries.set(eventId, attempts);
+            setTimeout(() => this.settle(eventId, turn), settleRetry).unref?.();
+        }
     }
 
     private async settleNow(eventId: string, turn?: TurnObserver): Promise<void> {
@@ -388,7 +424,7 @@ export class StatusBoard {
     public reconcile(): void {
         this.enqueue(async () => {
             for (const row of this.store.workingStatuses(this.agentId))
-                await this.settleNow(row.event_id).catch(() => undefined);
+                await this.settleOrDefer(row.event_id).catch(() => undefined);
         });
     }
 }

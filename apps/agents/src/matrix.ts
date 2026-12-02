@@ -258,6 +258,7 @@ export class AgentManager {
             this.typing.set(agent.id, matrixTyping(bot, agent.room_id!));
             const statuses = new StatusBoard(agent.id, this.store, {
                 audience: async () => !this.closing && (await this.privateAudience(agent, bot)),
+                busy: () => this.store.dmReplyPending(agent.id),
                 encrypt: (content) => bot.crypto.encryptRoomEvent(agent.room_id!, "m.room.message", content),
                 send: async (transaction, encrypted) => {
                     const sent = (await bot.doRequest(

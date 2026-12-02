@@ -1119,6 +1119,18 @@ export class AgentStore {
             .run(agentId, eventId, kind, statusEvent);
     }
 
+    /**
+     * A reply of the DM is pending or being encrypted: a ready answer, an owner notice or a control reply not yet
+     * reserved for its PUT. Each stays at `delivered=0` until after its encryption.
+     */
+    public dmReplyPending(agentId: string): boolean {
+        return !!this.database
+            .prepare(`SELECT 1 WHERE EXISTS (SELECT 1 FROM messages WHERE agent_id=? AND delivered=0 AND answer IS NOT NULL)
+            OR EXISTS (SELECT 1 FROM owner_notices WHERE agent_id=? AND delivered=0)
+            OR EXISTS (SELECT 1 FROM room_controls WHERE agent_id=? AND delivered=0)`)
+            .get(agentId, agentId, agentId);
+    }
+
     public turnStatus(
         agentId: string,
         eventId: string,

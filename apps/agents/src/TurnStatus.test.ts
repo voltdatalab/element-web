@@ -105,6 +105,7 @@ function sink(overrides: Partial<StatusSink> = {}) {
     const value: StatusSink & { sent: typeof sent } = {
         sent,
         audience: async () => true,
+        busy: () => false,
         encrypt: async (content) => content,
         send: async (transaction, encrypted) => {
             sent.push({ transaction, content: encrypted as Record<string, unknown> });
@@ -306,7 +307,11 @@ void test("status: orphaned statuses are settled from the durable receipt; uncer
     for (const text of edits.values()) assert.doesNotMatch(text, /reenvie|envie de novo/iu);
 });
 
-function managerFixture(t: TestContext, statusSend?: () => Promise<unknown>) {
+function managerFixture(
+    t: TestContext,
+    statusSend?: () => Promise<unknown>,
+    encrypt: (content: { msgtype?: string }) => Promise<unknown> = async (content) => content,
+) {
     const dir = mkdtempSync(path.join(tmpdir(), "turn-status-dm-"));
     const store = new AgentStore(path.join(dir, "agents.sqlite"));
     const created = store.create("@owner:test", "key", "Agent", "");
@@ -332,7 +337,7 @@ function managerFixture(t: TestContext, statusSend?: () => Promise<unknown>) {
         stop: () => {},
         getJoinedRoomMembers: async () => [agent.owner, self],
         setTyping: async (_room: string, typing: boolean) => void log.push(`typing:${typing}`),
-        crypto: { encryptRoomEvent: async (_r: string, _t: string, body: unknown) => body },
+        crypto: { encryptRoomEvent: async (_r: string, _t: string, body: { msgtype?: string }) => encrypt(body) },
         doRequest: async (
             _m: string,
             _p: string,
@@ -438,4 +443,62 @@ void test("DM restart: a recorded answer's status says it will be sent, then the
     assert.equal(f.store.turnStatus(f.agent.id, "$turn")?.state, "final");
     assert.equal(f.log.at(-1), "status:Concluído");
     assert.equal(f.faux.state.callCount, 0);
+});
+
+void test("status: nothing is encrypted while a reply of the DM is pending; a deferred final text goes out after it", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
+    const { store, agent } = storeFixture(t);
+    let pending = true;
+    let encryptions = 0;
+    const matrix = sink({
+        busy: () => pending,
+        encrypt: async (content) => {
+            encryptions += 1;
+            return content;
+        },
+    });
+    const board = new StatusBoard(agent.id, store, matrix);
+    store.admit(agent, "$turn", "oi");
+    store.beginExecution("$turn");
+    store.answer("$turn", "resposta");
+    store.statusSent(agent.id, "$turn", "turn", "$status");
+    board.reconcile();
+    await board.idle();
+    const observer = board.begin("$other", "turn");
+    observer.toolStarted("read_file");
+    await board.idle();
+    assert.equal(encryptions, 0);
+    pending = false;
+    t.mock.timers.tick(1000);
+    await board.idle();
+    assert.deepEqual(texts(matrix.sent), [statusTexts.answered]);
+    observer.stop();
+});
+
+void test("DM restart: a key request held by the status never holds the pending answer", async (t) => {
+    // The SDK encrypts under shared locks; a status encryption whose key request hangs keeps them.
+    let locked: Promise<unknown> = Promise.resolve();
+    let release!: () => void;
+    const keys = new Promise<void>((resolve) => {
+        release = resolve;
+    });
+    const f = managerFixture(t, undefined, (content) => {
+        const run = locked.then(async () => {
+            if (content.msgtype === "m.notice") await keys;
+            return content;
+        });
+        locked = run.catch(() => undefined);
+        return run;
+    });
+    f.store.admit(f.agent, "$turn", "pedido");
+    f.store.beginExecution("$turn");
+    f.store.answer("$turn", "resposta pronta");
+    f.store.statusSent(f.agent.id, "$turn", "turn", "$old-status");
+    try {
+        const bot = await f.manager.recover(f.agent);
+        await Promise.race([f.manager.drain(f.agent, bot), new Promise((resolve) => setTimeout(resolve, 500))]);
+        assert.deepEqual(f.log, ["answer:resposta pronta"]);
+    } finally {
+        release();
+    }
 });
