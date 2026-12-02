@@ -26,6 +26,7 @@ Usar Node 22.19 ou superior e as dependências do workspace instaladas. Configur
 | `ELEMENT_AGENTS_STATE_DIR`      | Diretório privado persistente, padrão `./state`.                                           |
 | `ELEMENT_AGENTS_SECRET_BARRIER` | Barreira contra segredo colado no chat; ligada por padrão, `0` só em emergência.           |
 | `ELEMENT_AGENTS_TURN_STATUS`    | Status cifrado da DM no indicador de atividade; desligado por padrão, `1` liga.            |
+| `ELEMENT_AGENTS_MEMORY`         | Memória por conversa na DM; desligada por padrão, `1` liga (só depois da sonda).           |
 | `HOST` / `PORT`                 | Bind do serviço, padrão `127.0.0.1:8787`.                                                  |
 
 ```sh
@@ -389,6 +390,39 @@ A aprovação não pede ao modelo para reconstruir argumentos. A transação reg
 **Fase 2 — plano, não executado.** Antes da parada e de novo com o escritor parado, medir o mesmo gate: contagens e estados SQLite (incluindo comandos, reservas, outboxes e turnRecovery) e tarefas/submissões Pi dos pais, salas **e filhos**. Usar cópia consistente em tmpfs privada incluindo WAL; comparar leituras sem expor conteúdo, remover cópia ao final. Divergência, estado incerto ou histórico de delegação incompatível bloqueiam a troca. Guardar imagem :5 e backup com acesso restrito. Primeiro deploy somente da API, **flag OFF e uma réplica**, preservar volume, porta e ambiente; verificar gate, DM normal e contadores. Reversão a :5 só mediante gate favorável. A ativação com binding é uma decisão posterior e separada do responsável pela instalação. O teste humano deve copiar o ID de um aviso na DM original, aprovar ou recusar, verificar exatamente um resultado ou nenhuma execução, e comparar métricas sem expor texto. Nada disso está autorizado pela Fase 1.
 
 Para reproduzir o contexto de build sem Docker: `python3 apps/agents/scripts/package-api.py <árvore-git> <novo-arquivo.tar>` na raiz; stdout contém o manifesto SHA-256 dos membros. A entrada é um objeto imutável, não o diretório de trabalho ou seu estado privado.
+
+## Memória por conversa (DM)
+
+**Desligada por padrão.** `ELEMENT_AGENTS_MEMORY=1` liga a memória das DMs. Não ligue em produção sem a sonda de laboratório abaixo com os nove casos aprovados. A memória de salas compartilhadas é outra fatia: ela depende do registro da origem do turno (`sender_kind`), e nesta versão as salas não recebem ferramentas nem bloco de memória.
+
+Cada DM tem uma **memória ativa**: notas curtas em `agents.sqlite` (`memory_events`, com a projeção `memory_lines`), no máximo 40 notas de 280 caracteres e 8 KiB renderizados. A cada requisição de geração, o gancho `beforeRequest` da extensão `conversation-memory` acrescenta à mensagem de sistema inicial um bloco `<memoria-dados>` com uma nota por linha em JSON (`id`, versão, autor, data, `segundo_o_agente` quando houver e texto), com `<`, `>` e `&` escapados, mais os marcadores de retirada. O bloco vale só para aquela requisição: nada vai ao arquivo Pi, e nem a factory nem a recuperação de turnos mudam. Uma falha de leitura injeta `<memoria-dados indisponivel="1">` e a geração não pode gravar. O filho de uma delegação nunca recebe a memória.
+
+**Ferramentas do agente na DM:** `remember(note, claim?)` e `correct_memory(id, version, note, claim?)`. `claim` só aceita `decidido`, `verificado` ou `inferido`. O resultado é só `ok m12 v3` ou um código (`memory_stale_generation`, `memory_version_conflict`, `memory_full`, `memory_secret_refused`, `memory_note_invalid`, `memory_line_unknown`, `memory_turn_unknown`, `memory_audience_changed`), sem o texto. Antes de gravar, o serviço confere a DM privada no homeserver; depois, numa transação: o turno ainda em execução naquele arquivo Pi, a chamada já registrada (devolve o mesmo recibo), a leitura feita pela requisição que produziu a chamada e não anterior a uma retirada ou correção de fora do turno, a versão vista (`correct_memory`), a barreira de segredo e os limites. O agente não retira notas.
+
+**Comandos do dono na DM** (depois da barreira de segredo):
+
+| Comando                                     | Efeito                                                                |
+| ------------------------------------------- | --------------------------------------------------------------------- |
+| `!clawdia memoria`                          | Lista as notas ativas, com ID e versão.                               |
+| `!clawdia memoria lembrar <texto>`          | Grava uma nota do dono.                                               |
+| `!clawdia memoria corrigir <id> <texto>`    | Grava uma nova versão da nota.                                        |
+| `!clawdia memoria esquecer <id>`            | Retira a nota da memória ativa e expurga o texto de todas as versões. |
+| `!clawdia memoria <link da sala>` (e afins) | Resposta fixa: memória de salas ainda indisponível.                   |
+
+Cada comando é aplicado uma vez por evento, com a resposta fixa gravada na mesma transação em `room_controls` (sem o texto da nota). O lote de sync, e com ele o cursor, espera esse commit: uma queda antes dele reapresenta o evento, e uma reapresentação depois dele não muda nada. A listagem nunca é gravada: a fila guarda só «Listagem de memória.», e o texto real é montado na hora de cifrar, depois da checagem da DM privada; a entrega só é reservada se a memória continua na revisão listada, então uma retirada durante a cifragem descarta a listagem antiga.
+
+**O que esquecer significa.** A nota sai da memória ativa nas gerações que lerem a memória depois da retirada, e o texto é expurgado (`NULL`) da projeção e de todas as versões em `memory_events`; a listagem e os recibos são texto fixo. **O histórico da conversa não é apagado:** a mensagem que pediu a nota (`messages.body`), os argumentos de `remember`/`correct_memory` no arquivo Pi, respostas que a repetiram, resumos de compactação e encargos de delegação (`child_work`) continuam lá, e a recuperação de turnos continua lendo esses registros. O expurgo é lógico: páginas livres, WAL e backups podem manter bytes antigos. Um turno posterior pode ler o histórico e gravar a nota de novo; o marcador de retirada diz ao modelo que o conteúdo antigo não vale.
+
+**Voltar ao binário anterior (`:7`).** A migração só acrescenta tabelas. O `:7` ignora `memory_events` e `memory_lines` e, para os comandos de memória da fila, só entrega a resposta fixa já gravada (a listagem pendente sai como «Listagem de memória.»).
+
+**Sonda de laboratório (não roda na suíte).** Gasta tokens da assinatura e exige o proxy de laboratório logado. Pelo caminho real do serviço (`PiConversation`, Anthropic em modo proxy, streaming), em `claude-opus-5-5` e `claude-sonnet-5-5`, ela roda os nove casos do desenho em duas conversas separadas: adição das ferramentas numa DM com ferramentas de máquina, `remember` e `correct_memory` reais, continuidade, bloco perto de 8 KiB, remoção das ferramentas, compactação manual real, esquecer (bloco, marcador, tabelas, gravação de geração anterior recusada) e cache (leitura no segundo despacho, criação depois da retirada, leitura em seguida, e só o bloco mudando no prefixo). Cada requisição precisa de HTTP 200, `message_stop`, `stop_reason` `end_turn` ou `tool_use`, nenhum evento de erro, nenhum 400 «extra usage» e nomes de ferramenta restaurados. Num container da imagem candidata, na rede do proxy de laboratório, com a chave do proxy no ambiente:
+
+```sh
+MEMORY_PROBE=1 PI_PROVIDER=anthropic PI_ANTHROPIC_AUTH=proxy ANTHROPIC_PROXY_URL=http://anthropic-proxy:8788 \
+    ANTHROPIC_PROXY_KEY="$ANTHROPIC_PROXY_KEY" node apps/agents/src/memoryProbe.ts /tmp/memory-probe.json
+```
+
+A saída é `memory_probe ok=true …` e status 0 quando tudo passa. O relatório (`0600`) tem só casos, modelos, status, fim de stream, booleanos e tokens de cache, sem prompts, respostas, notas ou chaves. O estado da sonda fica num diretório temporário próprio, apagado no fim. O autoteste offline (`node --test src/memoryProbe.test.ts`) roda a mesma sonda contra um proxy falso.
 
 ## Laboratório sintético de memória
 
