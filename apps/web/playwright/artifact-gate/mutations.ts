@@ -5,7 +5,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 Please see LICENSE in the repository root for full details.
 */
 
-import type { ExpectedCase } from "./verdicts.ts";
+import type { CaseRule as ExpectedCase } from "./rules.ts";
 
 /**
  * Mutations of a real gate report, for `mutations.test.ts`: every way of breaking its format that can be

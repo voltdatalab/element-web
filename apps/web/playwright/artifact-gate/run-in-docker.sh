@@ -14,10 +14,10 @@ root="$(cd "$(dirname "$0")/../../../.." && pwd)"
 output="${ARTIFACT_GATE_OUTPUT:-$(mktemp -d)}"
 version="$(node -p "require('$root/node_modules/@playwright/test/package.json').version")"
 
-# The verdict's and the signals' own tests first, the verdict's against every mutation of a real report too: a
+# The verdict's and the rules' own tests first, the verdict's against every mutation of a real report too: a
 # summary that cannot be trusted makes the run pointless.
 gate="$root/apps/web/playwright/artifact-gate"
-node --test "$gate/verdicts.test.ts" "$gate/mutations.test.ts" "$gate/signals.test.ts"
+node --test "$gate/verdicts.test.ts" "$gate/mutations.test.ts" "$gate/rules.test.ts"
 
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
     (cd "$root/apps/web" && pnpm build)

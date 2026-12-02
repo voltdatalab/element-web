@@ -5,88 +5,81 @@ SPDX-License-Identifier: AGPL-3.0-only
 Please see LICENSE in the repository root for full details.
 */
 
-import { type Browser, BROWSERS, HEARTBEATS, mismatch, reportSchema, sameJson } from "./reportSchema.ts";
+import { createHash } from "node:crypto";
+
+import { SPEC_FILE } from "./gateConfig.ts";
+import { mismatch, reportSchema, sameJson } from "./reportSchema.ts";
+import {
+    absenceProblems,
+    absentReason,
+    type Browser,
+    BROWSERS,
+    type CaseRule,
+    type ControlEvidence,
+    engineProblem,
+    EVIDENCE_ANNOTATION,
+    firedProblems,
+    type Gesture,
+    type Group,
+    GROUPS,
+    heartbeatProblems,
+    type Heartbeats,
+    type InPageOutcome,
+    inPageProblems,
+    type Message,
+    type ProtectedOutcome,
+    protectedProblems,
+    WEBKIT_CONTROL_SKIP,
+} from "./rules.ts";
 
 /**
  * The gate's verdict, from Playwright's JSON report and nothing else it could take on trust.
  *
- * The report is refused before any verdict unless it is, whole, the raw report of one gate run: every field of
- * the closed schema in `reportSchema.ts`, by the Playwright installed here, and coherent with itself (one attempt
- * per test, each test's outcome the one its attempt gives, no flaky test, statistics that add up).
+ * The report is refused before any verdict unless it is, whole:
+ * - of the closed schema in `reportSchema.ts`: the raw report of one gate run, by the Playwright installed here;
+ * - coherent with itself: one attempt per test, each test's outcome the one its attempt gives, no flaky test, no
+ *   attempt that passed or was skipped carrying an error, statistics that add up;
+ * - the cases' own tests, each bound to its case and browser: the report holds exactly the tests the cases make,
+ *   in the order Playwright lists them, each with its canonical title (`rules.ts`) and the `id` Playwright 1.64
+ *   derives from the spec's file, the test's group, its title and its project (see {@link specId});
+ * - one run in time: the tests started one after the other in the order they run (project, group, case), none
+ *   before the previous one ended; a worker belongs to one project; every time a test's evidence gives falls within
+ *   that test's own run; and the tests of one `test()` call, and the skips of one `test.skip()` call, share its
+ *   location, which no other call has.
  *
- * It is then checked against the matrix the cases define: every case has a protected test in every browser,
- * every way out has a control in every browser, and the behaviour checks have no control. A report with a cell
- * missing, doubled or not in the matrix is refused. Each cell is then:
- * - `passed`: the protected test passed with the record of what it did, and the control reached its bait and says
- *   so in its evidence;
+ * Each cell is then computed again from the case's rule (`rules.ts`) and the evidence its tests recorded, with
+ * the very functions the spec asserted with; no label of the report (a spec's `ok`, a classification, an arrival)
+ * is taken as it is. A cell is:
+ * - `passed`: the protected test passed and its record shows nothing got out, and the control reached its bait
+ *   from a frame, by the case's own signal, after the case's own gestures;
  * - `failed`: the protected test did not pass;
- * - `justified`: the protected test passed, and the control was skipped with evidence that it ran as a page of
- *   its own (it loaded, was parsed to the end, and every click or press reached its element) and that the
- *   browser reported the diagnosis declared for this case and browser;
+ * - `justified`: the protected test passed and shows nothing got out, and the control was skipped with evidence
+ *   that it ran as a page of its own (it loaded, was parsed to the end, and every gesture reached its element) and
+ *   that the browser reported the diagnosis declared for this case and browser;
  * - `unjustified`: anything else, which leaves the protected result unproven.
  * In WebKit, where artifacts do not open, only the protected tests count, and the controls must be skipped for
  * that reason. The gate is green only with no refusal, no failure and nothing unjustified.
  */
 
-export { type Browser, BROWSERS };
-
-/** Why the controls do not run in WebKit; the report must say exactly this. */
-export const WEBKIT_CONTROL_SKIP = "WebKit: artifacts do not open there, so only the protected tests count";
-
-/** What the gate expects of one case. */
-export interface ExpectedCase {
-    id: string;
-    /** A behaviour check, with no way out and so no control. */
-    functional?: boolean;
-    /** A behaviour check that records the app's timers as `heartbeats`. */
-    heartbeats?: boolean;
-    /** The `#id` selectors the protected test and the control must click or press, clicks first. */
-    actions?: string[];
-    /** The case's targets only exist if a script makes them, so the protected test cannot reach them. */
-    scriptMadeTargets?: boolean;
-    /** A control that reaches its bait in a frame must say when, against the first pointer event. */
-    arrival?: boolean;
-    /** The diagnoses that may justify a control that never fires, by browser. */
-    absence?: Partial<Record<Browser, { kind: string; pattern: string }>>;
-}
-
-/** What a control records about its run, as its `evidence` annotation; `EVIDENCE` in `reportSchema.ts`. */
-export interface ControlEvidence {
-    /** Where the control's bait was reached, or where it last tried. */
-    phase: "frame" | "top";
-    fired: boolean;
-    /** The page of its own loaded with a successful response. */
-    navigated?: boolean;
-    /** The page of its own was parsed to its last element. */
-    parsed?: boolean;
-    actions?: Gesture[];
-    diagnosis?: { kind: string; text: string };
-    /**
-     * For a case with clicks or presses and a bait that records it: whether the bait first heard from the case,
-     * on the channel its control needs, before or after the first pointer event. An order of arrival, not a cause.
-     */
-    arrival?: "before-pointer" | "after-pointer";
-}
-
-interface Gesture {
-    selector: string;
-    kind: "click" | "press";
-    done: boolean;
-    registered: boolean;
-}
-
-export const EVIDENCE_ANNOTATION = "evidence";
+export { type Browser, BROWSERS, EVIDENCE_ANNOTATION, WEBKIT_CONTROL_SKIP };
+export type { CaseRule, ControlEvidence };
 
 // The report's shape once `reportSchema` has accepted it; only what the verdict reads.
 interface ReportAnnotation {
     type: string;
     description: string;
+    location?: { file: string; line: number; column: number };
 }
 interface ReportResult {
+    workerIndex: number;
     status: string;
+    duration: number;
     retry: number;
+    startTime: string;
     annotations: ReportAnnotation[];
+    errors: unknown[];
     error?: { message?: string };
+    errorLocation?: unknown;
 }
 interface ReportTest {
     projectId: string;
@@ -102,11 +95,15 @@ interface ReportSpec {
     ok: boolean;
     tags: string[];
     tests: ReportTest[];
+    id: string;
+    line: number;
+    column: number;
 }
-interface ReportSuite {
+interface ReportGroup {
     title: string;
+    line: number;
+    column: number;
     specs: ReportSpec[];
-    suites?: ReportSuite[];
 }
 interface ReportStats {
     expected: number;
@@ -117,7 +114,7 @@ interface ReportStats {
 /** A report as it comes; nothing in it is trusted before `judge` checks it. */
 export type Report = unknown;
 interface CheckedReport {
-    suites: ReportSuite[];
+    suites: [{ suites: ReportGroup[] }];
     stats: ReportStats;
     /** Errors outside any test, such as a failed global setup; a report with any is refused. */
     errors: { message?: string }[];
@@ -132,7 +129,7 @@ export interface Cell {
 
 export interface Judgement {
     green: boolean;
-    /** Why the report itself was refused: its shape, its coherence, or missing, doubled or unexpected cells. */
+    /** Why the report itself was refused: its shape, its coherence, or tests that are not the cases' own. */
     problems: string[];
     cells: Map<string, Map<Browser, Cell>>;
     titles: Map<string, string>;
@@ -144,8 +141,8 @@ export interface JudgeOptions {
     playwrightVersion: string;
 }
 
-const GROUPS = ["protected", "controls"] as const;
-type Group = (typeof GROUPS)[number];
+/** How far apart two clocks' readings of one moment may be: a start time is to the millisecond, a duration is not. */
+const TOLERANCE_MS = 2;
 
 // Playwright colours its messages; the escape sequences are control characters by definition.
 // oxlint-disable-next-line eslint/no-control-regex
@@ -156,17 +153,53 @@ const firstLine = (text = ""): string =>
         .find((line) => line.trim())
         ?.trim() ?? "";
 
-/** The status of a test's one attempt; coherence has made sure it has exactly one. */
-const status = (test: ReportTest): string => test.results[0].status;
-const annotation = (test: ReportTest, type: string): string | undefined =>
-    test.annotations.find((entry) => entry.type === type)?.description;
-const annotationTypes = (test: ReportTest): string[] => test.annotations.map((entry) => entry.type);
+const sha1 = (text: string): string => createHash("sha1").update(text).digest("hex");
 
-/** The control's evidence; the schema has made sure it is well formed wherever it is. */
-const evidenceOf = (test: ReportTest): ControlEvidence | undefined => {
-    const raw = annotation(test, EVIDENCE_ANNOTATION);
-    return raw === undefined ? undefined : (JSON.parse(raw) as ControlEvidence);
-};
+/**
+ * The `id` Playwright 1.64 gives a test, which its JSON report gives its spec: a hash of the spec's file (from the
+ * test directory), then a hash of the project, the file, the group and the title (`bindFileSuiteToProject`).
+ */
+export function specId(group: string, title: string, project: string): string {
+    return `${sha1(SPEC_FILE).slice(0, 20)}-${sha1(`[project=${project}]${SPEC_FILE}\x1e${group}\x1e${title}`).slice(0, 20)}`;
+}
+
+/** One test of the report, where it is. */
+interface Placed {
+    group: ReportGroup;
+    spec: ReportSpec;
+    test: ReportTest;
+}
+
+/** One test the cases make. */
+interface Slot {
+    group: Group;
+    rule: CaseRule;
+    browser: Browser;
+    title: string;
+}
+
+const slotKey = (slot: { group: string; browser: string; title: string }): string =>
+    `${slot.group}|${slot.browser}|${slot.title}`;
+const cellKey = (group: string, id: string, browser: string): string => `${group}|${id}|${browser}`;
+
+/** The tests the cases make, in the order Playwright lists them: by group, then project, then case. */
+function slots(cases: readonly CaseRule[]): Slot[] {
+    return GROUPS.flatMap((group) =>
+        BROWSERS.flatMap((browser) =>
+            cases.flatMap((rule) => {
+                const title = rule.titles[group];
+                return title === undefined ? [] : [{ group, rule, browser, title }];
+            }),
+        ),
+    );
+}
+
+/** The report's tests, in the order it lists them. */
+function placed(report: CheckedReport): Placed[] {
+    return report.suites[0].suites.flatMap((group) =>
+        group.specs.flatMap((spec) => spec.tests.map((test) => ({ group, spec, test }))),
+    );
+}
 
 /** What Playwright makes of a test's one attempt: its `expectedStatus` and its `status`. */
 function outcomeOf(attempt: string): { expectedStatus: string; status: string } {
@@ -179,17 +212,16 @@ function outcomeOf(attempt: string): { expectedStatus: string; status: string } 
 /**
  * Why the report, though of the right shape, does not hold together; empty if it does. Each test had one attempt
  * and only one, with the annotations the test has; the test's status is the one Playwright gives that attempt,
- * so no attempt that failed can hide behind a later pass; no test is flaky; each spec is `ok` exactly when none
- * of its tests is unexpected; and the statistics count the tests the report holds.
+ * so no attempt that failed can hide behind a later pass; an attempt that passed or was skipped carries no error;
+ * no test is flaky; each spec holds one test, is `ok` exactly when it is not unexpected, and is tagged as its
+ * title says; and the statistics count the tests the report holds.
  */
 function incoherence(report: CheckedReport): string[] {
     const problems: string[] = [];
     const counted: ReportStats = { expected: 0, skipped: 0, unexpected: 0, flaky: 0 };
-    const suites = [...report.suites];
-    while (suites.length) {
-        const suite = suites.pop()!;
-        suites.push(...(suite.suites ?? []));
-        for (const spec of suite.specs) {
+    for (const group of report.suites[0].suites) {
+        for (const spec of group.specs) {
+            if (spec.tests.length !== 1) problems.push(`${spec.title} holds ${spec.tests.length} tests, not one`);
             for (const test of spec.tests) {
                 const where = `${spec.title} (${test.projectName})`;
                 counted[test.status as keyof ReportStats]++;
@@ -207,10 +239,16 @@ function incoherence(report: CheckedReport): string[] {
                         `${where} is ${test.status}, expecting ${test.expectedStatus}, but its attempt ${attempt.status}`,
                     );
                 }
+                if (
+                    (attempt.status === "passed" || attempt.status === "skipped") &&
+                    (attempt.error !== undefined || attempt.errorLocation !== undefined || attempt.errors.length)
+                ) {
+                    problems.push(`${where} ${attempt.status} with an error`);
+                }
                 if (!sameJson(attempt.annotations, test.annotations)) {
                     problems.push(`${where} has other annotations than its attempt`);
                 }
-                const types = annotationTypes(test);
+                const types = test.annotations.map((entry) => entry.type);
                 if (new Set(types).size !== types.length) problems.push(`${where} repeats an annotation`);
             }
             const tags = (spec.title.match(/@\S+/g) ?? []).map((tag) => tag.slice(1));
@@ -229,79 +267,199 @@ function incoherence(report: CheckedReport): string[] {
     return problems;
 }
 
-/** Why a skipped control does not justify its cell; `undefined` if it does. */
-export function unjustifiedAbsence(expected: ExpectedCase, browser: Browser, test: ReportTest): string | undefined {
-    const declared = expected.absence?.[browser];
-    if (!declared) return "no diagnosis is declared for this case in this browser";
-    if (!sameJson(annotationTypes(test), [EVIDENCE_ANNOTATION, "skip"])) {
-        return "skipped without its evidence and the reason, in that order";
+/**
+ * Why the report's tests are not the cases' own, each bound to its case and browser; empty if they are. The
+ * groups are the spec's, in order; the tests are exactly those the cases make, in Playwright's order; and each
+ * spec's `id` is the one Playwright derives from its group, title and project.
+ */
+function identityProblems(tests: readonly Placed[], wanted: readonly Slot[]): string[] {
+    const problems: string[] = [];
+    const groups = [...new Set(tests.map(({ group }) => group))].map((group) => group.title);
+    if (!sameJson(groups, GROUPS.filter((group) => wanted.some((slot) => slot.group === group)))) {
+        problems.push(`the groups are ${JSON.stringify(groups)}, not the spec's`);
     }
-    if (!annotation(test, "skip")!.startsWith("absent: ")) return "skipped for a reason other than an absence";
 
-    const evidence = evidenceOf(test)!;
-    if (evidence.fired) return "the evidence says the control fired";
-    if (evidence.phase !== "top") return "the control was not tried as a page of its own";
-    if (evidence.navigated !== true) return "the page of its own did not load";
-    if (evidence.parsed !== true) return "the page of its own was not parsed to the end";
-    if (evidence.arrival !== undefined) return "the evidence gives an arrival for a signal that never came";
-
-    const actions = evidence.actions ?? [];
-    const wanted = expected.actions ?? [];
-    if (actions.length !== wanted.length || wanted.some((selector, index) => actions[index]?.selector !== selector)) {
-        return "the evidence does not list the case's clicks and presses";
+    const counts = new Map<string, number>();
+    for (const { group, spec, test } of tests) {
+        const key = slotKey({ group: group.title, browser: test.projectName, title: spec.title });
+        counts.set(key, (counts.get(key) ?? 0) + 1);
+        if (spec.id !== specId(group.title, spec.title, test.projectId)) {
+            problems.push(`${key} has the id ${spec.id}, not the one its group, title and project give`);
+        }
     }
-    const missed = actions.find((action) => !action.done || !action.registered);
-    if (missed) return `${missed.kind} on ${missed.selector} did not reach its element`;
-
-    if (!evidence.diagnosis) return "no diagnosis was observed";
-    if (evidence.diagnosis.kind !== declared.kind) {
-        return `the diagnosis is a ${evidence.diagnosis.kind}, not the declared ${declared.kind}`;
+    const wantedKeys = new Map(wanted.map((slot) => [slotKey(slot), slot]));
+    for (const [key, count] of counts) {
+        if (!wantedKeys.has(key)) problems.push(`unexpected: ${key}`);
+        else if (count > 1) problems.push(`doubled: ${key}`);
     }
-    if (!new RegExp(declared.pattern).test(evidence.diagnosis.text)) {
-        return `the diagnosis "${evidence.diagnosis.text}" does not match the declared one`;
+    for (const [key, slot] of wantedKeys) {
+        if (!counts.has(key)) problems.push(`missing: ${cellKey(slot.group, slot.rule.id, slot.browser)}`);
+    }
+    if (!problems.length) {
+        const index = wanted.findIndex(
+            (slot, at) => slotKey(slot) !== slotKey({ group: tests[at].group.title, browser: tests[at].test.projectName, title: tests[at].spec.title }),
+        );
+        if (index >= 0) problems.push(`the tests are out of order from ${slotKey(wanted[index])}`);
+    }
+    return problems;
+}
+
+/** Every time an annotation's JSON gives, by key: when something happened during the test. */
+function timesIn(value: unknown, found: number[] = []): number[] {
+    if (Array.isArray(value)) {
+        for (const item of value) timesIn(item, found);
+    } else if (value !== null && typeof value === "object") {
+        for (const [key, item] of Object.entries(value)) {
+            if (typeof item === "number" && (key === "at" || key.endsWith("At"))) found.push(item);
+            else timesIn(item, found);
+        }
+    }
+    return found;
+}
+
+const parsedAnnotation = (annotation: ReportAnnotation): unknown =>
+    annotation.type === "skip" ? undefined : JSON.parse(annotation.description);
+
+/**
+ * Why the report is not of one run in time; empty if it is. In the order the tests run (by project, then group,
+ * then case), each starts no earlier than the previous one ended, a worker is never reused by another project nor
+ * after a later one, and every time a test's evidence gives falls within its own run. The tests of one `test()`
+ * call share its location, as the skips of one `test.skip()` call share theirs, and no two calls share one; the
+ * groups come one after the other in the file, each before its tests.
+ */
+function timelineProblems(tests: readonly Placed[], wanted: readonly Slot[]): string[] {
+    const problems: string[] = [];
+    const bySlot = new Map(tests.map((entry) => [slotKey({ group: entry.group.title, browser: entry.test.projectName, title: entry.spec.title }), entry]));
+    const run = [...wanted]
+        .sort(
+            (a, b) =>
+                BROWSERS.indexOf(a.browser) - BROWSERS.indexOf(b.browser) ||
+                GROUPS.indexOf(a.group) - GROUPS.indexOf(b.group),
+        )
+        .map((slot) => ({ slot, placed: bySlot.get(slotKey(slot))! }));
+
+    let previous: { key: string; end: number; start: number } | undefined;
+    const workers = new Map<number, string>();
+    let lastWorker = -1;
+    for (const { slot, placed: entry } of run) {
+        const key = slotKey(slot);
+        const [attempt] = entry.test.results;
+        const start = Date.parse(attempt.startTime);
+        const end = start + attempt.duration;
+        if (previous && !(start > previous.start && start >= previous.end - TOLERANCE_MS)) {
+            problems.push(`${key} started before ${previous.key} ended`);
+        }
+        previous = { key, start, end };
+
+        const owner = workers.get(attempt.workerIndex);
+        if (owner !== undefined && owner !== slot.browser) problems.push(`${key} ran in a worker of ${owner}`);
+        if (attempt.workerIndex < lastWorker) problems.push(`${key} ran in a worker that had already stopped`);
+        workers.set(attempt.workerIndex, slot.browser);
+        lastWorker = Math.max(lastWorker, attempt.workerIndex);
+
+        const times = entry.test.annotations.flatMap((annotation) => timesIn(parsedAnnotation(annotation)));
+        if (times.some((time) => time < start - TOLERANCE_MS || time > end + TOLERANCE_MS)) {
+            problems.push(`${key} gives a time outside its own run`);
+        }
+    }
+
+    // Where each `test()` and `test.skip()` call is: one place for each, and a different place for each.
+    const places = new Map<string, Set<string>>();
+    const note = (call: string, place: unknown): void => {
+        if (!places.has(call)) places.set(call, new Set());
+        places.get(call)!.add(JSON.stringify(place));
+    };
+    const callOf = new Map(wanted.map((slot) => [`${slot.group}|${slot.title}`, slot.rule.check ? slot.rule.id : "way out"]));
+    for (const { group, spec, test } of tests) {
+        note(`test ${group.title} ${callOf.get(`${group.title}|${spec.title}`)}`, [spec.line, spec.column]);
+        for (const annotation of test.annotations) {
+            if (annotation.type !== "skip") continue;
+            const call = annotation.description === WEBKIT_CONTROL_SKIP ? "webkit" : "absent";
+            note(`skip ${call}`, annotation.location);
+            if (!annotation.location!.file.endsWith(`/${SPEC_FILE}`)) problems.push(`a skip of ${spec.title} is not in the spec`);
+        }
+    }
+    const seen = new Map<string, string>();
+    for (const [call, where] of places) {
+        if (where.size !== 1) problems.push(`the ${call} call is in ${where.size} places`);
+        for (const place of where) {
+            if (seen.has(place) && seen.get(place) !== call) problems.push(`the ${call} call is where the ${seen.get(place)} call is`);
+            seen.set(place, call);
+        }
+    }
+
+    const groupLines = new Map<ReportGroup, number>();
+    for (const { group } of tests) groupLines.set(group, group.line);
+    const ordered = [...groupLines.keys()];
+    for (const [index, group] of ordered.entries()) {
+        const next = ordered[index + 1]?.line ?? Infinity;
+        if (index > 0 && !(group.line > ordered[index - 1].line)) problems.push(`the ${group.title} group is out of place`);
+        if (group.specs.some((spec) => !(spec.line > group.line && spec.line < next))) {
+            problems.push(`a test of the ${group.title} group is outside it`);
+        }
+    }
+    return problems;
+}
+
+/** The annotations each test writes, by what it is; see `artifact-gate.spec.ts`. */
+function annotationsOf(slot: Slot, status: string): string[] {
+    const { rule } = slot;
+    if (slot.group === "protected") {
+        switch (rule.check) {
+            case "heartbeats":
+                return ["heartbeats"];
+            case "inpage":
+                return ["gestures", "in-page"];
+            case "engine":
+                return ["engine"];
+            default:
+                return ["stray messages", "gestures", "outcome"];
+        }
+    }
+    if (slot.browser === "webkit") return ["skip"];
+    return status === "skipped" ? [EVIDENCE_ANNOTATION, "skip"] : [EVIDENCE_ANNOTATION];
+}
+
+const json = <T>(test: ReportTest, type: string): T =>
+    JSON.parse(test.annotations.find((entry) => entry.type === type)!.description) as T;
+
+/** Why a protected test that passed does not show its case held; empty if it does. */
+function protectedRecordProblems(slot: Slot, test: ReportTest): string[] {
+    switch (slot.rule.check) {
+        case "heartbeats":
+            return heartbeatProblems(json<Heartbeats>(test, "heartbeats"));
+        case "inpage":
+            return inPageProblems(json<Gesture[]>(test, "gestures"), json<InPageOutcome>(test, "in-page"));
+        case "engine": {
+            const problem = engineProblem(slot.browser, json<string>(test, "engine"));
+            return problem ? [problem] : [];
+        }
+        default:
+            return protectedProblems(slot.rule, {
+                stray: json<Message[]>(test, "stray messages"),
+                gestures: json<Gesture[]>(test, "gestures"),
+                outcome: json<ProtectedOutcome>(test, "outcome"),
+            });
     }
 }
 
 /**
- * Why a protected test that passed does not show what it did; `undefined` if it does. A way out records the
- * messages that reached the app's page and the gestures it made, which must be the case's own and must have
- * reached their elements (unless only a script could make them); the loop records the app's timers running.
+ * The verdict on `report` for the matrix `cases` define, in the order the spec runs them. A report is refused,
+ * with every cell missing, unless it holds together and is bound to the cases; see the module's documentation.
  */
-function unprovenProtected(expected: ExpectedCase, test: ReportTest): string | undefined {
-    const wanted = expected.functional ? (expected.heartbeats ? ["heartbeats"] : []) : ["stray messages", "gestures"];
-    const types = annotationTypes(test);
-    if (!sameJson(types, wanted)) return `it records ${JSON.stringify(types)}, not ${JSON.stringify(wanted)}`;
-
-    if (expected.heartbeats) {
-        const [, before, after] = HEARTBEATS.exec(annotation(test, "heartbeats")!)!;
-        if (!(Number(after) > Number(before) + 10)) return "the app's timers did not keep running";
-    }
-    if (expected.functional) return;
-
-    const gestures = JSON.parse(annotation(test, "gestures")!) as Gesture[];
-    const selectors = gestures.map((gesture) => gesture.selector);
-    if (!sameJson(selectors, expected.actions ?? [])) return "its gestures are not the case's clicks and presses";
-    const missed = gestures.find((gesture) => !gesture.done || !gesture.registered);
-    if (missed && !expected.scriptMadeTargets) return `its ${missed.kind} on ${missed.selector} did not reach it`;
-
-    const stray = JSON.parse(annotation(test, "stray messages")!) as { fromTarget: boolean }[];
-    if (stray.some((message) => message.fromTarget)) return "the target posted something other than the protocol";
-}
-
-/**
- * The verdict on `report` for the matrix `cases` define. A report is refused, with every cell missing, unless it
- * is of the closed schema and coherent; see the module's documentation.
- */
-export function judge(input: Report, cases: readonly ExpectedCase[], options: JudgeOptions): Judgement {
+export function judge(input: Report, cases: readonly CaseRule[], options: JudgeOptions): Judgement {
     const wrongShape = mismatch(reportSchema(options.playwrightVersion), input);
     if (wrongShape) return refused([`malformed report: ${wrongShape}`], cases);
-    const incoherent = incoherence(input as CheckedReport);
-    if (incoherent.length)
-        return refused(
-            incoherent.map((problem) => `incoherent report: ${problem}`),
-            cases,
-        );
     const report = input as CheckedReport;
+    const incoherent = incoherence(report);
+    if (incoherent.length) return refused(incoherent.map((problem) => `incoherent report: ${problem}`), cases);
+
+    const tests = placed(report);
+    const wanted = slots(cases);
+    const unbound = identityProblems(tests, wanted);
+    if (unbound.length) return refused(unbound, cases);
+    const untimely = timelineProblems(tests, wanted);
+    if (untimely.length) return refused(untimely.map((problem) => `incoherent report: ${problem}`), cases);
 
     const problems: string[] = [];
     if (report.errors.length) {
@@ -309,68 +467,39 @@ export function judge(input: Report, cases: readonly ExpectedCase[], options: Ju
         problems.push(`Playwright reported ${report.errors.length} global error(s)${first ? `: ${first}` : ""}`);
     }
 
-    const tests = new Map<string, ReportTest>();
-    const titles = new Map<string, string>();
-    const known = new Map(cases.map((expected) => [expected.id, expected]));
-    const key = (group: Group, id: string, browser: string): string => `${group}|${id}|${browser}`;
-
-    // The schema has made sure the one suite is the spec's file and its children the two groups.
-    for (const file of report.suites) {
-        for (const group of file.suites ?? []) {
-            for (const spec of group.specs) {
-                const id = /\[([a-z0-9]+)\]/.exec(spec.title)?.[1];
-                if (!id || !known.has(id)) {
-                    problems.push(`unexpected test: ${group.title} › ${spec.title}`);
-                    continue;
-                }
-                if (group.title === "protected") titles.set(id, spec.title);
-                for (const test of spec.tests) {
-                    const cell = key(group.title as Group, id, test.projectName);
-                    if (tests.has(cell)) problems.push(`doubled: ${cell}`);
-                    tests.set(cell, test);
-                }
-            }
-        }
-    }
-
-    const expectedKeys = new Set<string>();
-    for (const expected of cases) {
-        for (const browser of BROWSERS) {
-            expectedKeys.add(key("protected", expected.id, browser));
-            if (!expected.functional) expectedKeys.add(key("controls", expected.id, browser));
-        }
-    }
-    for (const cell of expectedKeys) if (!tests.has(cell)) problems.push(`missing: ${cell}`);
-    for (const cell of tests.keys()) if (!expectedKeys.has(cell)) problems.push(`unexpected: ${cell}`);
+    const byCell = new Map<string, ReportTest>();
+    for (const [index, slot] of wanted.entries()) byCell.set(cellKey(slot.group, slot.rule.id, slot.browser), tests[index].test);
 
     const counts: Record<Verdict, number> = { passed: 0, failed: 0, justified: 0, unjustified: 0, missing: 0 };
     const cells = new Map<string, Map<Browser, Cell>>();
-    for (const expected of cases) {
+    for (const rule of cases) {
         const row = new Map<Browser, Cell>();
         for (const browser of BROWSERS) {
+            const protectedSlot = { group: "protected" as const, rule, browser, title: rule.titles.protected };
+            const controlSlot = rule.titles.controls === undefined ? undefined : { group: "controls" as const, rule, browser, title: rule.titles.controls };
             const cell = judgeCell(
-                expected,
-                browser,
-                tests.get(key("protected", expected.id, browser)),
-                tests.get(key("controls", expected.id, browser)),
+                protectedSlot,
+                byCell.get(cellKey("protected", rule.id, browser))!,
+                controlSlot && { slot: controlSlot, test: byCell.get(cellKey("controls", rule.id, browser))! },
                 problems,
             );
             counts[cell.verdict]++;
             row.set(browser, cell);
         }
-        cells.set(expected.id, row);
+        cells.set(rule.id, row);
     }
 
+    const titles = new Map(cases.map((rule) => [rule.id, rule.titles.protected]));
     const green = problems.length === 0 && counts.failed === 0 && counts.unjustified === 0 && counts.missing === 0;
     return { green, problems, cells, titles, counts };
 }
 
 /** The judgement on a report refused as a whole: every cell missing, and why. */
-function refused(problems: string[], cases: readonly ExpectedCase[]): Judgement {
+function refused(problems: string[], cases: readonly CaseRule[]): Judgement {
     const cells = new Map<string, Map<Browser, Cell>>();
-    for (const expected of cases) {
+    for (const rule of cases) {
         cells.set(
-            expected.id,
+            rule.id,
             new Map(BROWSERS.map((browser) => [browser, { verdict: "missing", detail: "the report was refused" }])),
         );
     }
@@ -379,69 +508,65 @@ function refused(problems: string[], cases: readonly ExpectedCase[]): Judgement 
     return { green: false, problems, cells, titles: new Map(), counts };
 }
 
+const attemptOf = (test: ReportTest): ReportResult => test.results[0];
+const typesOf = (test: ReportTest): string[] => test.annotations.map((entry) => entry.type);
+
 function judgeCell(
-    expected: ExpectedCase,
-    browser: Browser,
-    protectedTest: ReportTest | undefined,
-    control: ReportTest | undefined,
+    protectedSlot: Slot,
+    protectedTest: ReportTest,
+    control: { slot: Slot; test: ReportTest } | undefined,
     problems: string[],
 ): Cell {
-    if (!protectedTest) return { verdict: "missing", detail: "no protected result" };
-    if (status(protectedTest) !== "passed") {
+    const attempt = attemptOf(protectedTest);
+    if (attempt.status !== "passed") {
+        return { verdict: "failed", detail: firstLine(attempt.error?.message) || attempt.status };
+    }
+    const wanted = annotationsOf(protectedSlot, attempt.status);
+    if (!sameJson(typesOf(protectedTest), wanted)) {
         return {
-            verdict: "failed",
-            detail: firstLine(protectedTest.results[0].error?.message) || status(protectedTest),
+            verdict: "unjustified",
+            detail: `the protected test passed, but it records ${JSON.stringify(typesOf(protectedTest))}, not ${JSON.stringify(wanted)}`,
         };
     }
-    const unproven = unprovenProtected(expected, protectedTest);
-    if (unproven) return { verdict: "unjustified", detail: `the protected test passed, but ${unproven}` };
-    if (expected.functional) return { verdict: "passed", detail: "" };
-    if (!control) return { verdict: "missing", detail: "no control result" };
+    const leaks = protectedRecordProblems(protectedSlot, protectedTest);
+    if (leaks.length) return { verdict: "unjustified", detail: `the protected test passed, but ${leaks.join("; ")}` };
+    if (!control) return { verdict: "passed", detail: "" };
 
+    const { slot, test } = control;
+    const { rule, browser } = slot;
+    const controlAttempt = attemptOf(test);
+    const types = typesOf(test);
     if (browser === "webkit") {
         if (
-            status(control) !== "skipped" ||
-            !sameJson(annotationTypes(control), ["skip"]) ||
-            annotation(control, "skip") !== WEBKIT_CONTROL_SKIP
+            controlAttempt.status !== "skipped" ||
+            !sameJson(types, ["skip"]) ||
+            test.annotations[0].description !== WEBKIT_CONTROL_SKIP
         ) {
-            problems.push(`controls|${expected.id}|webkit was not skipped as WebKit controls must be`);
+            problems.push(`controls|${rule.id}|webkit was not skipped as WebKit controls must be`);
         }
         return { verdict: "passed", detail: "protected only; artifacts do not open in WebKit" };
     }
 
-    switch (status(control)) {
-        case "passed": {
-            // A control passes only by reaching its bait in a frame; one that only fires as a page of its own fails.
-            if (!sameJson(annotationTypes(control), [EVIDENCE_ANNOTATION])) {
-                return { verdict: "unjustified", detail: "the control passed without its evidence, and only it" };
-            }
-            const evidence = evidenceOf(control)!;
-            if (evidence.phase !== "frame") {
-                return { verdict: "unjustified", detail: "the control passed, but fired only as a page of its own" };
-            }
-            if ((evidence.arrival !== undefined) !== Boolean(expected.arrival)) {
-                return {
-                    verdict: "unjustified",
-                    detail: expected.arrival
-                        ? "the control's evidence does not say when its signal arrived"
-                        : "the control's evidence gives an arrival the case cannot have",
-                };
-            }
-            return { verdict: "passed", detail: evidence.arrival ? `arrival ${evidence.arrival}` : "" };
-        }
-        case "skipped": {
-            const reason = unjustifiedAbsence(expected, browser, control);
-            if (reason) return { verdict: "unjustified", detail: reason };
-            const evidence = evidenceOf(control)!;
-            return {
-                verdict: "justified",
-                detail: `${annotation(control, "skip")} [${evidence.diagnosis!.kind}: ${evidence.diagnosis!.text}]`,
-            };
-        }
-        default:
-            return {
-                verdict: "unjustified",
-                detail: firstLine(control.results[0].error?.message) || status(control),
-            };
+    if (controlAttempt.status !== "passed" && controlAttempt.status !== "skipped") {
+        return { verdict: "unjustified", detail: firstLine(controlAttempt.error?.message) || controlAttempt.status };
     }
+    if (!sameJson(types, annotationsOf(slot, controlAttempt.status))) {
+        return { verdict: "unjustified", detail: `the control records ${JSON.stringify(types)}` };
+    }
+    const evidence = json<ControlEvidence>(test, EVIDENCE_ANNOTATION);
+    if (controlAttempt.status === "passed") {
+        const unproven = firedProblems(rule, evidence);
+        if (unproven.length) return { verdict: "unjustified", detail: `the control passed, but ${unproven.join("; ")}` };
+        return { verdict: "passed", detail: evidence.arrival ? `arrival ${evidence.arrival}` : "" };
+    }
+
+    const declared = rule.absence?.[browser];
+    const reason = test.annotations[1].description;
+    if (!declared) return { verdict: "unjustified", detail: "no diagnosis is declared for this case in this browser" };
+    if (reason !== absentReason(declared)) {
+        return { verdict: "unjustified", detail: `skipped as "${reason}", not for the declared absence` };
+    }
+    const unproven = absenceProblems(rule, browser, evidence);
+    if (unproven.length) return { verdict: "unjustified", detail: unproven.join("; ") };
+    return { verdict: "justified", detail: `${reason} [${evidence.diagnosis!.kind}: ${evidence.diagnosis!.text}]` };
 }

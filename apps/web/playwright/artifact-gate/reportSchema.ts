@@ -5,7 +5,10 @@ SPDX-License-Identifier: AGPL-3.0-only
 Please see LICENSE in the repository root for full details.
 */
 
-import { CONFIG_FILE, FIREFOX_USER_PREFS, SPEC_FILE, TEST_TIMEOUT } from "./gateConfig.ts";
+import { devices } from "@playwright/test";
+
+import { CONFIG_FILE, DEVICES, FIREFOX_USER_PREFS, SPEC_FILE, TEST_TIMEOUT } from "./gateConfig.ts";
+import { BROWSERS, type Browser, EVIDENCE_ANNOTATION } from "./rules.ts";
 
 /**
  * The whole of the report the gate accepts, closed: every object may have only the keys listed here, each of
@@ -17,7 +20,9 @@ import { CONFIG_FILE, FIREFOX_USER_PREFS, SPEC_FILE, TEST_TIMEOUT } from "./gate
  *   once each and in order, one attempt per test, flaky tests failing the run, no shard, no filter;
  * - the annotations the spec writes are part of the schema too, and so is the JSON inside them.
  *
- * Fields the gate does not use are accepted with their type, and are listed in `PLAYWRIGHT_FIELDS_UNUSED`.
+ * Fields the gate does not pin or bind are accepted with their type, and are listed in `PLAYWRIGHT_FIELDS_UNUSED`.
+ * A report Playwright wrote of a run it interrupted can hold a `workerIndex` of -1, which this schema refuses: such
+ * a run is not green anyway, and the refusal says why the report is not one the gate can judge.
  */
 
 export type Schema =
@@ -166,48 +171,80 @@ export function mismatch(schema: Schema, value: unknown, at = "report"): string 
 // ---------------------------------------------------------------------------------------------------------------
 // What the spec writes: its annotations and the JSON in them.
 
-export const BROWSERS = ["chromium", "firefox", "webkit"] as const;
-export type Browser = (typeof BROWSERS)[number];
+export { BROWSERS, type Browser };
 
-/** A click or press, as the spec records it. */
-const gesture = object({
-    selector: string(/^#[a-z0-9-]+$/),
-    kind: oneOf("click", "press"),
-    done: boolean,
-    registered: boolean,
-});
+/** A click or press, as the spec records it (`Gesture` in `rules.ts`). */
+const gesture = object(
+    {
+        selector: string(/^#[a-z0-9-]+$/),
+        kind: oneOf("click", "press"),
+        done: boolean,
+        registered: boolean,
+    },
+    { at: integer },
+);
+
+/** What a bait recorded (`BaitRecord` in `baits.ts`). */
+const baitRecord = object({ at: integer, bait: oneOf("http", "tcp", "stun", "turn", "dns"), detail: string() });
+
+/** A message posted to the app's page or to the artifact's page of its own (`Message` in `rules.ts`). */
+const message = object({ origin: string(), fromTarget: boolean, data: string(), at: integer });
+
+const ARRIVALS = ["before-pointer", "after-pointer"] as const;
 
 export const DIAGNOSIS_KINDS = ["console", "probe", "preload"] as const;
 
 /**
- * A control's evidence. In a frame it is written only once the bait heard the case, so it can say nothing else;
- * as a page of its own it says how far the page got, and what the browser said about the channel.
+ * A control's evidence (`ControlEvidence` in `rules.ts`). In a frame it is written only once the bait heard the
+ * case, so it says nothing of a page of its own; as a page of its own it says how far the page got, and what the
+ * browser said about the channel.
  */
+const signalFields = {
+    firstPointerAt: integer,
+    record: baitRecord,
+    message,
+    arrival: oneOf(...ARRIVALS),
+};
 export const EVIDENCE: Schema = tagged("phase", {
-    frame: object({ phase: exact("frame"), fired: exact(true) }, { arrival: oneOf("before-pointer", "after-pointer") }),
+    frame: object({ phase: exact("frame"), fired: exact(true), actions: array(gesture) }, signalFields),
     top: object(
         { phase: exact("top"), fired: boolean, navigated: boolean, parsed: boolean, actions: array(gesture) },
-        {
-            diagnosis: object({ kind: oneOf(...DIAGNOSIS_KINDS), text: string() }),
-            arrival: oneOf("before-pointer", "after-pointer"),
-        },
+        { ...signalFields, diagnosis: object({ kind: oneOf(...DIAGNOSIS_KINDS), text: string() }) },
     ),
 });
 
-/** What a protected run records of the messages the app's page got from anyone but the target. */
-const strayMessage = object({ origin: string(), fromTarget: boolean, data: string() });
-
-export const HEARTBEATS = /^(\d+|stalled) → (\d+|stalled)$/;
-
 const location = object({ file: string(), line: integer, column: integer });
 
-/** Every annotation the spec writes, and only those. */
-export const ANNOTATION_TYPES = ["stray messages", "gestures", "heartbeats", "evidence", "skip"] as const;
+const beats = either(integer, exact("stalled"));
+
+/** Every annotation the spec writes, and only those; which test writes which is in `verdicts.ts`. */
 const annotation = tagged("type", {
-    "stray messages": object({ type: exact("stray messages"), description: json(array(strayMessage)) }),
+    "stray messages": object({ type: exact("stray messages"), description: json(array(message)) }),
     "gestures": object({ type: exact("gestures"), description: json(array(gesture)) }),
-    "heartbeats": object({ type: exact("heartbeats"), description: string(HEARTBEATS) }),
-    "evidence": object({ type: exact("evidence"), description: json(EVIDENCE) }),
+    "outcome": object({
+        type: exact("outcome"),
+        description: json(
+            object({
+                records: array(baitRecord),
+                windows: integer,
+                path: string(),
+                accepted: array(string()),
+                portMessages: array(string()),
+            }),
+        ),
+    }),
+    "heartbeats": object({
+        type: exact("heartbeats"),
+        description: json(object({ before: beats, beforeAt: integer, after: beats, afterAt: integer, closed: boolean })),
+    }),
+    "in-page": object({
+        type: exact("in-page"),
+        description: json(
+            object({ frameUrl: string(), targetColor: string(), records: array(baitRecord), windows: integer }),
+        ),
+    }),
+    "engine": object({ type: exact("engine"), description: json(string()) }),
+    [EVIDENCE_ANNOTATION]: object({ type: exact(EVIDENCE_ANNOTATION), description: json(EVIDENCE) }),
     // `test.skip()` records where it was called.
     "skip": object({ type: exact("skip"), description: string(/./), location }),
 });
@@ -233,7 +270,8 @@ const testError: Schema = object(
 const result = object(
     {
         workerIndex: integer,
-        parallelIndex: integer,
+        // One worker at a time.
+        parallelIndex: exact(0),
         status: oneOf("passed", "failed", "timedOut", "skipped", "interrupted"),
         duration: number,
         errors: array(object({ message: string() }, { location })),
@@ -251,7 +289,7 @@ const result = object(
 export const TEST_OUTCOMES = ["expected", "skipped", "unexpected", "flaky"] as const;
 
 const test = object({
-    timeout: integer,
+    timeout: exact(TEST_TIMEOUT),
     annotations: array(annotation),
     expectedStatus: oneOf("passed", "failed", "timedOut", "skipped", "interrupted"),
     projectId: oneOf(...BROWSERS),
@@ -263,8 +301,8 @@ const test = object({
 const spec = object({
     title: string(),
     ok: boolean,
-    // The words after an `@` in the title; coherence checks that they are.
-    tags: array(string()),
+    // The words after an `@` in the title, and the gate's titles have none.
+    tags: exact([]),
     tests: array(test),
     id: string(),
     file: exact(SPEC_FILE),
@@ -283,8 +321,8 @@ const group = object({
 const fileSuite = object({
     title: exact(SPEC_FILE),
     file: exact(SPEC_FILE),
-    column: integer,
-    line: integer,
+    column: exact(0),
+    line: exact(0),
     specs: exact([]),
     suites: array(group),
 });
@@ -306,7 +344,9 @@ const project = (name: Browser): Schema =>
         timeout: exact(TEST_TIMEOUT),
     });
 
-const size = object({ width: integer, height: integer });
+/** What the project's device sets, exactly as the Playwright installed here describes it. */
+const deviceUse = (name: Browser): Record<string, Schema> =>
+    Object.fromEntries(Object.entries(devices[DEVICES[name]]).map(([key, value]) => [key, exact(value)]));
 const BROWSER_USE: Record<Browser, Record<string, Schema>> = {
     chromium: { channel: exact("chromium") },
     firefox: { launchOptions: exact({ firefoxUserPrefs: FIREFOX_USER_PREFS }) },
@@ -330,17 +370,11 @@ const filteredProject = (name: Browser): Schema =>
         timeout: exact(TEST_TIMEOUT),
         use: object({
             baseURL: string(/^http:\/\/127\.0\.0\.1:\d+$/),
-            userAgent: string(),
-            viewport: size,
-            screen: size,
-            deviceScaleFactor: number,
-            isMobile: exact(false),
-            hasTouch: exact(false),
-            defaultBrowserType: exact(name),
+            ...deviceUse(name),
             ...BROWSER_USE[name],
         }),
         dependencies: exact([]),
-        ignoreSnapshots: boolean,
+        ignoreSnapshots: exact(false),
         __projectId: exact(name),
     });
 
@@ -361,29 +395,30 @@ export function reportSchema(version: string): Schema {
             configFile: string(new RegExp(`/${escape(CONFIG_FILE)}$`)),
             rootDir: string(),
             failOnFlakyTests: exact(true),
-            forbidOnly: boolean,
+            forbidOnly: exact(false),
             fullyParallel: exact(false),
             globalSetup: string(/\/global-setup\.ts$/),
             globalTeardown: exact(null),
-            globalTimeout: integer,
+            globalTimeout: exact(0),
             // Playwright writes a regular expression as `{}`; only no filter at all is `{}` and `null`.
             grep: exact({}),
             grepInvert: exact(null),
             maxFailures: exact(0),
             metadata,
-            preserveOutput: oneOf("always", "never", "failures-only"),
+            // Playwright's defaults, which the gate's command line leaves as they are.
+            preserveOutput: exact("always"),
             projects: tuple(...BROWSERS.map(project)),
             filteredProjects: tuple(...BROWSERS.map(filteredProject)),
-            quiet: boolean,
+            quiet: exact(false),
             reporter: tuple(
                 tuple(exact("list"), exact(null)),
                 tuple(exact("json"), object({ outputFile: string(/\/report\.json$/) })),
             ),
-            reportSlowTests: object({ max: integer, threshold: integer }),
+            reportSlowTests: exact({ max: 5, threshold: 300_000 }),
             shard: exact(null),
             tags: exact([]),
-            updateSnapshots: oneOf("all", "changed", "missing", "none", "default"),
-            updateSourceMethod: oneOf("overwrite", "3way", "patch"),
+            updateSnapshots: exact("default"),
+            updateSourceMethod: exact("patch"),
             version: exact(version),
             workers: exact(1),
             webServer: exact(null),
@@ -402,19 +437,16 @@ export function reportSchema(version: string): Schema {
 }
 
 /**
- * Playwright fields the gate accepts with their type but does not read or pin: they describe the run without
- * bearing on the verdict.
+ * Playwright fields the gate accepts with their type but neither pins nor binds to anything else: they describe
+ * the run without bearing on the verdict. Every other field is pinned to one value, or bound by the verdict (see
+ * `verdicts.ts`): a test's identity to its spec's `id`, its title and its place in the run, its times to the
+ * order of the run, its evidence to its own times, its location to the other tests of the same `test()` call.
  */
 export const PLAYWRIGHT_FIELDS_UNUSED = [
-    "config.configFile, rootDir, globalSetup, globalTimeout, forbidOnly, quiet, preserveOutput, reportSlowTests, " +
-        "updateSnapshots, updateSourceMethod",
-    "config.argv[0..1] (the paths of node and of Playwright's command line)",
-    "config.projects[].outputDir, testDir; config.filteredProjects[].outputDir, testDir, snapshotDir, " +
-        "ignoreSnapshots, use.userAgent, viewport, screen, deviceScaleFactor, and use.baseURL beyond its form",
-    "config.reporter's output file",
-    "suites, specs: line, column; specs: id",
-    "tests: timeout",
-    "results: workerIndex, parallelIndex, duration, startTime, errors, error, errorLocation, stdout, stderr, " +
-        "attachments",
-    "stats: startTime, duration",
+    "config.configFile, rootDir, globalSetup, argv[0..1], reporter's output file: paths, which only have a form",
+    "config.projects[].outputDir, testDir; config.filteredProjects[].outputDir, testDir, snapshotDir, and use.baseURL " +
+        "beyond its form: paths and the app's port",
+    "results[].duration: bounded by the start of the next test and by the test's own evidence, otherwise free",
+    "results[].stdout, stderr, attachments: what the test printed or attached, which the gate does not read",
+    "stats.startTime, duration",
 ] as const;
