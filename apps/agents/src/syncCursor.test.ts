@@ -200,14 +200,14 @@ void test("rollback: sync-export lets :7 apply a new owner refusal; sync-import 
     }
     assert.ok(fs.statSync(path.join(dir, agentId, "matrix.json")).mtimeMs > exported);
     // Back to this binary: the pending handoff takes the advanced cursor, coherent with :7's owner cursor.
-    assert.deepEqual(await syncImport(dir), { imported: 1, kept: 0, discontinuous: 0, blocked: 0, unverified: 0 });
+    assert.deepEqual(await syncImport(dir), { imported: 1, kept: 0, replayed: 0, discontinuous: 0 });
     const back = new AgentStore(path.join(dir, "agents.sqlite"));
     t.after(() => back.close());
     assert.equal(back.syncCursor(agentId), "c2");
     assert.equal(new AgentSyncStorage(path.join(dir, agentId, "matrix.json"), back, agentId).getSyncToken(), "c2");
     // Repeated, the closed handoff changes nothing.
     back.finishSync(agentId, "c3", () => back.ownerSync(agentId, "c3"));
-    assert.deepEqual(await syncImport(dir), { imported: 0, kept: 0, discontinuous: 0, blocked: 0, unverified: 0 });
+    assert.deepEqual(await syncImport(dir), { imported: 0, kept: 0, replayed: 0, discontinuous: 0 });
     assert.equal(back.syncCursor(agentId), "c3");
     // The command line prints counts only.
     const run = spawnSync(process.execPath, [path.join(import.meta.dirname, "turnRecovery.ts"), "sync-export", dir], {
@@ -262,41 +262,24 @@ void test("sync-import uses the handoff, not the clock: an advance with an older
     const owner = new AgentStore(path.join(advanced.dir, "agents.sqlite"));
     owner.ownerSync(advanced.agentId, "c3");
     owner.close();
-    assert.deepEqual(await syncImport(advanced.dir), {
-        imported: 1,
-        kept: 0,
-        discontinuous: 0,
-        blocked: 0,
-        unverified: 0,
-    });
+    assert.deepEqual(await syncImport(advanced.dir), { imported: 1, kept: 0, replayed: 0, discontinuous: 0 });
     assert.equal(cursor(advanced.dir, advanced.agentId), "c3");
-    // An owner cursor that stayed behind (the earlier binary stopped between its two saves) is reported.
+    // No proof (the owner cursor stayed at the export): the exported cursor is kept and the batches are presented again.
     const behind = saved(t, "c1", "c0");
     await syncExport(behind.dir);
     new SimpleFsStorageProvider(behind.json).setSyncToken("c4");
-    assert.deepEqual(await syncImport(behind.dir), {
-        imported: 1,
-        kept: 0,
-        discontinuous: 1,
-        blocked: 0,
-        unverified: 0,
-    });
+    assert.deepEqual(await syncImport(behind.dir), { imported: 0, kept: 0, replayed: 1, discontinuous: 0 });
+    assert.equal(cursor(behind.dir, behind.agentId), "c1");
     // The earlier binary did not advance: the store keeps its cursor, whatever the file's mtime.
     const idle = saved(t, "c5", "c0");
     await syncExport(idle.dir);
     const later = new Date(Date.now() + 3_600_000);
     fs.utimesSync(idle.json, later, later);
-    assert.deepEqual(await syncImport(idle.dir), { imported: 0, kept: 1, discontinuous: 0, blocked: 0, unverified: 0 });
+    assert.deepEqual(await syncImport(idle.dir), { imported: 0, kept: 1, replayed: 0, discontinuous: 0 });
     assert.equal(cursor(idle.dir, idle.agentId), "c5");
     // Idempotent: the handoffs are closed.
     for (const item of [advanced, behind, idle])
-        assert.deepEqual(await syncImport(item.dir), {
-            imported: 0,
-            kept: 0,
-            discontinuous: 0,
-            blocked: 0,
-            unverified: 0,
-        });
+        assert.deepEqual(await syncImport(item.dir), { imported: 0, kept: 0, replayed: 0, discontinuous: 0 });
 });
 
 void test("sync-export and sync-import refuse to run as root, so matrix.json never becomes root-owned", async (t) => {
@@ -335,14 +318,12 @@ void test("the service closes a pending handoff at startup, under its lock, befo
     );
     assert.equal(run.stdout.trim(), "LISTEN");
     assert.ok(
-        run.stderr.includes(
-            'sync_import_on_start {"imported":1,"kept":0,"discontinuous":1,"blocked":0,"unverified":0}',
-        ),
+        run.stderr.includes('sync_import_on_start {"imported":0,"kept":0,"replayed":1,"discontinuous":0}'),
         run.stderr,
     );
-    assert.equal(cursor(dir, agentId), "c2");
+    assert.equal(cursor(dir, agentId), "c1");
     // Closed at startup: a manual import afterwards changes nothing.
-    assert.deepEqual(await syncImport(dir), { imported: 0, kept: 0, discontinuous: 0, blocked: 0, unverified: 0 });
+    assert.deepEqual(await syncImport(dir), { imported: 0, kept: 0, replayed: 0, discontinuous: 0 });
 });
 
 /** The service's startup over `dir`, stopped at listen: stdout says whether it got that far. */
@@ -461,12 +442,10 @@ void test("an owner decision the earlier binary left pending blocks the handoff 
     const started = startService(dir);
     assert.equal(started.stdout, "LISTEN");
     assert.ok(
-        started.stderr.includes(
-            'sync_import_on_start {"imported":1,"kept":0,"discontinuous":1,"blocked":0,"unverified":0}',
-        ),
+        started.stderr.includes('sync_import_on_start {"imported":0,"kept":0,"replayed":1,"discontinuous":1}'),
         started.stderr,
     );
-    assert.equal(cursor(dir, agentId), "c2");
+    assert.equal(cursor(dir, agentId), "c1");
     assert.equal(handoffState(dir, agentId), "done");
 });
 
@@ -494,7 +473,122 @@ void test("the earlier binary saved its owner cursor and stopped before its sync
     const store = new AgentStore(path.join(dir, "agents.sqlite"));
     store.ownerSync(agentId, "c3");
     store.close();
-    assert.deepEqual(await syncImport(dir), { imported: 0, kept: 1, discontinuous: 1, blocked: 0, unverified: 0 });
+    assert.deepEqual(await syncImport(dir), { imported: 0, kept: 1, replayed: 0, discontinuous: 1 });
     assert.equal(cursor(dir, agentId), "c1");
     assert.equal(handoffState(dir, agentId), "done");
+});
+
+function handoffs(dir: string): unknown[] {
+    const db = new AgentStore(path.join(dir, "agents.sqlite"));
+    try {
+        return db.database
+            .prepare("SELECT agent_id,state FROM sync_handoff ORDER BY agent_id")
+            .all()
+            .map((row) => row.state);
+    } finally {
+        db.close();
+    }
+}
+
+void test("a mixed copy with this export's mark: an unproved advance is never taken, the exported cursor is replayed", async (t) => {
+    // agents.sqlite at the export (c1), matrix.json copied after the earlier binary admitted an event and saved c2.
+    const plain = saved(t, "c1", "c0");
+    assert.equal(await syncExport(plain.dir), 1);
+    new SimpleFsStorageProvider(plain.json).setSyncToken("c2");
+    // Without the factory the earlier binary writes no owner cursor: nothing proves this store holds that event.
+    assert.deepEqual(await syncImport(plain.dir), { imported: 0, kept: 0, replayed: 1, discontinuous: 0 });
+    assert.equal(cursor(plain.dir, plain.agentId), "c1");
+    // With the factory, an owner cursor that is not the file's proves nothing either.
+    const factory = saved(t, "c1", "c0");
+    await syncExport(factory.dir);
+    new SimpleFsStorageProvider(factory.json).setSyncToken("c2");
+    assert.deepEqual(await syncImport(factory.dir), { imported: 0, kept: 0, replayed: 1, discontinuous: 0 });
+    assert.equal(cursor(factory.dir, factory.agentId), "c1");
+});
+
+void test("the import validates every handoff and every agent first: one refusal changes nothing for any agent", async (t) => {
+    const { dir, store, agentId } = state(t);
+    store.finishSync(agentId, "a1", () => store.ownerSync(agentId, "a1"));
+    const other = store.create(OWNER, "other", "Other", "");
+    fs.mkdirSync(path.join(dir, other.id));
+    store.finishSync(other.id, "b1", () => store.ownerSync(other.id, "b1"));
+    const third = store.create(OWNER, "third", "Third", "");
+    store.close();
+    assert.equal(await syncExport(dir), 2);
+    // B's matrix.json lost the mark: neither A nor B is closed.
+    writeMatrixFile(path.join(dir, other.id, "matrix.json"), { syncToken: "b2", filter: null, kvStore: {} });
+    await assert.rejects(syncImport(dir), /sync_import_unverified/u);
+    assert.deepEqual(handoffs(dir), ["pending", "pending"]);
+    assert.equal(cursor(dir, agentId), "a1");
+    // B is fixed, but a delegation waits for the owner on an agent with no handoff at all: still nothing changes.
+    const back = new AgentStore(path.join(dir, "agents.sqlite"));
+    const exportId = back.database.prepare("SELECT export_id FROM sync_handoff LIMIT 1").get()?.export_id;
+    back.close();
+    writeMatrixFile(path.join(dir, other.id, "matrix.json"), { syncToken: "b1", [exportMark]: exportId });
+    awaiting(dir, third.id, "cccc0001");
+    await assert.rejects(syncImport(dir), /sync_import_blocked_awaiting_owner/u);
+    assert.deepEqual(handoffs(dir), ["pending", "pending"]);
+    // Once nothing waits, both close together.
+    const cancel = spawnSync(
+        process.execPath,
+        [path.join(import.meta.dirname, "turnRecovery.ts"), "cancel-awaiting", dir],
+        { encoding: "utf8" },
+    );
+    assert.equal(cancel.stdout.trim(), '{"cancelled":1}');
+    assert.deepEqual(await syncImport(dir), { imported: 0, kept: 2, replayed: 0, discontinuous: 0 });
+    assert.deepEqual(handoffs(dir), ["done", "done"]);
+});
+
+void test("an agent bound to the factory after the export, with no exported row, blocks the import; one without the factory does not", async (t) => {
+    const { dir } = saved(t, "c1", "c0");
+    await syncExport(dir);
+    const store = new AgentStore(path.join(dir, "agents.sqlite"));
+    const bound = store.create(OWNER, "bound", "Bound", "");
+    store.bindFactory(bound.id);
+    store.close();
+    await assert.rejects(syncImport(dir), /sync_import_unexported_agent/u);
+    assert.deepEqual(handoffs(dir), ["pending"]);
+    const refused = startService(dir);
+    assert.equal(refused.stdout, "");
+    assert.ok(refused.stderr.includes("sync_import_unexported_agent"), refused.stderr);
+    // Only an agent without the factory was created after the export: the import closes.
+    const alone = saved(t, "c1", "c0");
+    await syncExport(alone.dir);
+    const extra = new AgentStore(path.join(alone.dir, "agents.sqlite"));
+    extra.create(OWNER, "plain", "Plain", "");
+    extra.close();
+    assert.deepEqual(await syncImport(alone.dir), { imported: 0, kept: 1, replayed: 0, discontinuous: 0 });
+});
+
+void test("an agents.sqlite whose cursor is not the exported one is incoherent; cancel-awaiting refuses unless waiting for the owner is all that is left", async (t) => {
+    const { dir, agentId, json } = saved(t, "c1", "c0");
+    await syncExport(dir);
+    new SimpleFsStorageProvider(json).setSyncToken("c2");
+    awaiting(dir, agentId, "dddd0001");
+    const store = new AgentStore(path.join(dir, "agents.sqlite"));
+    store.saveSyncCursor(agentId, "c7");
+    store.close();
+    await assert.rejects(syncImport(dir), /sync_import_(incoherent|blocked_awaiting_owner)/u);
+    const refused = spawnSync(
+        process.execPath,
+        [path.join(import.meta.dirname, "turnRecovery.ts"), "cancel-awaiting", dir],
+        { encoding: "utf8" },
+    );
+    assert.equal(refused.status, 1);
+    assert.equal(refused.stderr.trim(), "Turn recovery operation refused: sync_import_incoherent");
+    assert.equal(delegationState(dir, agentId, "dddd0001"), "awaiting_owner");
+    // A matrix.json without the mark: the same refusal, nothing cancelled.
+    const fixed = new AgentStore(path.join(dir, "agents.sqlite"));
+    fixed.saveSyncCursor(agentId, "c1");
+    fixed.close();
+    writeMatrixFile(json, { syncToken: "c2", filter: null, kvStore: {} });
+    const unverified = spawnSync(
+        process.execPath,
+        [path.join(import.meta.dirname, "turnRecovery.ts"), "cancel-awaiting", dir],
+        { encoding: "utf8" },
+    );
+    assert.equal(unverified.status, 1);
+    assert.equal(unverified.stderr.trim(), "Turn recovery operation refused: sync_import_unverified");
+    assert.equal(delegationState(dir, agentId, "dddd0001"), "awaiting_owner");
+    assert.deepEqual(handoffs(dir), ["pending"]);
 });

@@ -16,7 +16,7 @@ import { AgentManager } from "./matrix.ts";
 import { createInstallationModels, delegationProviders } from "./pi.ts";
 import { assertTierModels, readModelTiers } from "./modelTiers.ts";
 import { secretBarrierEnabled } from "./secretBarrier.ts";
-import { handoffRefusals, importHandoffs } from "./turnRecovery.ts";
+import { handoffCounts, handoffRefusals, importHandoffs } from "./turnRecovery.ts";
 import { ServiceCodexCredentials } from "./ServiceCodexCredentials.ts";
 import { describeStartupError, loadDelegationFactories, readDelegationConfig } from "./delegationConfig.ts";
 
@@ -176,7 +176,8 @@ export async function main(): Promise<void> {
     // A pending handoff from `sync-export` (a rollback to an earlier binary) is closed under this lock, before any
     // device syncs: the earlier binary has stopped, since it held the same lock.
     const handoff = importHandoffs(stateDir, store.database);
-    if (handoff && Object.values(handoff).some(Boolean)) console.error("sync_import_on_start", JSON.stringify(handoff));
+    if (handoff && !handoff.refusals.length && Object.values(handoffCounts(handoff)).some(Boolean))
+        console.error("sync_import_on_start", JSON.stringify(handoffCounts(handoff)));
     // A handoff left pending (an owner decision possibly in history, or a matrix.json from another copy): never sync.
     const refusals = handoffRefusals(handoff);
     if (refusals.length) {
