@@ -184,7 +184,6 @@ export class AgentMatrixClient extends MatrixClient {
         batch: SharingSync,
         emit?: (event: string, ...payload: unknown[]) => Promise<unknown>,
     ): Promise<void> {
-        this.batchStarted = Date.now();
         this.held = [];
         // The SDK catches exceptions from decrypted-event listeners as decryption errors. Keep an admission failure
         // outside that catch and suppress subsequent dispatch of the batch.
@@ -192,6 +191,8 @@ export class AgentMatrixClient extends MatrixClient {
         try {
             if (this.decisionsEnabled) await this.beforeSync?.(batch);
             else void this.beforeSync?.(batch);
+            // The memory's budget starts after the factory's own audience lookup, which keeps its transport timeout.
+            this.batchStarted = Date.now();
             await super.processSync(batch, async (name, ...payload) => {
                 // Each event is dispatched only after the admissions before it committed: commits keep event order.
                 if (!failed && !(await this.drainHeld())) failed = true;

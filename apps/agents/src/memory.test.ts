@@ -637,6 +637,62 @@ void test("memory: a failed command is retried from the retained batch, even if 
     );
 });
 
+void test("memory: with the factory on, a 35 s owner-DM lookup before the batch leaves the memory its whole budget", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+    const f = setup(t);
+    class TestClient extends AgentMatrixClient {
+        public run(batch: SharingSync): Promise<void> {
+            return this.processSync(batch);
+        }
+    }
+    const bot = new TestClient("https://test.invalid", "not-a-real-token");
+    bot.decisionsEnabled = true;
+    // The factory's private-audience lookup of the batch takes 35 s, within its own 60 s transport timeout.
+    bot.beforeSync = () => new Promise<void>((resolve) => setTimeout(resolve, 35_000));
+    const memory = new DmMemory(f.store.database, f.agent, f.self, {
+        audience: async () => true,
+        hold: (work) => bot.holdSync(work),
+        budget: () => bot.holdBudget(),
+    });
+    const sharing = new RoomSharing(
+        f.agent,
+        f.bot as unknown as MatrixClient,
+        f.store,
+        { serverName: "test", stateDir: f.dir, model: "faux-1" },
+        undefined,
+        undefined,
+        memory,
+    );
+    bot.on("room.message", (room: string, event: Parameters<RoomSharing["receive"]>[1]) =>
+        sharing.receive(room, event),
+    );
+    const running = bot.run({
+        next_batch: "n",
+        rooms: {
+            join: {
+                [DM]: {
+                    timeline: {
+                        events: [
+                            {
+                                event_id: "$add",
+                                sender: OWNER,
+                                type: "m.room.message",
+                                content: { msgtype: "m.text", body: "!clawdia memoria lembrar Depois da factory" },
+                            },
+                        ],
+                    },
+                },
+            },
+        },
+    });
+    t.mock.timers.tick(35_000);
+    await running;
+    assert.equal(
+        f.store.database.prepare("SELECT reply FROM room_controls WHERE event_id='$add'").get()?.reply,
+        "Nota m1 registrada na memória desta DM (v1).",
+    );
+});
+
 void test("memory: tool writes inject the block, answer without the text, refuse a stale generation and a stale version", async (t) => {
     const f = setup(t);
     await f.owner("$old", "!clawdia memoria lembrar Nota antiga");
