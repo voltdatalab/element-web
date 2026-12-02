@@ -12,12 +12,14 @@ import { ArtifactViewerView, type ArtifactViewerStatus } from "@element-hq/web-s
 import { type DocumentViewerProps } from "../../../utils/documentViewer";
 import {
     ARTIFACT_IFRAME_SANDBOX,
+    ARTIFACT_SCRIPTS_QUERY,
     type ArtifactHostMessage,
     type ArtifactTheme,
     MAX_ARTIFACT_HTML_LENGTH,
     parseArtifactUsercontentMessage,
 } from "../../../usercontent/artifact/protocol";
 import { useTheme } from "../../../hooks/useTheme";
+import { useSettingValue } from "../../../hooks/useSettings";
 import { getCustomTheme } from "../../../theme";
 import { _t } from "../../../languageHandler";
 
@@ -25,6 +27,11 @@ const loggerArtifact = logger.getChild("ArtifactViewer");
 
 /** Served relative to the app; see the webpack config. */
 export const ARTIFACT_USERCONTENT_URL = "usercontent/artifact/";
+
+/** The target's address: static artifacts, unless the scripts lab asks for scripts. */
+export function artifactUsercontentUrl(scripts: boolean): string {
+    return scripts ? `${ARTIFACT_USERCONTENT_URL}${ARTIFACT_SCRIPTS_QUERY}` : ARTIFACT_USERCONTENT_URL;
+}
 
 /** The agent writes at most 64 KiB; anything bigger did not come from it. */
 export const MAX_ARTIFACT_BYTES = 64 * 1024;
@@ -43,7 +50,7 @@ export function artifactThemeFor(effectiveTheme: string): ArtifactTheme {
 
 /**
  * Shows an agent's HTML artifact in the right panel. The artifact runs in the `usercontent/artifact/` iframe,
- * inside a frame of its own with no network and no way to talk back (see `src/usercontent/artifact/` and
+ * inside a frame of its own with no scripts (unless the scripts lab is on), no network and no way to talk back (see `src/usercontent/artifact/` and
  * `docs/usercontent.md`); this side fetches, decrypts and checks the attachment, hands it over once, and puts
  * a notice above it that the artifact cannot reach.
  */
@@ -51,6 +58,8 @@ export function ArtifactViewer({ media, mxEvent }: DocumentViewerProps): JSX.Ele
     const iframeRef = useRef<HTMLIFrameElement>(null);
     const [status, setStatus] = useState<ArtifactViewerStatus>("loading");
     const theme = artifactThemeFor(useTheme().effectiveTheme);
+    // Off unless both labs are on: the setting's controller forces it off without `feature_agent_artifacts`.
+    const scripts = useSettingValue("feature_agent_artifacts_scripts");
     const agentName = mxEvent?.sender?.name ?? mxEvent?.getSender() ?? "";
 
     useEffect(() => {
@@ -127,20 +136,20 @@ export function ArtifactViewer({ media, mxEvent }: DocumentViewerProps): JSX.Ele
 
         // Listen before setting `src` so `ready` cannot be missed.
         window.addEventListener("message", onWindowMessage);
-        iframe.src = ARTIFACT_USERCONTENT_URL;
+        iframe.src = artifactUsercontentUrl(scripts);
 
         return () => {
             disposed = true;
             window.removeEventListener("message", onWindowMessage);
             port?.close();
         };
-    }, [media, theme]);
+    }, [media, theme, scripts]);
 
     return (
         <ArtifactViewerView status={status} agentName={agentName}>
-            {/* Keyed so that a new artifact, or a new theme, gets a fresh iframe. `src` is set by the effect above. */}
+            {/* Keyed so that a new artifact, theme or mode gets a fresh iframe. `src` is set by the effect above. */}
             <iframe
-                key={`${media.uri}:${theme}`}
+                key={`${media.uri}:${theme}:${scripts}`}
                 ref={iframeRef}
                 className="mx_ArtifactViewer_iframe"
                 data-testid="artifact-iframe"

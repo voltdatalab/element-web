@@ -12,7 +12,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { render, screen, waitFor } from "test-utils-rtl";
 import { EventType, MatrixEvent, MsgType } from "matrix-js-sdk/src/matrix";
 
-import { ArtifactViewer, ARTIFACT_USERCONTENT_URL, MAX_ARTIFACT_BYTES, artifactThemeFor } from "./ArtifactViewer";
+import {
+    ArtifactViewer,
+    ARTIFACT_USERCONTENT_URL,
+    MAX_ARTIFACT_BYTES,
+    artifactThemeFor,
+    artifactUsercontentUrl,
+} from "./ArtifactViewer";
 import { type DocumentMedia } from "../../../@types/document-viewer";
 import {
     ARTIFACT_IFRAME_SANDBOX,
@@ -91,6 +97,39 @@ describe("ArtifactViewer", () => {
     afterEach(async () => {
         vi.restoreAllMocks();
         await SettingsStore.setValue("theme", null, SettingLevel.DEVICE, null);
+        await SettingsStore.setValue("feature_agent_artifacts", null, SettingLevel.DEVICE, null);
+        await SettingsStore.setValue("feature_agent_artifacts_scripts", null, SettingLevel.DEVICE, null);
+    });
+
+    describe("scripts", () => {
+        const iframeSrc = (): string | null => screen.getByTestId("artifact-iframe").getAttribute("src");
+
+        it("asks the target for scripts only with both labs on", async () => {
+            await SettingsStore.setValue("feature_agent_artifacts", null, SettingLevel.DEVICE, true);
+            await SettingsStore.setValue("feature_agent_artifacts_scripts", null, SettingLevel.DEVICE, true);
+
+            render(<ArtifactViewer media={media()} mxEvent={mkEvent()} />);
+
+            expect(iframeSrc()).toBe(`${ARTIFACT_USERCONTENT_URL}?scripts=1`);
+            expect(artifactUsercontentUrl(true)).toBe("usercontent/artifact/?scripts=1");
+        });
+
+        it("keeps the artifact static while the artifacts lab itself is off", async () => {
+            await SettingsStore.setValue("feature_agent_artifacts_scripts", null, SettingLevel.DEVICE, true);
+
+            expect(SettingsStore.getValue("feature_agent_artifacts_scripts")).toBe(false);
+            render(<ArtifactViewer media={media()} mxEvent={mkEvent()} />);
+
+            expect(iframeSrc()).toBe(ARTIFACT_USERCONTENT_URL);
+        });
+
+        it("keeps the artifact static by default", async () => {
+            await SettingsStore.setValue("feature_agent_artifacts", null, SettingLevel.DEVICE, true);
+
+            render(<ArtifactViewer media={media()} mxEvent={mkEvent()} />);
+
+            expect(iframeSrc()).toBe(ARTIFACT_USERCONTENT_URL);
+        });
     });
 
     it("embeds the usercontent target with scripts only, and the notice outside it", () => {

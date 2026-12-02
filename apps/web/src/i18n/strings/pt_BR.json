@@ -1496,7 +1496,9 @@
         "video_rooms_feedbackSubheading": "Obrigado por experimentar a versão beta. Forneça o máximo de detalhes que você puder para que possamos aprimorá-la.",
         "wysiwyg_composer": "Editor de texto rico",
         "agent_artifacts": "Artefatos de agentes",
-        "agent_artifacts_description": "Abre no painel lateral, num ambiente isolado, os arquivos HTML escritos por um agente numa conversa direta. Eles não acessam a rede nem a sua sessão."
+        "agent_artifacts_description": "Abre no painel lateral, num ambiente isolado, os arquivos HTML escritos por um agente numa conversa direta. Eles são exibidos sem scripts e não acessam a rede nem a sua sessão.",
+        "agent_artifacts_scripts": "Artefatos de agentes: scripts (inseguro)",
+        "agent_artifacts_scripts_description": "Deixa os artefatos rodarem JavaScript. Problemas conhecidos: nos navegadores baseados em Chromium, um artefato pode vazar dados por consultas de DNS; no Firefox e no Safari, um artefato em laço pode travar o Element. Depende de “Artefatos de agentes”."
     },
     "labs_mjolnir": {
         "advanced_warning": "⚠ Essas configurações são destinadas a usuários avançados.",

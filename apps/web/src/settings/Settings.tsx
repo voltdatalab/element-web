@@ -231,6 +231,7 @@ export interface Settings {
     "feature_render_reaction_images": IFeature;
     "feature_pdf_viewer": IFeature;
     "feature_agent_artifacts": IFeature;
+    "feature_agent_artifacts_scripts": IFeature;
     "feature_retention": IFeature;
     "feature_new_timeline": IFeature;
     "feature_ask_to_join": IFeature;
@@ -677,6 +678,17 @@ export const SETTINGS: Settings = {
         supportedLevels: LEVELS_DEVICE_ONLY_SETTINGS_WITH_CONFIG_PRIORITISED,
         supportedLevelsAreOrdered: true,
         default: false,
+    },
+    "feature_agent_artifacts_scripts": {
+        isFeature: true,
+        labsGroup: LabGroup.Messaging,
+        displayName: _td("labs|agent_artifacts_scripts"),
+        description: _td("labs|agent_artifacts_scripts_description"),
+        supportedLevels: LEVELS_DEVICE_ONLY_SETTINGS_WITH_CONFIG_PRIORITISED,
+        supportedLevelsAreOrdered: true,
+        default: false,
+        // Scripts only mean anything for an artifact the viewer can open at all.
+        controller: new RequiresSettingsController(["feature_agent_artifacts"]),
     },
     "feature_login_with_qr": {
         supportedLevels: [SettingLevel.CONFIG],
