@@ -39,11 +39,15 @@ import SettingsStore from "../../settings/SettingsStore";
 import { confirmAgentArtifactExport } from "../confirmAgentArtifactDownload";
 import { SDKContextClass } from "../../contexts/SDKContextClass";
 
+/** Whether the DM still counts its artifacts as such; a test turns it off to stand for a third member joining. */
+let artifactsStillInDm = true;
+
 vi.mock("jszip");
 vi.mock("../agentArtifact", async (importOriginal) => ({
     ...(await importOriginal<typeof import("../agentArtifact")>()),
     // The DM checks are covered in agentArtifact.test.ts; here the key alone decides.
-    isAgentArtifactEvent: (event: MatrixEvent) => "org.voltdatalab.agent_artifact" in event.getContent(),
+    isAgentArtifactEvent: (event: MatrixEvent) =>
+        artifactsStillInDm && "org.voltdatalab.agent_artifact" in event.getContent(),
 }));
 vi.mock("../confirmAgentArtifactDownload", () => ({ confirmAgentArtifactExport: vi.fn() }));
 vi.mock("../../settings/SettingsStore");
@@ -523,6 +527,10 @@ describe("HTMLExport", () => {
         };
 
         /** The attachments the export wrote, by content. */
+        beforeEach(() => {
+            artifactsStillInDm = true;
+        });
+
         const exportWithArtifacts = async (artifactsLab: boolean): Promise<string[]> => {
             const originalMock = vi.mocked(SettingsStore).getValue.getMockImplementation();
             vi.mocked(SettingsStore).getValue.mockImplementation(
@@ -551,6 +559,18 @@ describe("HTMLExport", () => {
             const attachments = await exportWithArtifacts(true);
 
             expect(confirmAgentArtifactExport).toHaveBeenCalledOnce();
+            expect(attachments).toEqual(["Lorem ipsum dolor sit amet"]);
+        });
+
+        it("keeps an artifact the user left out out, even if it stops looking like one meanwhile", async () => {
+            // The DM changes while the dialog is open: from then on, the events no longer count as artifacts.
+            vi.mocked(confirmAgentArtifactExport).mockImplementationOnce(async () => {
+                artifactsStillInDm = false;
+                return false;
+            });
+
+            const attachments = await exportWithArtifacts(true);
+
             expect(attachments).toEqual(["Lorem ipsum dolor sit amet"]);
         });
 

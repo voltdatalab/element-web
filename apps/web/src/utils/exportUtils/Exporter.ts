@@ -40,8 +40,11 @@ export default abstract class Exporter {
     protected files: BlobFile[] = [];
     protected fileNames: Map<string, number> = new Map();
     protected cancelled = false;
-    /** Whether the user chose to leave agent artifacts' files out; see {@link confirmAgentArtifacts}. */
-    private omitAgentArtifacts = false;
+    /**
+     * The artifacts the user chose to leave out, fixed when the question was asked; see
+     * {@link confirmAgentArtifacts}.
+     */
+    private omittedAgentArtifacts: ReadonlySet<MatrixEvent> = new Set();
 
     protected constructor(
         protected room: Room,
@@ -225,9 +228,13 @@ export default abstract class Exporter {
      */
     protected async confirmAgentArtifacts(events: MatrixEvent[]): Promise<void> {
         if (!this.exportOptions.attachmentsIncluded || !SettingsStore.getValue("feature_agent_artifacts")) return;
-        if (!events.some((event) => isAgentArtifactEvent(event))) return;
+        // Which events the question is about is decided before it is asked: while the dialog is open, the DM
+        // can change (someone else invited, say) and an event stop looking like an artifact, but the answer
+        // still covers it.
+        const artifacts = new Set(events.filter((event) => isAgentArtifactEvent(event)));
+        if (!artifacts.size) return;
 
-        this.omitAgentArtifacts = !(await confirmAgentArtifactExport());
+        if (!(await confirmAgentArtifactExport())) this.omittedAgentArtifacts = artifacts;
     }
 
     /**
@@ -353,7 +360,7 @@ export default abstract class Exporter {
 
     protected isAttachment(mxEv: MatrixEvent): boolean {
         // An artifact the user chose to leave out is exported as its message only.
-        if (this.omitAgentArtifacts && isAgentArtifactEvent(mxEv)) return false;
+        if (this.omittedAgentArtifacts.has(mxEv)) return false;
         const attachmentTypes = ["m.sticker", "m.image", "m.file", "m.video", "m.audio"];
         return mxEv.getType() === attachmentTypes[0] || attachmentTypes.includes(mxEv.getContent().msgtype!);
     }
