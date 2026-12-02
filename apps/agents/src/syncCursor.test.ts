@@ -11,13 +11,14 @@ import * as fs from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { SimpleFsStorageProvider } from "matrix-bot-sdk";
 import { lock } from "proper-lockfile";
 import { loadFactory } from "./FactoryManifest.ts";
 import type { AgentMatrixClient } from "./AgentMatrixClient.ts";
 import type { AgentManager } from "./matrix.ts";
 import { AgentStore } from "./store.ts";
 import { AgentSyncStorage, readMatrixFile, writeMatrixFile, type MatrixFileIo } from "./syncCursor.ts";
-import { syncExport, syncImport } from "./turnRecovery.ts";
+import { exportMark, syncExport, syncImport } from "./turnRecovery.ts";
 
 const OWNER = "@owner:test";
 const DM = "!dm:test";
@@ -83,24 +84,6 @@ void test("rollback: sync-export lets :7 apply a new owner refusal; sync-import 
     // This binary finished c1 (sync and owner cursors together); the matrix.json copy stayed at c0.
     store.finishSync(agentId, "c1", () => store.ownerSync(agentId, "c1"));
     writeMatrixFile(path.join(dir, agentId, "matrix.json"), { syncToken: "c0", filter: null, kvStore: {} });
-    store.claimDelegation({
-        agentId,
-        id: "aaaa0001",
-        requestEventId: "$turn",
-        taskId: "task-1",
-        factoryId: factory.factory,
-        factoryHash: factory.hash,
-        role: "analista",
-        station: "entregar",
-        modelTier: "hard",
-        argsSha256: "a".repeat(64),
-        needsOwner: true,
-        preview: "",
-        inputsChars: 1,
-        evidenceChars: 1,
-        maxChildrenPerRequest: 4,
-        maxParallelChildren: 2,
-    });
     store.close();
     // Offline only: refused while the service holds its lock.
     const release = await lock(dir, {
@@ -134,6 +117,25 @@ void test("rollback: sync-export lets :7 apply a new owner refusal; sync-import 
     const oldFactory = await oldLoad(path.join(app, "src/factories"), "principal");
     assert.equal(oldFactory.hash, factory.hash);
     const oldStore = new OldStore(path.join(dir, "agents.sqlite")) as AgentStore;
+    // A delegation :7 left waiting for the owner, after the export.
+    oldStore.claimDelegation({
+        agentId,
+        id: "aaaa0001",
+        requestEventId: "$turn",
+        taskId: "task-1",
+        factoryId: factory.factory,
+        factoryHash: factory.hash,
+        role: "analista",
+        station: "entregar",
+        modelTier: "hard",
+        argsSha256: "a".repeat(64),
+        needsOwner: true,
+        preview: "",
+        inputsChars: 1,
+        evidenceChars: 1,
+        maxChildrenPerRequest: 4,
+        maxParallelChildren: 2,
+    });
     const agent = oldStore.get(agentId)!;
     const self = `@clawdia_${agentId.replaceAll("-", "")}:test`;
     t.mock.method(OldClient.prototype, "start", async function (this: AgentMatrixClient) {
@@ -198,14 +200,14 @@ void test("rollback: sync-export lets :7 apply a new owner refusal; sync-import 
     }
     assert.ok(fs.statSync(path.join(dir, agentId, "matrix.json")).mtimeMs > exported);
     // Back to this binary: the pending handoff takes the advanced cursor, coherent with :7's owner cursor.
-    assert.deepEqual(await syncImport(dir), { imported: 1, kept: 0, discontinuous: 0, unreadable: 0 });
+    assert.deepEqual(await syncImport(dir), { imported: 1, kept: 0, discontinuous: 0, blocked: 0, unverified: 0 });
     const back = new AgentStore(path.join(dir, "agents.sqlite"));
     t.after(() => back.close());
     assert.equal(back.syncCursor(agentId), "c2");
     assert.equal(new AgentSyncStorage(path.join(dir, agentId, "matrix.json"), back, agentId).getSyncToken(), "c2");
     // Repeated, the closed handoff changes nothing.
     back.finishSync(agentId, "c3", () => back.ownerSync(agentId, "c3"));
-    assert.deepEqual(await syncImport(dir), { imported: 0, kept: 0, discontinuous: 0, unreadable: 0 });
+    assert.deepEqual(await syncImport(dir), { imported: 0, kept: 0, discontinuous: 0, blocked: 0, unverified: 0 });
     assert.equal(back.syncCursor(agentId), "c3");
     // The command line prints counts only.
     const run = spawnSync(process.execPath, [path.join(import.meta.dirname, "turnRecovery.ts"), "sync-export", dir], {
@@ -253,30 +255,48 @@ void test("sync-import uses the handoff, not the clock: an advance with an older
     // The earlier binary advanced to c3 after the clock moved back: the file looks older than the export.
     const advanced = saved(t, "c1", "c0");
     assert.equal(await syncExport(advanced.dir), 1);
-    writeMatrixFile(advanced.json, { syncToken: "c3", filter: null, kvStore: {} });
+    new SimpleFsStorageProvider(advanced.json).setSyncToken("c3");
     const past = new Date(Date.now() - 3_600_000);
     fs.utimesSync(advanced.json, past, past);
     // That binary saved its owner cursor too.
     const owner = new AgentStore(path.join(advanced.dir, "agents.sqlite"));
     owner.ownerSync(advanced.agentId, "c3");
     owner.close();
-    assert.deepEqual(await syncImport(advanced.dir), { imported: 1, kept: 0, discontinuous: 0, unreadable: 0 });
+    assert.deepEqual(await syncImport(advanced.dir), {
+        imported: 1,
+        kept: 0,
+        discontinuous: 0,
+        blocked: 0,
+        unverified: 0,
+    });
     assert.equal(cursor(advanced.dir, advanced.agentId), "c3");
     // An owner cursor that stayed behind (the earlier binary stopped between its two saves) is reported.
     const behind = saved(t, "c1", "c0");
     await syncExport(behind.dir);
-    writeMatrixFile(behind.json, { syncToken: "c4", filter: null, kvStore: {} });
-    assert.deepEqual(await syncImport(behind.dir), { imported: 1, kept: 0, discontinuous: 1, unreadable: 0 });
+    new SimpleFsStorageProvider(behind.json).setSyncToken("c4");
+    assert.deepEqual(await syncImport(behind.dir), {
+        imported: 1,
+        kept: 0,
+        discontinuous: 1,
+        blocked: 0,
+        unverified: 0,
+    });
     // The earlier binary did not advance: the store keeps its cursor, whatever the file's mtime.
     const idle = saved(t, "c5", "c0");
     await syncExport(idle.dir);
     const later = new Date(Date.now() + 3_600_000);
     fs.utimesSync(idle.json, later, later);
-    assert.deepEqual(await syncImport(idle.dir), { imported: 0, kept: 1, discontinuous: 0, unreadable: 0 });
+    assert.deepEqual(await syncImport(idle.dir), { imported: 0, kept: 1, discontinuous: 0, blocked: 0, unverified: 0 });
     assert.equal(cursor(idle.dir, idle.agentId), "c5");
     // Idempotent: the handoffs are closed.
     for (const item of [advanced, behind, idle])
-        assert.deepEqual(await syncImport(item.dir), { imported: 0, kept: 0, discontinuous: 0, unreadable: 0 });
+        assert.deepEqual(await syncImport(item.dir), {
+            imported: 0,
+            kept: 0,
+            discontinuous: 0,
+            blocked: 0,
+            unverified: 0,
+        });
 });
 
 void test("sync-export and sync-import refuse to run as root, so matrix.json never becomes root-owned", async (t) => {
@@ -291,7 +311,7 @@ void test("sync-export and sync-import refuse to run as root, so matrix.json nev
 void test("the service closes a pending handoff at startup, under its lock, before any device syncs", async (t) => {
     const { dir, agentId, json } = saved(t, "c1", "c0");
     await syncExport(dir);
-    writeMatrixFile(json, { syncToken: "c2", filter: null, kvStore: {} });
+    new SimpleFsStorageProvider(json).setSyncToken("c2");
     const stub =
         "import { Server } from 'node:http'; Server.prototype.listen=function(){console.log('LISTEN');throw Error('offline_stop')};";
     const run = spawnSync(
@@ -315,10 +335,166 @@ void test("the service closes a pending handoff at startup, under its lock, befo
     );
     assert.equal(run.stdout.trim(), "LISTEN");
     assert.ok(
-        run.stderr.includes('sync_import_on_start {"imported":1,"kept":0,"discontinuous":1,"unreadable":0}'),
+        run.stderr.includes(
+            'sync_import_on_start {"imported":1,"kept":0,"discontinuous":1,"blocked":0,"unverified":0}',
+        ),
         run.stderr,
     );
     assert.equal(cursor(dir, agentId), "c2");
     // Closed at startup: a manual import afterwards changes nothing.
-    assert.deepEqual(await syncImport(dir), { imported: 0, kept: 0, discontinuous: 0, unreadable: 0 });
+    assert.deepEqual(await syncImport(dir), { imported: 0, kept: 0, discontinuous: 0, blocked: 0, unverified: 0 });
+});
+
+/** The service's startup over `dir`, stopped at listen: stdout says whether it got that far. */
+function startService(dir: string): { stdout: string; stderr: string } {
+    const stub =
+        "import { Server } from 'node:http'; Server.prototype.listen=function(){console.log('LISTEN');throw Error('offline_stop')};";
+    const run = spawnSync(
+        process.execPath,
+        ["--import", "data:text/javascript," + encodeURIComponent(stub), path.join(import.meta.dirname, "server.ts")],
+        {
+            encoding: "utf8",
+            env: {
+                PATH: process.env.PATH,
+                TMPDIR: tmpdir(),
+                HOME: dir,
+                ELEMENT_AGENTS_STATE_DIR: dir,
+                ELEMENT_AGENTS_ALLOWED_USERS: OWNER,
+                MATRIX_ADMIN_TOKEN: "fixture",
+                MATRIX_SERVER_NAME: "test",
+                MATRIX_HOMESERVER: "https://invalid.test",
+                PI_MODEL: "synthetic",
+                OPENAI_API_KEY: "fixture",
+            },
+        },
+    );
+    return { stdout: run.stdout.trim(), stderr: run.stderr };
+}
+
+function awaiting(dir: string, agentId: string, id: string): void {
+    const store = new AgentStore(path.join(dir, "agents.sqlite"));
+    try {
+        store.claimDelegation({
+            agentId,
+            id,
+            requestEventId: "$turn-" + id,
+            taskId: "task-" + id,
+            factoryId: "principal",
+            factoryHash: "f".repeat(64),
+            role: "analista",
+            station: "entregar",
+            modelTier: "hard",
+            argsSha256: "a".repeat(64),
+            needsOwner: true,
+            preview: "",
+            inputsChars: 1,
+            evidenceChars: 1,
+            maxChildrenPerRequest: 4,
+            maxParallelChildren: 2,
+        });
+    } finally {
+        store.close();
+    }
+}
+
+function handoffState(dir: string, agentId: string): unknown {
+    const db = new AgentStore(path.join(dir, "agents.sqlite"));
+    try {
+        return db.database.prepare("SELECT state FROM sync_handoff WHERE agent_id=?").get(agentId)?.state;
+    } finally {
+        db.close();
+    }
+}
+
+function delegationState(dir: string, agentId: string, id: string): string | undefined {
+    const db = new AgentStore(path.join(dir, "agents.sqlite"));
+    try {
+        return db.delegation(agentId, id)?.state;
+    } finally {
+        db.close();
+    }
+}
+
+void test("sync-export refuses while a delegation waits for the owner, and writes nothing", async (t) => {
+    const { dir, agentId, json } = saved(t, "c1", "c0");
+    awaiting(dir, agentId, "aaaa0001");
+    await assert.rejects(syncExport(dir), /sync_export_awaiting_owner/u);
+    const run = spawnSync(process.execPath, [path.join(import.meta.dirname, "turnRecovery.ts"), "sync-export", dir], {
+        encoding: "utf8",
+    });
+    assert.equal(run.status, 1);
+    assert.equal(run.stderr.trim(), "Turn recovery operation refused: sync_export_awaiting_owner");
+    assert.equal(readMatrixFile(json)?.syncToken, "c0");
+    assert.equal(handoffState(dir, agentId), undefined);
+});
+
+void test("an owner decision the earlier binary left pending blocks the handoff and the startup; cancel-awaiting releases it", async (t) => {
+    const { dir, agentId, json } = saved(t, "c1", "c0");
+    assert.equal(await syncExport(dir), 1);
+    // :7 created a delegation waiting for the owner, saved its owner cursor c3 and stopped with matrix.json at c2.
+    awaiting(dir, agentId, "bbbb0001");
+    new SimpleFsStorageProvider(json).setSyncToken("c2");
+    const store = new AgentStore(path.join(dir, "agents.sqlite"));
+    store.ownerSync(agentId, "c3");
+    store.close();
+    // The earlier binary's storage keeps the export mark when it rewrites the file.
+    assert.equal(typeof readMatrixFile(json)?.[exportMark], "string");
+    const blocked = startService(dir);
+    assert.equal(blocked.stdout, "");
+    assert.ok(blocked.stderr.includes("sync_import_blocked awaiting_owner"), blocked.stderr);
+    assert.ok(blocked.stderr.includes("Agent service startup failed sync_handoff_pending"), blocked.stderr);
+    // Nothing changed: the handoff is pending, the cursor is the exported one, the delegation still waits.
+    assert.equal(handoffState(dir, agentId), "pending");
+    assert.equal(cursor(dir, agentId), "c1");
+    assert.equal(delegationState(dir, agentId, "bbbb0001"), "awaiting_owner");
+    await assert.rejects(syncImport(dir), /sync_import_blocked_awaiting_owner/u);
+    assert.equal(handoffState(dir, agentId), "pending");
+    // The operator's way out, with the service stopped.
+    const cancel = spawnSync(
+        process.execPath,
+        [path.join(import.meta.dirname, "turnRecovery.ts"), "cancel-awaiting", dir],
+        { encoding: "utf8" },
+    );
+    assert.equal(cancel.status, 0);
+    assert.equal(cancel.stdout.trim(), '{"cancelled":1}');
+    assert.equal(delegationState(dir, agentId, "bbbb0001"), "aborted");
+    const started = startService(dir);
+    assert.equal(started.stdout, "LISTEN");
+    assert.ok(
+        started.stderr.includes(
+            'sync_import_on_start {"imported":1,"kept":0,"discontinuous":1,"blocked":0,"unverified":0}',
+        ),
+        started.stderr,
+    );
+    assert.equal(cursor(dir, agentId), "c2");
+    assert.equal(handoffState(dir, agentId), "done");
+});
+
+void test("a pending handoff without this export's mark in matrix.json (a mixed copy) is never closed", async (t) => {
+    const { dir, agentId, json } = saved(t, "c1", "c0");
+    await syncExport(dir);
+    // A restore put back agents.sqlite with its pending handoff, beside a matrix.json from another copy.
+    writeMatrixFile(json, { syncToken: "c9", filter: null, kvStore: {} });
+    const refused = startService(dir);
+    assert.equal(refused.stdout, "");
+    assert.ok(refused.stderr.includes("sync_import_unverified"), refused.stderr);
+    assert.equal(handoffState(dir, agentId), "pending");
+    assert.equal(cursor(dir, agentId), "c1");
+    const run = spawnSync(process.execPath, [path.join(import.meta.dirname, "turnRecovery.ts"), "sync-import", dir], {
+        encoding: "utf8",
+    });
+    assert.equal(run.status, 1);
+    assert.equal(run.stderr.trim(), "Turn recovery operation refused: sync_import_unverified");
+    assert.equal(handoffState(dir, agentId), "pending");
+});
+
+void test("the earlier binary saved its owner cursor and stopped before its sync cursor: kept and discontinuous, nothing waiting", async (t) => {
+    const { dir, agentId } = saved(t, "c1", "c0");
+    await syncExport(dir);
+    const store = new AgentStore(path.join(dir, "agents.sqlite"));
+    store.ownerSync(agentId, "c3");
+    store.close();
+    assert.deepEqual(await syncImport(dir), { imported: 0, kept: 1, discontinuous: 1, blocked: 0, unverified: 0 });
+    assert.equal(cursor(dir, agentId), "c1");
+    assert.equal(handoffState(dir, agentId), "done");
 });

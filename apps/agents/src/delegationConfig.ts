@@ -83,5 +83,7 @@ export function describeStartupError(error: unknown): string | undefined {
     if (error instanceof ModelTiersError) return error.code;
     // A provider switch with children still pending: drain the factory with the previous provider first.
     if (error instanceof Error && error.message === "delegation_provider_drain_required") return error.message;
+    // A rollback handoff left pending: the fixed lines before this one say why.
+    if (error instanceof Error && error.message === "sync_handoff_pending") return error.message;
     return undefined;
 }

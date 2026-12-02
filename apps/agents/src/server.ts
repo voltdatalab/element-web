@@ -16,7 +16,7 @@ import { AgentManager } from "./matrix.ts";
 import { createInstallationModels, delegationProviders } from "./pi.ts";
 import { assertTierModels, readModelTiers } from "./modelTiers.ts";
 import { secretBarrierEnabled } from "./secretBarrier.ts";
-import { importHandoffs } from "./turnRecovery.ts";
+import { handoffRefusals, importHandoffs } from "./turnRecovery.ts";
 import { ServiceCodexCredentials } from "./ServiceCodexCredentials.ts";
 import { describeStartupError, loadDelegationFactories, readDelegationConfig } from "./delegationConfig.ts";
 
@@ -177,6 +177,14 @@ export async function main(): Promise<void> {
     // device syncs: the earlier binary has stopped, since it held the same lock.
     const handoff = importHandoffs(stateDir, store.database);
     if (handoff && Object.values(handoff).some(Boolean)) console.error("sync_import_on_start", JSON.stringify(handoff));
+    // A handoff left pending (an owner decision possibly in history, or a matrix.json from another copy): never sync.
+    const refusals = handoffRefusals(handoff);
+    if (refusals.length) {
+        for (const line of refusals) console.error(line);
+        store.close();
+        await release();
+        throw new Error("sync_handoff_pending");
+    }
     const manager = new AgentManager(
         {
             homeserver,
