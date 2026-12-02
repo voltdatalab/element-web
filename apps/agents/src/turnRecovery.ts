@@ -109,6 +109,7 @@ export async function downgradeTurns(folder: string, factoryOnly = false): Promi
             if (db.prepare("SELECT 1 FROM turn_recovery_counts LIMIT 1").get()) throw new Error("turns_not_drained");
             // An older binary neither reconciles a command nor releases its VM: both must be settled first.
             if (
+                !factoryOnly &&
                 db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='machine_commands'").get() &&
                 db
                     .prepare("SELECT 1 FROM machine_commands WHERE state='reserved' OR release_state='pending' LIMIT 1")

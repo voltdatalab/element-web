@@ -461,7 +461,7 @@ void test("run_command store: additive tables; the :7 binary delivers a settled 
     reopened.close();
 });
 
-void test("run_command store: downgrade waits for open commands and pending releases", async (t) => {
+void test("run_command store: only the full downgrade waits for open commands and pending releases", async (t) => {
     const f = storeFixture(t);
     f.turn("$turn");
     const callId = commandCallId(f.agent.id, "$turn", "p1");
@@ -469,6 +469,8 @@ void test("run_command store: downgrade waits for open commands and pending rele
     f.store.commandUncertain(callId, blockedTurnAnswer, true);
     assert.ok(f.store.beginDelivery("$turn"));
     f.store.delivered("$turn");
+    // factory-off keeps this binary, which still reconciles and releases.
+    await downgradeTurns(f.dir, true);
     await assert.rejects(downgradeTurns(f.dir), /machine_commands_not_drained/);
     f.store.releaseDone(callId);
     await downgradeTurns(f.dir);
