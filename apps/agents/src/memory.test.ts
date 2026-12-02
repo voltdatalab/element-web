@@ -746,6 +746,49 @@ void test("memory: the :7 binary only delivers the fixed replies of memory contr
     assert.deepEqual(after.slice(0, 2), before.slice(0, 2));
 });
 
+void test("memory: after a real compaction the block still leads the system prompt and the generation can write", async (t) => {
+    const f = setup(t);
+    await f.owner("$a", "!clawdia memoria lembrar Nota que sobrevive à compactação");
+    const seen: Message[][] = [];
+    const conversation = await dmConversation(t, f, [
+        fauxAssistantMessage("primeira"),
+        fauxAssistantMessage("segunda"),
+        // The summarizer.
+        fauxAssistantMessage("Resumo da conversa."),
+        (context) => {
+            seen.push(context.messages);
+            return fauxAssistantMessage(fauxToolCall("remember", { note: "Depois do resumo" }), {
+                stopReason: "toolUse",
+            });
+        },
+        (context) => {
+            seen.push(context.messages);
+            return fauxAssistantMessage("feito");
+        },
+    ]);
+    await turn(f, conversation, "$t1", "um");
+    f.store.answer("$t1", "primeira");
+    await turn(f, conversation, "$t2", "dois");
+    f.store.answer("$t2", "segunda");
+    await conversation.compact(1);
+    const pi = new DatabaseSync(path.join(f.dir, "pi.sqlite"), { readOnly: true });
+    try {
+        assert.equal(
+            pi.prepare("SELECT count(*) AS n FROM entries WHERE json_extract(record,'$.kind')='pi.compaction'").get()
+                ?.n,
+            1,
+        );
+    } finally {
+        pi.close();
+    }
+    assert.equal(await turn(f, conversation, "$t3", "três"), "feito");
+    assert.deepEqual(
+        blockLines(systemBlock(seen[0])).map((line) => line.texto),
+        ["Nota que sobrevive à compactação"],
+    );
+    assert.deepEqual(toolResults(seen[1]), ["ok m2 v1"]);
+});
+
 void test("memory: a child conversation never opens with the memory extension", async (t) => {
     const f = setup(t);
     await assert.rejects(
