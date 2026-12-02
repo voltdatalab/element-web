@@ -17,7 +17,7 @@ import { AgentMatrixClient } from "./AgentMatrixClient.ts";
 import { loadFactory } from "./FactoryManifest.ts";
 import { AgentManager } from "./matrix.ts";
 import { PiConversation } from "./pi.ts";
-import { agentsOff, ensureLedgerSchema, ledgerReport, RoomLedger } from "./roomLedger.ts";
+import { agentsOff, ensureLedgerSchema, ledgerReport, RoomLedger, type LedgerReport } from "./roomLedger.ts";
 import type { RoomGrant, SharingSync } from "./roomSharingTypes.ts";
 import { AgentStore, type Agent } from "./store.ts";
 import { downgradeTurns } from "./turnRecovery.ts";
@@ -117,8 +117,13 @@ function fixture(t: TestContext, options: { grantC?: boolean } = {}) {
         );
     const turns = (epoch: number) =>
         one<{ n: number }>("SELECT count(*) AS n FROM room_epoch_turns WHERE room_id=? AND epoch_seq=?", ROOM, epoch).n;
+    /** A counter summed over its contexts (`name` and `name:<context>`). */
     const counter = (name: string) =>
-        one<{ value: number } | undefined>("SELECT value FROM room_ledger_counters WHERE name=?", name)?.value ?? 0;
+        one<{ value: number | null }>(
+            "SELECT sum(value) AS value FROM room_ledger_counters WHERE name=? OR name LIKE ?",
+            name,
+            `${name}:%`,
+        ).value ?? 0;
     return {
         dir,
         store,
@@ -214,7 +219,7 @@ void test("ledger P1.1: losing the chronicler refuses positioned mentions until 
         },
     );
     assert.equal(f.turns(epoch), 0);
-    assert.equal(ledgerReport(f.dir).chronicle_invalid_refusals, 1);
+    assert.deepEqual(ledgerReport(f.dir, f.clock.wall).contexts.troca.receipts, { "refused:cronista_invalido": 1 });
 });
 
 void test("ledger P1.1: a chronicler lease that lapses by time refuses positioned mentions", (t) => {
@@ -515,21 +520,147 @@ void test("ledger shadow: a failing schema disables the shadow without throwing"
     assert.equal(logs.mock.callCount(), 1);
 });
 
-void test("ledger report: counts only, without IDs, through the turn recovery CLI", (t) => {
+void test("ledger report: contexts apart, pending sightings in the denominator, chronicler validity, no IDs", (t) => {
     const f = fixture(t);
     chronicled(f);
-    f.sync(f.A, [f.ev("$c1", botOf(f.C), [f.A])]);
+    // B sees s1 before A positions it; s2 is still unpositioned.
+    f.sync(f.B, [f.ev("$s1", P)]);
+    f.sync(f.A, [f.ev("$s1", P), f.ev("$c1", botOf(f.C), [f.A])]);
+    f.clock.mono += 2_000;
+    f.sync(f.B, [f.ev("$s2", P)]);
+    let report = ledgerReport(f.dir, f.clock.wall + 1_000);
+    assert.equal(report.schema.state, "ok");
+    assert.deepEqual(report.rooms, { chronicled: 1, valid: 1, revoked: 0, expired: 0, paused: 0, person_epoch: 1 });
+    assert.deepEqual(
+        { ...report.contexts.normal },
+        {
+            coverage: 0.5,
+            covered: 1,
+            expired: 0,
+            pending: 1,
+            latency: { le_5s: 1 },
+            receipts: { admitted: 1 },
+            simulated_notices: 0,
+            window_person: 0,
+        },
+    );
+    assert.deepEqual(report.pending, {
+        sightings: 1,
+        oldest_sighting_s: 1,
+        waiting_receipts: 0,
+        oldest_waiting_s: null,
+    });
+    assert.equal(report.counters.terms_new, 1);
+    // The wall-clock lease lapses: the room counts as expired and its pending sighting moves to `troca`.
+    report = ledgerReport(f.dir, f.clock.wall + 91_000);
+    assert.deepEqual([report.rooms.valid, report.rooms.expired], [0, 1]);
+    assert.deepEqual([report.contexts.normal.pending, report.contexts.troca.pending], [0, 1]);
+    assert.equal(report.contexts.normal.coverage, 1);
+    assert.equal(report.contexts.troca.coverage, 0);
+    // Revoked: the refusal is counted under `troca`, never with normal traffic.
     f.store.roomControl(f.A.id, "$revoke", ROOM, "revoke");
     f.deliver(f.B, "$c1", botOf(f.C));
+    report = ledgerReport(f.dir, f.clock.wall + 1_000);
+    assert.deepEqual([report.rooms.valid, report.rooms.revoked], [0, 1]);
+    assert.deepEqual(report.contexts.troca.receipts, { "refused:cronista_invalido": 1 });
+    assert.deepEqual(report.contexts.normal.receipts, { admitted: 1 });
     const run = spawnSync(process.execPath, [path.join(import.meta.dirname, "turnRecovery.ts"), "agents", f.dir], {
         encoding: "utf8",
     });
     assert.equal(run.status, 0);
-    const report = JSON.parse(run.stdout) as ReturnType<typeof ledgerReport>;
-    assert.deepEqual(report.receipts, { "admitted": 1, "refused:cronista_invalido": 1 });
-    assert.equal(report.counters.terms_new, 1);
-    assert.deepEqual(report.rooms, { chronicled: 1, paused: 0, person_epoch: 1 });
-    for (const secret of [f.A.id, f.B.id, ROOM, "$c1", P]) assert.ok(!run.stdout.includes(secret), secret);
+    assert.equal((JSON.parse(run.stdout) as LedgerReport).schema.state, "ok");
+    for (const secret of [f.A.id, f.B.id, ROOM, "$c1", "$s2", P]) assert.ok(!run.stdout.includes(secret), secret);
+});
+
+void test("ledger report: the schema state is explicit when the first migration fails or never ran", (t) => {
+    const dir = mkdtempSync(path.join(tmpdir(), "room-ledger-failed-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const store = new AgentStore(path.join(dir, "agents.sqlite"));
+    t.after(() => store.close());
+    assert.equal(ledgerReport(dir).schema.state, "ausente");
+    // A conflicting table makes the migration fail after the status table exists.
+    store.database.exec("CREATE TABLE room_agent_receipts (x TEXT)");
+    const logs = t.mock.method(console, "error", () => {});
+    const shadow = new RoomLedger(store.database, { serverName: "test" });
+    shadow.observe("agent", { next_batch: "x" }, () => null);
+    assert.deepEqual(logs.mock.calls[0]?.arguments, ["Room ledger operation failed", "schema"]);
+    const report = ledgerReport(dir);
+    assert.equal(report.schema.state, "falhou");
+    assert.match(report.schema.error ?? "", /no such column/u);
+    assert.ok(report.schema.at);
+    assert.equal(store.database.prepare("SELECT 1 FROM sqlite_master WHERE name='room_chronicle'").get(), undefined);
+});
+
+void test("ledger P2: the replay of a resume batch with a reset cursor (since null) reuses the same pause", (t) => {
+    const f = fixture(t);
+    chronicled(f);
+    f.clock.mono += 91_000;
+    f.ledger.completed(f.B.id);
+    // B's cursor was reset (filter recreated): its resume batch has no previous token.
+    const history = [f.ev("$p1", P), f.ev("$c1", botOf(f.C), [f.B])];
+    f.sync(f.B, history, { prev: null });
+    const pause = f.chronicle().current_epoch;
+    assert.equal(f.epochKind(pause), "pausa");
+    assert.equal(f.counter("simulated_notices"), 1);
+    // Crash after the ledger write, before the SDK persists the cursor: the same batch, since null again.
+    f.sync(f.B, [...history, f.ev("$p2", P), f.ev("$c2", botOf(f.C), [f.B])], { prev: null });
+    assert.equal(f.chronicle().current_epoch, pause);
+    assert.deepEqual([f.position("$p2")!.epoch_seq, f.position("$p2")!.opens_epoch], [pause, 0]);
+    assert.equal(f.receipt(f.B, "$c2")!.reason, "fora_da_epoca");
+    assert.equal(f.counter("simulated_notices"), 1);
+    assert.equal(f.counter("resumes_replayed"), 1);
+    assert.equal(f.counter("resumes_gap"), 0);
+});
+
+void test("ledger P2: after agents-off, the same chronicler's continuous batch starts with a pause", async (t) => {
+    const f = fixture(t);
+    const epoch = chronicled(f);
+    assert.deepEqual(await agentsOff(f.dir), { dropped: 0, refused: 0 });
+    f.restart();
+    f.sync(f.A, [f.ev("$c1", botOf(f.C), [f.A])]);
+    assert.equal(f.chronicle().term, 1);
+    const pause = f.chronicle().current_epoch;
+    assert.notEqual(pause, epoch);
+    assert.equal(f.epochKind(pause), "pausa");
+    assert.equal(f.receipt(f.A, "$c1")!.reason, "fora_da_epoca");
+    assert.equal(f.counter("resumes_forced"), 1);
+    // The marker is consumed: the next continuous batch is normal and a person reopens the budget.
+    f.sync(f.A, [f.ev("$p", P), f.ev("$c2", botOf(f.C), [f.A])]);
+    assert.equal(f.epochKind(f.chronicle().current_epoch), "pessoa");
+    assert.equal(f.receipt(f.A, "$c2")!.state, "admitted");
+});
+
+void test("ledger P2: a v11 redaction seen before its target marks the target and keeps it from opening an epoch", (t) => {
+    const f = fixture(t);
+    const epoch = chronicled(f);
+    f.sync(f.A, [{ event_id: "$r", sender: P, type: "m.room.redaction", content: { redacts: "$late" }, to: [] }]);
+    f.sync(f.A, [f.ev("$late", P), f.ev("$c", botOf(f.C), [f.A])]);
+    assert.equal(f.chronicle().current_epoch, epoch);
+    assert.deepEqual(
+        { ...f.store.database.prepare("SELECT opens_epoch,redacted FROM room_ledger WHERE event_id='$late'").get() },
+        { opens_epoch: 0, redacted: 1 },
+    );
+    assert.equal(f.receipt(f.A, "$c")!.state, "admitted");
+});
+
+void test("ledger P2: per-decision counts use the epoch index, not the room's history", (t) => {
+    const f = fixture(t);
+    const plan = (sql: string) =>
+        (f.store.database.prepare(`EXPLAIN QUERY PLAN ${sql}`).all("!r", 1, "a") as { detail: string }[])
+            .map((row) => row.detail)
+            .join(" ");
+    for (const sql of ["SELECT count(*) AS total FROM room_epoch_turns WHERE room_id=? AND epoch_seq=? AND agent_id=?"])
+        assert.match(plan(sql), /USING COVERING INDEX room_epoch_turns_epoch/u);
+    assert.match(
+        (
+            f.store.database
+                .prepare("EXPLAIN QUERY PLAN SELECT count(*) FROM room_turn_window WHERE room_id=? AND at_wall>?")
+                .all("!r", 1) as { detail: string }[]
+        )
+            .map((row) => row.detail)
+            .join(" "),
+        /room_turn_window_at/u,
+    );
 });
 
 /** A real client, so `processSync` runs through both of its paths; decryption is simulated by the emitter. */
