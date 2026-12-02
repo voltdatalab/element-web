@@ -696,12 +696,42 @@ void test("a passing failure runs the whole flow again until it succeeds", async
     assertQuiet();
 });
 
-void test("retries are limited", async (t) => {
-    const { server, keep } = fixture(t);
+void test("retries are limited and the last log line says the run gave up", async (t) => {
+    const { server, keep, logs } = fixture(t);
     server.override = () => ({ status: 500, body: {} });
     assert.deepEqual(await keep(), { outcome: "failed", pauses: [...crossSigningRetryDelays] });
     assert.equal(crossSigningRetryDelays.length, 5);
     assert.equal(server.calls.length, 6);
+    assert.equal(logs.filter((line) => line.endsWith("failed keys_query_http_500")).length, 6);
+    assert.equal(logs.at(-1), `Agent cross-signing ${agentId} retries_exhausted attempts=6`);
+});
+
+void test("a refused signature ends the run, and an unusable answer is retried", async (t) => {
+    const { server, keep, logs, assertQuiet } = fixture(t);
+    server.override = (route) =>
+        route === signaturesPath
+            ? { status: 200, body: { failures: { [userId]: { [deviceId]: { errcode: "M_INVALID_SIGNATURE" } } } } }
+            : undefined;
+    assert.deepEqual(await keep(), { outcome: "failed", pauses: [] });
+    assert.match(logs.at(-1)!, /failed signature_upload_rejected/);
+    let unusable = 1;
+    server.override = (route) =>
+        route === signaturesPath && unusable-- > 0 ? { status: 200, body: undefined } : undefined;
+    assert.deepEqual(await keep(), { outcome: "signed", pauses: [crossSigningRetryDelays[0]] });
+    assert.ok(logs.some((line) => line.includes("failed signature_upload_unusable")));
+    assertQuiet();
+});
+
+void test("a local error ends the run without a request that writes", async (t) => {
+    const { store, server, keep, logs } = fixture(t);
+    // A stored seed that cannot be used fails the same way on every attempt.
+    store.saveCrossSigningSeeds(agentId, { userId, master: "AAAA", selfSigning: "AAAA", userSigning: "AAAA" });
+    assert.deepEqual(await keep(), { outcome: "failed", pauses: [] });
+    assert.deepEqual(
+        server.calls.map((call) => call.path),
+        [queryPath],
+    );
+    assert.equal(logs.at(-1), `Agent cross-signing ${agentId} failed local_keys_local_error`);
 });
 
 void test("a terminal result is not retried", async (t) => {
@@ -819,7 +849,7 @@ void test("rejected signatures and unusable answers are failures", async (t) => 
     assert.match(logs.at(-1)!, /signature_upload_rejected/);
     for (const [answer, code] of [
         [{ status: 500, body: {} }, /signature_upload_http_500/],
-        [{ status: 200, body: undefined }, /signature_upload_rejected/],
+        [{ status: 200, body: undefined }, /signature_upload_unusable/],
     ] as const) {
         server.override = (route) => (route === signaturesPath ? answer : undefined);
         assert.equal(await run(), "failed");
@@ -1139,5 +1169,31 @@ void test("closing cancels a pending retry at once and nothing is sent afterward
     await sleep(500);
     // Any further attempt would send its requests and log its result.
     assert.deepEqual(server.writes(), [identityPath]);
+    assert.equal(logs.filter((line) => line.startsWith("Agent cross-signing")).length, 1);
+});
+
+void test("a start that fails after its client started leaves no signing run, and the next start signs once", async (t) => {
+    const { store, server, logs, manager, clients, agent } = realAgent(t);
+    const homeserver = await listen(t, server, () => false);
+    const status = store.status.bind(store);
+    let refused = false;
+    // The last step of a start that can fail, after the client itself started.
+    t.mock.method(store, "status", (id: string, value: Parameters<AgentStore["status"]>[1]) => {
+        if (value === "ready" && !refused) {
+            refused = true;
+            throw new Error("synthetic status failure");
+        }
+        status(id, value);
+    });
+    const running = manager(homeserver);
+    await assert.rejects(running.ensure(agent), /synthetic status failure/);
+    // A stray run would have sent its requests and logged its result by now.
+    await sleep(300);
+    assert.deepEqual(server.writes(), []);
+    assert.equal(logs.filter((line) => line.startsWith("Agent cross-signing")).length, 0);
+    await running.ensure(store.get(agent.id)!);
+    await until(() => logs.some((line) => line.includes(`${agent.id} published`)));
+    assert.equal(clients.length, 2);
+    assert.deepEqual(server.writes(), [identityPath, signaturesPath]);
     assert.equal(logs.filter((line) => line.startsWith("Agent cross-signing")).length, 1);
 });

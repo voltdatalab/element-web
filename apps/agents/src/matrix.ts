@@ -62,7 +62,8 @@ export class AgentManager {
     private readonly children = new Map<string, FactoryChildren>();
     private readonly draining = new Map<string, Promise<void>>();
     private readonly notifying = new Map<string, Promise<void>>();
-    private readonly signing = new Set<Promise<unknown>>();
+    /** One cross-signing run per agent, awaited by `close()`. */
+    private readonly signing = new Map<string, Promise<unknown>>();
     private readonly shutdown = new AbortController();
     private closing = false;
 
@@ -389,9 +390,10 @@ export class AgentManager {
                 },
             );
             await bot.start();
-            this.crossSign(agent, botId, bot);
             if (!machine || this.store.machineProvisioned(agent.id)) this.store.status(agent.id, "ready");
             void this.drain(agent, bot);
+            // Last: nothing after it can fail this start, so a failed start never leaves a signing run behind.
+            this.crossSign(agent, botId, bot);
             return bot;
         } catch (error) {
             bot.stop();
@@ -410,6 +412,9 @@ export class AgentManager {
 
     /** Sign the started device with the agent's own identity, without delaying or failing the agent. */
     private crossSign(agent: Agent, userId: string, bot: MatrixClient): void {
+        // A started client is kept for the manager's life, so a second run for the same agent would only repeat the
+        // first one's requests; none starts once shutdown began either.
+        if (this.closing || this.signing.has(agent.id)) return;
         const work: Promise<unknown> = keepCrossSigning(
             {
                 agentId: agent.id,
@@ -420,8 +425,8 @@ export class AgentManager {
                 request: homeserverRequest(this.config.homeserver, agent.bot_token!, this.shutdown.signal),
             },
             { signal: this.shutdown.signal, wait: (ms, signal) => this.crossSigningPause(ms, signal) },
-        ).finally(() => this.signing.delete(work));
-        this.signing.add(work);
+        ).finally(() => this.signing.delete(agent.id));
+        this.signing.set(agent.id, work);
     }
 
     /** Drain control notices even while the originating model turn is blocked. */
@@ -630,6 +635,6 @@ export class AgentManager {
         }
         await Promise.all([...this.sharing.values()].map((sharing) => sharing.close()));
         await Promise.all([...this.conversations.values()].map((conversation) => conversation.close()));
-        await Promise.all([...this.draining.values(), ...this.notifying.values(), ...this.signing]);
+        await Promise.all([...this.draining.values(), ...this.notifying.values(), ...this.signing.values()]);
     }
 }

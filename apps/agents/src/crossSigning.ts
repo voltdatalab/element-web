@@ -236,7 +236,8 @@ export function retryPause(ms: number, signal: AbortSignal): Promise<void> {
 
 /**
  * Run `ensureCrossSigning`, and after a failure that may pass (network, timeout, 5xx, 429, unusable answer) run the
- * whole flow again after each pause of `crossSigningRetryDelays`. Any other result ends the run.
+ * whole flow again after each pause of `crossSigningRetryDelays`. Any other result ends the run, including a signature
+ * the homeserver refused and a local error (database, stored seed), which would only repeat.
  */
 export async function keepCrossSigning(
     options: CrossSigningOptions,
@@ -244,8 +245,13 @@ export async function keepCrossSigning(
 ): Promise<CrossSigningOutcome> {
     for (let retries = 0; ; retries++) {
         const { outcome, retry } = await attemptCrossSigning(options);
+        if (!retry || signal.aborted) return outcome;
         const delay = crossSigningRetryDelays[retries];
-        if (!retry || delay === undefined || signal.aborted) return outcome;
+        if (delay === undefined) {
+            // Tells a run that gave up from a failure that is still being retried.
+            console.error("Agent cross-signing", options.agentId, "retries_exhausted", `attempts=${retries + 1}`);
+            return outcome;
+        }
         // A pause only rejects when it is aborted.
         await wait(delay, signal).catch(() => undefined);
         if (signal.aborted) return outcome;
@@ -253,7 +259,17 @@ export async function keepCrossSigning(
 }
 
 async function attemptCrossSigning(options: CrossSigningOptions): Promise<Attempt> {
-    const { agentId, userId, deviceId, localDevice, store, request } = options;
+    const { agentId, userId, deviceId, localDevice, store } = options;
+    /** Set when a request throws (network, timeout, abort); any other thrown error is local and would only repeat. */
+    let requestThrew = false;
+    const request: CrossSigningRequest = async (endpoint, body) => {
+        try {
+            return await options.request(endpoint, body);
+        } catch (error) {
+            requestThrew = true;
+            throw error;
+        }
+    };
     const report = (outcome: CrossSigningOutcome, ...details: string[]): Attempt => {
         const log =
             outcome === "failed"
@@ -346,8 +362,11 @@ async function attemptCrossSigning(options: CrossSigningOptions): Promise<Attemp
         const upload = await request(signaturesEndpoint, { [userId]: { [deviceId]: signed } });
         if (upload.status !== 200) return httpFailure(upload.status, ...ids);
         const rejected = field(upload.body, "failures");
-        if (!isRecord(upload.body) || (rejected !== undefined && (!isRecord(rejected) || Object.keys(rejected).length)))
-            return report("failed", `${step}_rejected`, ...ids);
+        if (!isRecord(upload.body) || (rejected !== undefined && !isRecord(rejected)))
+            return report("failed", `${step}_unusable`, ...ids);
+        // A refused signature (for example M_INVALID_SIGNATURE) would only be refused again.
+        if (isRecord(rejected) && Object.keys(rejected).length)
+            return { ...report("failed", `${step}_rejected`, ...ids), retry: false };
 
         // An empty `failures` proves nothing: Synapse skips a device that already has a signature under this key
         // ID, even an invalid one.
@@ -376,6 +395,7 @@ async function attemptCrossSigning(options: CrossSigningOptions): Promise<Attemp
         return report(publish ? "published" : "signed", ...ids);
     } catch {
         // The error itself is not logged: it may carry request or key material.
-        return report("failed", `${step}_error`);
+        if (requestThrew) return report("failed", `${step}_error`);
+        return { ...report("failed", `${step}_local_error`), retry: false };
     }
 }
