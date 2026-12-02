@@ -318,6 +318,8 @@ function managerFixture(
     t: TestContext,
     statusSend?: () => Promise<unknown>,
     encrypt: (content: { msgtype?: string }) => Promise<unknown> = async (content) => content,
+    /** Each membership lookup takes one turn of the event loop, as a real request would. */
+    slowMembers = false,
 ) {
     const dir = mkdtempSync(path.join(tmpdir(), "turn-status-dm-"));
     const store = new AgentStore(path.join(dir, "agents.sqlite"));
@@ -342,7 +344,10 @@ function managerFixture(
     const client = Object.assign(new EventEmitter(), {
         start: async () => {},
         stop: () => {},
-        getJoinedRoomMembers: async () => [agent.owner, self],
+        getJoinedRoomMembers: async () => {
+            if (slowMembers) await new Promise<void>((resolve) => setImmediate(resolve));
+            return [agent.owner, self];
+        },
         typing: async (_room: string, typing: boolean) => void log.push(`typing:${typing}`),
         crypto: { encryptRoomEvent: async (_r: string, _t: string, body: { msgtype?: string }) => encrypt(body) },
         doRequest: async (
@@ -496,14 +501,21 @@ void test("DM restart: a key request held by the status never holds the pending 
     const keys = new Promise<void>((resolve) => {
         release = resolve;
     });
-    const f = managerFixture(t, undefined, (content) => {
-        const run = locked.then(async () => {
-            if (content.msgtype === "m.notice") await keys;
-            return content;
-        });
-        locked = run.catch(() => undefined);
-        return run;
-    });
+    // Startup reconciliation is queued before the drain, and the drain looks the members up twice before
+    // encrypting: without the priority rule the status encrypts first.
+    const f = managerFixture(
+        t,
+        undefined,
+        (content) => {
+            const run = locked.then(async () => {
+                if (content.msgtype === "m.notice") await keys;
+                return content;
+            });
+            locked = run.catch(() => undefined);
+            return run;
+        },
+        true,
+    );
     f.store.admit(f.agent, "$turn", "pedido");
     f.store.beginExecution("$turn");
     f.store.answer("$turn", "resposta pronta");
