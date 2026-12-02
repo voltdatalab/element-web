@@ -23,9 +23,14 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
     (cd "$root/apps/web" && pnpm build)
 fi
 
+# One id for this run, which every test records; see playwright.config.ts.
+run_id="$(node -p 'require("node:crypto").randomUUID()')"
+echo "Run: $run_id"
+
 docker run --rm --init --ipc=host --dns 127.0.0.1 \
     -v "$root:/repo:ro" -v "$output:/output" -w /repo \
     -e ARTIFACT_GATE_DNS=1 -e ARTIFACT_GATE_OUTPUT=/output -e ARTIFACT_GATE_SCRIPTS="${ARTIFACT_GATE_SCRIPTS:-0}" \
+    -e ARTIFACT_GATE_RUN_ID="$run_id" \
     "mcr.microsoft.com/playwright:v$version-noble" \
     node node_modules/@playwright/test/cli.js test -c apps/web/playwright/artifact-gate/playwright.config.ts "$@" ||
     status=$?

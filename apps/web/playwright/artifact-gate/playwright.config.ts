@@ -5,6 +5,8 @@ SPDX-License-Identifier: AGPL-3.0-only
 Please see LICENSE in the repository root for full details.
 */
 
+import { randomUUID } from "node:crypto";
+
 import { defineConfig, devices } from "@playwright/test";
 
 import { APP_PORT } from "./baits";
@@ -16,6 +18,10 @@ import { DEVICES, FIREFOX_USER_PREFS, SPEC_FILE, TEST_TIMEOUT } from "./gateConf
  */
 const outputDir = process.env.ARTIFACT_GATE_OUTPUT ?? "/tmp/artifact-gate";
 
+// One id per run, which the report's metadata carries and every test records: the verdict refuses a report whose
+// tests do not all come from the run it describes. `run-in-docker.sh` makes it; the workers inherit it.
+process.env.ARTIFACT_GATE_RUN_ID ??= randomUUID();
+
 export default defineConfig({
     testDir: ".",
     testMatch: SPEC_FILE,
@@ -23,6 +29,7 @@ export default defineConfig({
     // The baits are shared, so one artifact at a time: a record is attributed to whichever case is running.
     workers: 1,
     fullyParallel: false,
+    metadata: { runId: process.env.ARTIFACT_GATE_RUN_ID },
     // One attempt per test, and a test that passes only on another attempt fails the run: the verdict refuses
     // a report with retries or flaky tests (see `reportSchema.ts`).
     retries: 0,

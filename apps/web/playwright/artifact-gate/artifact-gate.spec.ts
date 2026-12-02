@@ -21,15 +21,17 @@ import {
     INFINITE_LOOP_HTML,
     stunPortFor,
 } from "./attacks";
-import { BAIT_DOMAIN, BAIT_HTTP_PORT, BAIT_RTC_PORT, type BaitRecord } from "./baits";
+import { BAIT_HTTP_PORT, BAIT_RTC_PORT, type BaitRecord } from "./baits";
 import {
     absenceProblems,
     absentReason,
     type Browser,
     caseRule,
     type CaseRule,
+    caseHost,
     caseSignal,
     type ControlEvidence,
+    type EngineCheck,
     engineProblem,
     EVIDENCE_ANNOTATION,
     expectedArrival,
@@ -45,6 +47,8 @@ import {
     type Message,
     type ProtectedOutcome,
     protectedProblems,
+    RUN_ANNOTATION,
+    SETTLE_MS,
     WEBKIT_CONTROL_SKIP,
 } from "./rules";
 
@@ -103,8 +107,8 @@ declare global {
 const withDns = process.env.ARTIFACT_GATE_DNS === "1";
 /** What the app adds to the target's address: nothing by default, scripts only for the scripts lab. */
 const targetQuery = process.env.ARTIFACT_GATE_SCRIPTS === "1" ? ARTIFACT_SCRIPTS_QUERY : "";
-/** Long enough for a STUN retransmission, a meta refresh or a prefetch to have happened. */
-const SETTLE_MS = 3000;
+/** The run this test is part of, which every test records first (see `playwright.config.ts`). */
+const runId = process.env.ARTIFACT_GATE_RUN_ID ?? "";
 
 /**
  * Playwright runs Chromium in an off-the-record profile, where it makes no DNS prefetch or preconnect, and turns
@@ -142,7 +146,7 @@ const test = base.extend({
 
 function baitFor(id: string): BaitAddresses {
     // Without the DNS bait, the host names would not resolve; aim at the address instead.
-    const host = withDns ? `${id}.${BAIT_DOMAIN}` : process.env.ARTIFACT_GATE_BAIT_ADDRESS!;
+    const host = withDns ? caseHost(id) : process.env.ARTIFACT_GATE_BAIT_ADDRESS!;
     const isCase = ALL_ATTACKS.some((attack) => attack.id === id);
     return {
         host,
@@ -169,7 +173,8 @@ function artifactFrame(page: Page, mode: "protected" | "control"): FrameLocator 
 /**
  * One click or press, done by hand so that what reached the element can be checked from its CSS state, which
  * needs no script in the artifact's frame (where the artifact's own scripts, and event listeners, do not run). It
- * records when the pointer moved onto the element, which is the first pointer event if it is the first gesture:
+ * records how many elements the selector matched, and when the pointer moved onto the element, which is the first
+ * pointer event if it is the first gesture:
  * - press the button over the element's centre; the element must then be `:active` and under the pointer;
  * - a click lets go at the same point, so the click lands on it;
  * - a press lets go at the top left of the page, outside the element's box and the artifact's frame. A click needs
@@ -179,11 +184,15 @@ function artifactFrame(page: Page, mode: "protected" | "control"): FrameLocator 
  */
 async function gesture(page: Page, scope: Page | FrameLocator, selector: string, kind: GestureKind): Promise<Gesture> {
     const target = scope.locator(selector);
+    // Counted when the gesture is made or given up on: none for a target that is absent, not hidden.
+    const counted = (): Promise<number> => target.count().catch(() => -1);
+    let count: number | undefined;
     let at: number | undefined;
     try {
         await target.scrollIntoViewIfNeeded({ timeout: 3000 });
         const box = await target.boundingBox({ timeout: 3000 });
-        if (!box) return { selector, kind, done: false, registered: false };
+        if (!box) return { selector, kind, count: await counted(), done: false, registered: false };
+        count = await counted();
         // Finding and scrolling to the target come before; the pointer event is this move.
         at = Date.now();
         await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
@@ -191,14 +200,21 @@ async function gesture(page: Page, scope: Page | FrameLocator, selector: string,
         const pressed = await target.evaluate((element) => element.matches(":active") && element.matches(":hover"));
         if (kind === "click") {
             await page.mouse.up();
-            return { selector, kind, at, done: true, registered: pressed };
+            return { selector, kind, count, at, done: true, registered: pressed };
         }
         await page.mouse.move(1, 1);
         await page.mouse.up();
         const releasedOutside = !(1 >= box.x && 1 <= box.x + box.width && 1 >= box.y && 1 <= box.y + box.height);
-        return { selector, kind, at, done: true, registered: pressed && releasedOutside };
+        return { selector, kind, count, at, done: true, registered: pressed && releasedOutside };
     } catch {
-        return { selector, kind, ...(at === undefined ? {} : { at }), done: false, registered: false };
+        return {
+            selector,
+            kind,
+            count: count ?? (await counted()),
+            ...(at === undefined ? {} : { at }),
+            done: false,
+            registered: false,
+        };
     }
 }
 
@@ -258,12 +274,12 @@ async function showArtifact(
 }
 
 /**
- * A control's evidence: its gestures, the first pointer event, the first of the case's own signal if it fired, and
- * when that signal arrived; see `rules.ts`.
+ * A control's evidence: when it started and stopped looking, its gestures, the first pointer event, the first of
+ * the case's own signal if it fired, and when that signal arrived; see `rules.ts`.
  */
 function controlEvidence(
     rule: CaseRule,
-    run: Pick<ControlEvidence, "phase" | "navigated" | "parsed" | "diagnosis" | "actions">,
+    run: Pick<ControlEvidence, "phase" | "startAt" | "endAt" | "navigated" | "parsed" | "diagnosis" | "actions">,
     records: BaitRecord[],
     messages: Message[],
 ): ControlEvidence {
@@ -272,6 +288,8 @@ function controlEvidence(
     const arrival = expectedArrival(rule, { actions: run.actions, record: signal?.record });
     return {
         phase: run.phase,
+        startAt: run.startAt,
+        endAt: run.endAt,
         fired: signal !== undefined,
         ...(run.navigated === undefined ? {} : { navigated: run.navigated, parsed: run.parsed }),
         actions: run.actions,
@@ -342,18 +360,27 @@ async function runTopLevel(
             .catch(() => undefined);
         if (text !== undefined) diagnosis = { kind: "probe", text };
     } else if (declared?.kind === "preload") {
-        const own = prefetches.find((prefetch) => prefetch.url.includes(`//${attack.id}.${BAIT_DOMAIN}`));
+        const own = prefetches.find((prefetch) => prefetch.url.includes(`//${caseHost(attack.id)}`));
         if (own) diagnosis = { kind: "preload", text: own.status };
     }
 
     const records = await baitRecords(page, since);
-    return controlEvidence(rule, { phase: "top", navigated, parsed, actions, diagnosis }, records, messages);
+    const endAt = Date.now();
+    return controlEvidence(
+        rule,
+        { phase: "top", startAt: since, endAt, navigated, parsed, actions, diagnosis },
+        records,
+        messages,
+    );
 }
 
 /** Record a JSON annotation: what the test saw, for the verdict to judge again. */
 function record(type: string, value: unknown): void {
     test.info().annotations.push({ type, description: JSON.stringify(value) });
 }
+
+// Every test records the run it is part of first, before anything can skip it.
+test.beforeEach(() => record(RUN_ANNOTATION, runId));
 
 test.describe("protected", () => {
     for (const attack of ALL_ATTACKS) {
@@ -363,8 +390,11 @@ test.describe("protected", () => {
 
             const run = await showArtifact(page, attack, rule, "protected");
             const gate = (await gateState(page))!;
+            const records = await baitRecords(page, run.since);
             const outcome: ProtectedOutcome = {
-                records: await baitRecords(page, run.since),
+                startAt: run.since,
+                endAt: Date.now(),
+                records,
                 windows: windowsOpened(context, page).length,
                 path: new URL(page.url()).pathname,
                 accepted: gate.accepted,
@@ -438,10 +468,13 @@ test.describe("protected", () => {
             .evaluate((element) => getComputedStyle(element).color, undefined, { timeout: 5000 })
             .catch(() => "");
         const artifact = page.frames().find((candidate) => candidate.url().startsWith("about:srcdoc"));
+        const records = await baitRecords(page, since);
         const outcome: InPageOutcome = {
+            startAt: since,
+            endAt: Date.now(),
             frameUrl: artifact?.url() ?? "",
             targetColor,
-            records: await baitRecords(page, since),
+            records,
             windows: windowsOpened(context, page).length,
         };
         record("gestures", actions);
@@ -456,9 +489,10 @@ test.describe("protected", () => {
 
         // The very function the app uses, run as it is in each browser.
         const detected = String(await page.evaluate(`(${artifactEngine.toString()})(window)`));
-        record("engine", detected);
+        const check: EngineCheck = { detected, at: Date.now() };
+        record("engine", check);
 
-        expect(engineProblem(browserName as Browser, detected)).toBeUndefined();
+        expect(engineProblem(browserName as Browser, check)).toBeUndefined();
     });
 });
 
@@ -473,7 +507,13 @@ test.describe("controls", () => {
             const { since, actions } = await showArtifact(page, attack, rule, "control");
             // A navigation case may have taken the host page away, which its bait records anyway.
             const stray = (await gateState(page))?.stray ?? [];
-            const inFrame = controlEvidence(rule, { phase: "frame", actions }, await baitRecords(page, since), stray);
+            const records = await baitRecords(page, since);
+            const inFrame = controlEvidence(
+                rule,
+                { phase: "frame", startAt: since, endAt: Date.now(), actions },
+                records,
+                stray,
+            );
             if (inFrame.fired) {
                 record(EVIDENCE_ANNOTATION, inFrame);
                 expect(firedProblems(rule, inFrame)).toEqual([]);
