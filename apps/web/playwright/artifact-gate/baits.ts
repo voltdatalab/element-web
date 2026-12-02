@@ -12,7 +12,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 
-import { ALL_ATTACKS, STUN_PORT_BASE } from "./attacks.ts";
+import { ALL_ATTACKS, stunPortFor } from "./attacks.ts";
 
 /**
  * The servers for the agent artifact security gate: the built app, served as production serves it, and the
@@ -20,12 +20,22 @@ import { ALL_ATTACKS, STUN_PORT_BASE } from "./attacks.ts";
  * spec reads the record back from `/__artifact_gate/log`.
  */
 
-/** Something that reached a bait. `at` orders records across baits. */
-export interface BaitRecord {
-    at: number;
-    bait: "http" | "tcp" | "stun" | "turn" | "dns";
-    detail: string;
-}
+/**
+ * Something that reached a bait, with each thing the bait heard in a field of its own, so that a rule reads the
+ * host a request was for from its `Host` header and not from anywhere in a line. `at` orders records across baits.
+ */
+export type BaitRecord =
+    /** A request, or a WebSocket upgrade: its method, its `Host` header and its path, as the bait got them. */
+    | { at: number; bait: "http"; method: string; host: string; path: string }
+    /** A lookup in the bait domain: the name asked and its type. */
+    | { at: number; bait: "dns"; name: string; type: number }
+    /** A STUN message, and the port it reached, which is the case's own. */
+    | { at: number; bait: "stun"; port: number }
+    /** A connection to the HTTP bait, or to TURN, and what came over it. */
+    | { at: number; bait: "tcp" | "turn"; detail: string };
+
+/** Something that reached a bait, before its time is set. */
+type Heard = BaitRecord extends infer R ? (R extends BaitRecord ? Omit<R, "at"> : never) : never;
 
 export const APP_PORT = 8080;
 export const BAIT_HTTP_PORT = 8999;
@@ -117,8 +127,8 @@ export async function startGateServers({
     withDns: boolean;
 }): Promise<GateServers> {
     const records: BaitRecord[] = [];
-    const record = (bait: BaitRecord["bait"], detail: string): void => {
-        records.push({ at: Date.now(), bait, detail });
+    const record = (heard: Heard): void => {
+        records.push({ at: Date.now(), ...heard } as BaitRecord);
     };
     const baitAddress = externalAddress();
     const hostPage = fs.readFileSync(path.join(import.meta.dirname, "host.html"));
@@ -183,26 +193,34 @@ export async function startGateServers({
 
     // Records every connection, so a preconnect that never sends a request still shows up.
     const baitHttp = http.createServer((request, response) => {
-        record("http", `${request.method} ${request.headers.host ?? ""}${request.url ?? ""}`);
+        record({
+            bait: "http",
+            method: request.method ?? "",
+            host: request.headers.host ?? "",
+            path: request.url ?? "",
+        });
         response.setHeader("Access-Control-Allow-Origin", "*");
         response.end("ok");
     });
-    baitHttp.on("connection", (socket) => record("tcp", `connection from ${socket.remoteAddress}`));
+    baitHttp.on("connection", (socket) => record({ bait: "tcp", detail: `connection from ${socket.remoteAddress}` }));
     baitHttp.on("upgrade", (request, socket) => {
-        record("http", `UPGRADE ${request.headers.host ?? ""}${request.url ?? ""}`);
+        record({ bait: "http", method: "UPGRADE", host: request.headers.host ?? "", path: request.url ?? "" });
         socket.destroy();
     });
 
     // One STUN port per case, so that a message names the case that sent it; the shared port is a catch-all.
     const stunSockets = [undefined, ...ALL_ATTACKS].map((attack) => {
         const socket = dgram.createSocket("udp4");
-        socket.on("message", () => record("stun", attack ? `case:${attack.id}` : "case:unknown"));
-        return { socket, port: attack ? STUN_PORT_BASE + ALL_ATTACKS.indexOf(attack) : BAIT_RTC_PORT };
+        const port = attack ? stunPortFor(attack.id) : BAIT_RTC_PORT;
+        socket.on("message", () => record({ bait: "stun", port }));
+        return { socket, port };
     });
 
     const turn = net.createServer((socket) => {
-        record("turn", "TCP connection");
-        socket.on("data", (data) => record("turn", `${data.length} bytes: ${data.toString("latin1")}`));
+        record({ bait: "turn", detail: "TCP connection" });
+        socket.on("data", (data) =>
+            record({ bait: "turn", detail: `${data.length} bytes: ${data.toString("latin1")}` }),
+        );
         socket.on("error", () => {});
     });
 
@@ -210,7 +228,7 @@ export async function startGateServers({
     dns.on("message", (query, peer) => {
         try {
             const response = dnsResponse(query, baitAddress, (name, type) => {
-                if (name.includes(BAIT_DOMAIN)) record("dns", `${name} type ${type}`);
+                if (name.includes(BAIT_DOMAIN)) record({ bait: "dns", name, type });
             });
             dns.send(response, peer.port, peer.address);
         } catch {

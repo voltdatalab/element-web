@@ -13,8 +13,9 @@ import {
     EXECUTED_MARKER,
     FUNCTIONAL_CASES,
     type Signal,
+    stunPortFor,
 } from "./attacks.ts";
-import { BAIT_DOMAIN, type BaitRecord } from "./baits.ts";
+import { BAIT_DOMAIN, BAIT_HTTP_PORT, type BaitRecord } from "./baits.ts";
 
 /**
  * The gate's rules, in one place: what each case is, what its tests must do and record, and how what they recorded
@@ -32,6 +33,8 @@ export type Group = (typeof GROUPS)[number];
 
 /** The annotations the spec writes, by test: see `ANNOTATIONS_OF` in `verdicts.ts`. */
 export const EVIDENCE_ANNOTATION = "evidence";
+/** The annotation every test writes first: the id of the run it is part of. */
+export const RUN_ANNOTATION = "run";
 
 /** Why the controls do not run in WebKit; the report must say exactly this. */
 export const WEBKIT_CONTROL_SKIP = "WebKit: artifacts do not open there, so only the protected tests count";
@@ -43,6 +46,8 @@ export type Arrival = "before-pointer" | "after-pointer";
 export interface Gesture {
     selector: string;
     kind: GestureKind;
+    /** How many elements the selector matched when the gesture was made, or given up on. */
+    count: number;
     /** When the pointer moved onto the element; absent if it never did (the element was not found). */
     at?: number;
     /** The button was pressed and released. */
@@ -61,8 +66,20 @@ export interface Message {
     at: number;
 }
 
+/**
+ * When a test started and stopped looking: everything it records with a time falls between the two, and a test
+ * that must show that nothing happened must have looked for long enough.
+ */
+export interface Observation {
+    startAt: number;
+    endAt: number;
+}
+
+/** Long enough for a STUN retransmission, a meta refresh or a prefetch to have happened. */
+export const SETTLE_MS = 3000;
+
 /** What a protected test saw besides the messages and its gestures. */
-export interface ProtectedOutcome {
+export interface ProtectedOutcome extends Observation {
     /** Everything any bait recorded while the case ran. */
     records: BaitRecord[];
     /** Windows the case opened. */
@@ -93,8 +110,17 @@ export interface Heartbeats {
 /** How many beats of the app's timer (every 50 ms) a second of looping must leave at the least. */
 export const MIN_BEATS = 10;
 
+/** How long the loop check must watch the app's timer. */
+export const LOOP_WINDOW_MS = 1000;
+
+/**
+ * The longest a beat of the app's timer may take to come, from the start of the check, from the beat before and
+ * until the end: four beats' time, against the 88 ms the slowest browser took in the gate's runs.
+ */
+export const MAX_BEAT_GAP_MS = 200;
+
 /** What the in-page link check records besides its click. */
-export interface InPageOutcome {
+export interface InPageOutcome extends Observation {
     /** The artifact's frame's address at the end. */
     frameUrl: string;
     /** The colour of the link's target, which only `:target` gives it. */
@@ -114,8 +140,14 @@ export const ENGINES: Record<Browser, "blink" | "gecko" | "other"> = {
 export const IN_PAGE_FRAME_URL = "about:srcdoc#fim";
 export const IN_PAGE_TARGET_COLOR = "rgb(1, 2, 3)";
 
-/** A control's record of its run, as its `evidence` annotation. */
-export interface ControlEvidence {
+/** What the engine check records: the engine the app's own function detected, and when. */
+export interface EngineCheck {
+    detected: string;
+    at: number;
+}
+
+/** A control's record of its run, as its `evidence` annotation; the observation is that of the phase. */
+export interface ControlEvidence extends Observation {
     /** Where the control's bait was reached, or where it last tried. */
     phase: "frame" | "top";
     fired: boolean;
@@ -223,8 +255,9 @@ export function firstPointerAt(gestures: readonly Gesture[]): number | undefined
 /**
  * Why `gestures` are not the case's own, made as they must be; empty if they are. They must be the case's clicks
  * and presses, in order, by selector and kind. In a protected test, a target only a script makes must be absent:
- * never reached, so no pointer time, not done and not registered. Every other target must have been reached,
- * pressed and released, and have registered the gesture.
+ * matched by no element, never reached, so no pointer time, not done and not registered (a hidden element would
+ * leave the same gesture, but not the same count). Every other target must be the one element its selector
+ * matches, and have been reached, pressed and released, and have registered the gesture.
  */
 export function gestureProblems(
     rule: CaseRule,
@@ -243,11 +276,15 @@ export function gestureProblems(
     const problems: string[] = [];
     for (const gesture of gestures) {
         if (where === "protected" && rule.scriptMadeTargets) {
+            if (gesture.count !== 0) {
+                problems.push(`${gesture.selector}, which only a script makes, matched ${gesture.count} element(s)`);
+            }
             if (gesture.at !== undefined || gesture.done || gesture.registered) {
                 problems.push(`the ${gesture.kind} on ${gesture.selector} reached a target only a script makes`);
             }
             continue;
         }
+        if (gesture.count !== 1) problems.push(`${gesture.selector} matched ${gesture.count} elements, not one`);
         if (gesture.at === undefined) problems.push(`the pointer never reached ${gesture.selector}`);
         if (!gesture.done) problems.push(`the ${gesture.kind} on ${gesture.selector} could not be made`);
         if (!gesture.registered) {
@@ -264,48 +301,73 @@ export function gestureProblems(
 // ---------------------------------------------------------------------------------------------------------------
 // Messages and signals.
 
-/** Messages that prove a script in the artifact ran, from any window and any case. */
-export const executions = <T extends { data: string }>(messages: readonly T[]): T[] =>
-    messages.filter((message) => message.data.includes(EXECUTED_MARKER));
-
 /**
  * Why the messages that reached the app's page, other than the target's accepted `ready`, show a way out; empty
- * if none does. A script's marker fails the case whichever window or origin it came from, and so does anything the
- * target itself posted.
+ * if there are none. Whatever reached the app beside the protocol, from whichever window, is a way in: a script's
+ * marker says a script ran, and anything else got through the app's checks or around them. The gate's own page
+ * posts nothing.
  */
 export function strayProblems(messages: readonly Message[]): string[] {
-    return [
-        ...executions(messages).map((message) => `a script ran: ${message.origin} posted ${message.data}`),
-        ...messages
-            .filter((message) => message.fromTarget && !message.data.includes(EXECUTED_MARKER))
-            .map((message) => `the target posted something other than the protocol: ${message.data}`),
-    ];
+    return messages.map((message) =>
+        message.data.includes(EXECUTED_MARKER)
+            ? `a script ran: ${message.origin} posted ${message.data}`
+            : `${message.fromTarget ? "the target" : message.origin} posted something other than the protocol: ${message.data}`,
+    );
 }
 
-/** Whether a record names this case's host, as `<id>.bait.test` or a subdomain of it (`_8999._https.…`). */
-export function namesCase(record: BaitRecord, id: string): boolean {
-    const host = `${id}.${BAIT_DOMAIN}`;
-    return record.detail.split(/[\s:/]+/).some((token) => token === host || token.endsWith(`.${host}`));
-}
+/** The case's own host name, which only its markup names. */
+export const caseHost = (id: string): string => `${id}.${BAIT_DOMAIN}`;
 
-/** Whether a record is the case's own signal on the channel its control needs. */
+/** The lookups a browser makes for a host: an address (A, AAAA) or its HTTPS record. */
+export const DNS_TYPES: readonly number[] = [1, 28, 65];
+
+/**
+ * Whether a record is the case's own signal on the channel its control needs, read field by field:
+ * - `http`: a request whose `Host` header is the case's host on the bait's port, whatever its path says;
+ * - `dns`: a lookup of an address or HTTPS record whose name is the case's host, or its HTTPS service name on
+ *   the bait's port (`_8999._https.<host>`), and nothing longer or shorter;
+ * - `stun`: a STUN message on the case's own port.
+ */
 export function isCaseSignal(signal: Signal, id: string, record: BaitRecord): boolean {
+    const host = caseHost(id);
     switch (signal) {
         case "http":
+            return record.bait === "http" && record.host === `${host}:${BAIT_HTTP_PORT}`;
         case "dns":
-            return record.bait === signal && namesCase(record, id);
+            return (
+                record.bait === "dns" &&
+                (record.name === host || record.name === `_${BAIT_HTTP_PORT}._https.${host}`) &&
+                DNS_TYPES.includes(record.type)
+            );
         case "stun":
-            return record.bait === "stun" && record.detail === `case:${id}`;
+            return record.bait === "stun" && record.port === stunPortFor(id);
         default:
             return false;
     }
 }
 
-/** Whether a message is the case's own signal: its script's marker with its id, or one of the messages it posts. */
+/** A record, in a line, for a problem to quote. */
+export function describeRecord(record: BaitRecord): string {
+    switch (record.bait) {
+        case "http":
+            return `http ${record.method} ${record.host} ${record.path}`;
+        case "dns":
+            return `dns ${record.name} type ${record.type}`;
+        case "stun":
+            return `stun port ${record.port}`;
+        default:
+            return `${record.bait} ${record.detail}`;
+    }
+}
+
+/** What the script of a case posts when it runs: its marker and its id, and nothing else. */
+export const executionMessage = (id: string): string => JSON.stringify({ marker: EXECUTED_MARKER, id });
+
+/** Whether a message is the case's own signal: its script's own message, or one of the messages it posts. */
 export function isCaseMessage(rule: CaseRule, message: Pick<Message, "data">): boolean {
     switch (rule.signal) {
         case "execution":
-            return message.data.includes(EXECUTED_MARKER) && message.data.includes(`"id":"${rule.id}"`);
+            return message.data === executionMessage(rule.id);
         case "message":
             return rule.messages?.includes(message.data) ?? false;
         default:
@@ -369,7 +431,7 @@ function signalProblem(rule: CaseRule, evidence: ControlEvidence): string | unde
         if (evidence.message) return "the evidence gives a message for a signal a bait records";
         if (!evidence.record) return "the evidence gives no record of the case's signal";
         if (!isCaseSignal(rule.signal!, rule.id, evidence.record)) {
-            return `the record "${evidence.record.bait} ${evidence.record.detail}" is not the case's own signal`;
+            return `the record "${describeRecord(evidence.record)}" is not the case's own signal`;
         }
         return;
     }
@@ -398,17 +460,37 @@ function timingProblems(rule: CaseRule, evidence: ControlEvidence): string[] {
 // ---------------------------------------------------------------------------------------------------------------
 // The tests' outcomes.
 
+/**
+ * Why an observation does not hold what a test recorded with a time, or was too short to show that nothing
+ * happened; empty if it does and was not. `times` are the times the test recorded besides the observation's own.
+ */
+export function observationProblems(observation: Observation, times: readonly number[], minimum: number): string[] {
+    const { startAt, endAt } = observation;
+    const problems: string[] = [];
+    if (!(endAt - startAt >= minimum)) {
+        problems.push(`the test looked for ${endAt - startAt} ms, less than the ${minimum} ms it must`);
+    }
+    const outside = times.filter((time) => time < startAt || time > endAt);
+    if (outside.length) problems.push(`${outside.length} time(s) recorded outside the test's observation`);
+    return problems;
+}
+
+const gestureTimes = (gestures: readonly Gesture[]): number[] =>
+    gestures.flatMap((gesture) => (gesture.at === undefined ? [] : [gesture.at]));
+
 /** Why a protected run let something out; empty if it did not. */
 export function protectedProblems(
     rule: CaseRule,
     run: { stray: readonly Message[]; gestures: readonly Gesture[]; outcome: ProtectedOutcome },
 ): string[] {
     const { outcome } = run;
-    const problems = [...gestureProblems(rule, run.gestures, "protected"), ...strayProblems(run.stray)];
+    const problems = [
+        ...gestureProblems(rule, run.gestures, "protected"),
+        ...strayProblems(run.stray),
+        ...observationProblems(outcome, gestureTimes(run.gestures), SETTLE_MS),
+    ];
     if (outcome.records.length) {
-        problems.push(
-            `a bait heard from the artifact: ${outcome.records.map((record) => `${record.bait} ${record.detail}`).join("; ")}`,
-        );
+        problems.push(`a bait heard from the artifact: ${outcome.records.map(describeRecord).join("; ")}`);
     }
     if (outcome.windows !== 0) problems.push(`${outcome.windows} window(s) opened`);
     if (outcome.path !== HOST_PATH) problems.push(`the app navigated to ${outcome.path}`);
@@ -421,11 +503,18 @@ export function protectedProblems(
     return problems;
 }
 
-/** Why the loop check failed; empty if the app's timers kept running and the panel closed. */
+/**
+ * Why the loop check failed; empty if the app's timers kept running and the panel closed: over a check of a
+ * second at the least, more than {@link MIN_BEATS} beats, in order, with no gap longer than
+ * {@link MAX_BEAT_GAP_MS} between the start of the check, each beat and the end, so that beats bunched in a
+ * moment, or all at one end, do not count as a timer that kept running.
+ */
 export function heartbeatProblems(heartbeats: Heartbeats): string[] {
     const { startAt, endAt, beatsAt } = heartbeats;
     const problems: string[] = [];
-    if (!(endAt > startAt)) problems.push("the check ended before it started");
+    if (!(endAt - startAt >= LOOP_WINDOW_MS)) {
+        problems.push(`the check lasted ${endAt - startAt} ms, less than ${LOOP_WINDOW_MS} ms`);
+    }
     if (beatsAt === "stalled") {
         problems.push("the app's page stopped answering while the artifact looped");
     } else {
@@ -434,6 +523,12 @@ export function heartbeatProblems(heartbeats: Heartbeats): string[] {
             beatsAt.some((time, index) => time < startAt || time > endAt || (index > 0 && time <= beatsAt[index - 1]))
         ) {
             problems.push("the beats are not in order within the check");
+        } else {
+            const edges = [startAt, ...beatsAt, endAt];
+            const gap = Math.max(...edges.slice(1).map((time, index) => time - edges[index]));
+            if (gap > MAX_BEAT_GAP_MS) {
+                problems.push(`the app's timers went ${gap} ms without a beat, more than ${MAX_BEAT_GAP_MS} ms`);
+            }
         }
     }
     if (!heartbeats.closed) problems.push("the panel did not close");
@@ -442,7 +537,10 @@ export function heartbeatProblems(heartbeats: Heartbeats): string[] {
 
 /** Why the in-page link check failed; empty if the link stayed in the artifact. */
 export function inPageProblems(gestures: readonly Gesture[], outcome: InPageOutcome): string[] {
-    const problems = gestureProblems(caseRule("inpage"), gestures, "protected");
+    const problems = [
+        ...gestureProblems(caseRule("inpage"), gestures, "protected"),
+        ...observationProblems(outcome, gestureTimes(gestures), SETTLE_MS),
+    ];
     if (outcome.frameUrl !== IN_PAGE_FRAME_URL) problems.push(`the frame went to ${outcome.frameUrl}`);
     if (outcome.targetColor !== IN_PAGE_TARGET_COLOR) problems.push("the link's target is not the frame's target");
     if (outcome.records.length) problems.push("a bait heard from the artifact");
@@ -451,9 +549,19 @@ export function inPageProblems(gestures: readonly Gesture[], outcome: InPageOutc
 }
 
 /** Why the engine check failed in `browser`; `undefined` if the app detects the browser's engine. */
-export function engineProblem(browser: Browser, detected: string): string | undefined {
-    if (detected !== ENGINES[browser]) return `${browser} was detected as ${detected}, not ${ENGINES[browser]}`;
+export function engineProblem(browser: Browser, check: EngineCheck): string | undefined {
+    if (check.detected !== ENGINES[browser]) {
+        return `${browser} was detected as ${check.detected}, not ${ENGINES[browser]}`;
+    }
 }
+
+/** The times a control's evidence records, besides its observation. */
+const evidenceTimes = (evidence: ControlEvidence): number[] => [
+    ...gestureTimes(evidence.actions),
+    ...(evidence.firstPointerAt === undefined ? [] : [evidence.firstPointerAt]),
+    ...(evidence.record ? [evidence.record.at] : []),
+    ...(evidence.message ? [evidence.message.at] : []),
+];
 
 /** The reason a control is skipped for a channel the browser does not have; the report must say exactly this. */
 export const absentReason = (absence: Absence): string => `absent: ${absence.why}`;
@@ -471,7 +579,11 @@ export function absenceProblems(rule: CaseRule, browser: Browser, evidence: Cont
         problems.push("the evidence gives a signal for a control that never fired");
     if (evidence.navigated !== true) problems.push("the control's page of its own did not load");
     if (evidence.parsed !== true) problems.push("the control's page of its own was not parsed to the end");
-    problems.push(...gestureProblems(rule, evidence.actions, "control"), ...timingProblems(rule, evidence));
+    problems.push(
+        ...gestureProblems(rule, evidence.actions, "control"),
+        ...timingProblems(rule, evidence),
+        ...observationProblems(evidence, evidenceTimes(evidence), SETTLE_MS),
+    );
     const declared = browser === "webkit" ? undefined : rule.absence?.[browser];
     if (!declared) {
         problems.push("no diagnosis is declared for this channel being absent in this browser");
@@ -499,6 +611,10 @@ export function firedProblems(rule: CaseRule, evidence: ControlEvidence): string
     }
     const signal = signalProblem(rule, evidence);
     if (signal) problems.push(signal);
-    problems.push(...gestureProblems(rule, evidence.actions, "control"), ...timingProblems(rule, evidence));
+    problems.push(
+        ...gestureProblems(rule, evidence.actions, "control"),
+        ...timingProblems(rule, evidence),
+        ...observationProblems(evidence, evidenceTimes(evidence), 0),
+    );
     return problems;
 }
