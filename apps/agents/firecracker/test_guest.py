@@ -272,6 +272,38 @@ class RealCommandTests(GuestBase):
         self.assertEqual(self.real('a', 'pwd')['stdout'].strip(), str(guest.ROOT.resolve()))
 
 
+
+@unittest.skipUnless(sys.platform.startswith('linux') and os.geteuid() == 0, 'needs root on Linux (run in a container)')
+class AgentUidTests(GuestBase):
+    """As in the VM: PID 1 is root, the command and file operations run as UID 1000, cleanup kills what is left."""
+
+    def setUp(self):
+        super().setUp()
+        guest.AGENT_UID = 1000
+        guest.NPROC = 64
+        # As mounted by init.sh: the workspace belongs to the agent, the journal stays root 0700.
+        os.chmod(self.temp.name, 0o755)
+        os.chown(guest.ROOT, 1000, 1000)
+        os.chmod(guest.JOURNAL, 0o700)
+
+    def test_command_and_files_run_as_the_agent_and_cleanup_kills_leftovers(self):
+        result = guest.run({'op': 'run', 'requestId': 'a', 'command': 'id -u; sleep 100 >/dev/null 2>&1 &',
+                            'timeoutS': 5}, self.db)
+        self.assertEqual((result['outcome'], result['stdout'].strip()), ('completed', '1000'))
+        self.assertEqual(guest.agent_processes(), [])
+        guest.execute({'op': 'write', 'requestId': 'w', 'path': 'f.txt', 'content': 'x'}, self.db)
+        self.assertEqual((guest.ROOT / 'f.txt').stat().st_uid, 1000)
+        denied = guest.run({'op': 'run', 'requestId': 'b', 'command': 'cat ' + str(guest.JOURNAL / 'journal.sqlite'),
+                            'timeoutS': 5}, self.db)
+        self.assertNotEqual(denied['exit_code'], 0)
+
+    def test_root_owned_path_outside_the_workspace_is_not_writable(self):
+        result = guest.run({'op': 'run', 'requestId': 'c', 'command': 'touch /etc/agent-was-here', 'timeoutS': 5},
+                           self.db)
+        self.assertNotEqual(result['exit_code'], 0)
+        self.assertFalse(Path('/etc/agent-was-here').exists())
+
+
 class Peer:
     def __init__(self, line):
         self.stream = io.BytesIO(line)
