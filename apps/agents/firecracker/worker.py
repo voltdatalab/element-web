@@ -66,6 +66,10 @@ OPERATOR_UID = 0
 # Codes the service may see; anything else is the generic failure.
 CODES = {'vm_quarantined', 'vm_maintenance', 'vm_busy', 'machine_retired', 'machine_capacity_exceeded',
          'request_conflict', 'unauthorized_operator', 'disk_unverified'}
+# Disposable file the rollback probe writes. Created before the first pre-v2 copy, so the restored disk has it; the
+# guest refuses hidden names, hence no leading dot. The agent's own files are only ever read by a probe.
+PROBE_SENTINEL = 'clawdia-probe'
+PROBE_SENTINEL_CONTENT = 'Sentinela da sonda de manutenção do Element Agents. Pode ser apagada.\n'
 MAINTENANCE_OPS = {'maintenance_begin', 'maintenance_snapshot', 'maintenance_journal', 'maintenance_swap',
                    'maintenance_probe', 'maintenance_rollback', 'maintenance_end', 'maintenance_status'}
 _ZERO = bytes(1 << 20)
@@ -894,6 +898,21 @@ class Worker:
         if self.alive(row) or self.cgroup_procs(agent):
             raise ValueError('machine_stop_uncertain')
 
+    def write_sentinel(self, agent):
+        """Before the first snapshot, through the ordinary v1 path: the sentinel lands on the disk that is copied."""
+        self._ensure(agent)
+        machine = self.get(agent)
+        try:
+            found = self.guest(machine, 'read', 'sentinel-read-' + str(uuid.uuid4()), path=PROBE_SENTINEL)
+        except (OSError, ValueError):
+            found = None
+        if found is not None and found.get('content') != PROBE_SENTINEL_CONTENT:
+            # A file of the agent's with that name is never overwritten.
+            raise ValueError('probe_sentinel_conflict')
+        if found is None:
+            self.guest(machine, 'write', 'sentinel-write-' + str(uuid.uuid4()), path=PROBE_SENTINEL,
+                       content=PROBE_SENTINEL_CONTENT)
+
     def maintenance(self, agent, op, request):
         with self.vm_lock(agent):
             current = self.one('SELECT * FROM maintenance WHERE agent=?', (agent,))
@@ -910,6 +929,9 @@ class Worker:
                     raise ValueError('machine_not_found')
                 self.verify_assets()
                 if not current:
+                    if (not self.one('SELECT 1 FROM pre_v2_snapshots WHERE agent=?', (agent,))
+                            and self.rootfs_version(agent) == 'v1'):
+                        self.write_sentinel(agent)
                     self.write("INSERT INTO maintenance (agent,phase,started_at) VALUES (?,'stopped',?)",
                                (agent, time.time()))
                 self.stopped_for_maintenance(agent)
@@ -1049,12 +1071,13 @@ class Worker:
                 raise ValueError('probe_failed')
             report['write'] = {'path': name, 'removed': True}
         else:
-            # v1 writes as root and has no delete: the known file is written back with its own content.
-            rewritten = self.guest(machine, 'write', 'probe-write-' + str(uuid.uuid4()), path=path,
-                                   content=known.get('content'))
-            if rewritten.get('sha256') != known.get('sha256'):
+            # v1 writes by temporary file and rename: only the disposable sentinel is written, never the agent's
+            # files, whose inode, mode and owner would change.
+            rewritten = self.guest(machine, 'write', 'probe-write-' + str(uuid.uuid4()), path=PROBE_SENTINEL,
+                                   content=PROBE_SENTINEL_CONTENT)
+            if rewritten.get('content') != PROBE_SENTINEL_CONTENT:
                 raise ValueError('probe_failed')
-            report['write'] = {'path': path, 'sha256': rewritten.get('sha256')}
+            report['write'] = {'path': PROBE_SENTINEL}
         self.set_phase(agent, 'probed' if upgrade else 'rollback_probed', probe=json.dumps(report))
         return {'phase': 'probed' if upgrade else 'rollback_probed', **report}
 

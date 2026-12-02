@@ -540,8 +540,13 @@ class OwnershipWorker(FakeWorker):
         self.journal_db.execute('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
         self.owner = {}
         self.files = {}
+        self.writes = []
         self.empty = worker.BASE / 'empty-workspace'
         self.empty.mkdir(exist_ok=True)
+
+    def files_of(self, agent):
+        content = (self.root(agent) / 'workspace.ext4').read_bytes()
+        return self.files.setdefault(hashlib.sha256(content).hexdigest(), {'a.txt': 'conhecido'})
 
     def disk(self, agent):
         return (self.root(agent) / 'workspace.ext4').stat().st_ino
@@ -561,11 +566,15 @@ class OwnershipWorker(FakeWorker):
         agent = row['id']
         if op not in ('read', 'write', 'run'):
             return super().guest(row, op, key, timeout, **args)
-        files = self.files.setdefault(self.disk(agent), {'a.txt': 'conhecido'})
+        # Files follow the disk's bytes: a restored copy has the files of the disk it was copied from.
+        files = self.files_of(agent)
         if op == 'write':
+            self.writes.append((self.rootfs_version(agent), args['path']))
             if self.rootfs_version(agent) == 'v2' and self.owner.get(self.disk(agent)) != 1000:
                 raise ValueError('guest_operation_failed')
             files[args['path']] = args['content']
+        if op == 'read' and args['path'] not in files:
+            raise ValueError('guest_operation_failed')
         if op in ('read', 'write'):
             content = files[args['path']]
             return {'path': args['path'], 'content': content, 'sha256': hashlib.sha256(content.encode()).hexdigest()}
@@ -741,7 +750,7 @@ class MaintenanceTests(unittest.TestCase):
         self.op('maintenance_rollback')
         self.w.protocol = None
         rollback = self.op('maintenance_probe', path='a.txt')
-        self.assertEqual(rollback['write']['sha256'], rollback['read']['sha256'])
+        self.assertEqual(rollback['write'], {'path': worker.PROBE_SENTINEL})
         self.op('maintenance_end')
         # v2 again: the probe writes as the agent, and so does write_file afterwards.
         for op in ('maintenance_begin', 'maintenance_snapshot', 'maintenance_journal', 'maintenance_swap'):
@@ -749,7 +758,7 @@ class MaintenanceTests(unittest.TestCase):
         self.w.protocol = 2
         probe = self.op('maintenance_probe', path='a.txt')
         self.assertTrue(probe['write']['removed'])
-        self.assertNotIn(probe['write']['path'], self.w.files[self.w.disk(self.agent)])
+        self.assertNotIn(probe['write']['path'], self.w.files_of(self.agent))
         self.op('maintenance_end')
         self.assertEqual(self.w.owner[self.w.disk(self.agent)], 1000)
         self.w.handle({'agentId': self.agent, 'op': 'write', 'requestId': 'w2', 'path': 'c.txt', 'content': 'y'},
@@ -767,6 +776,34 @@ class MaintenanceTests(unittest.TestCase):
         self.op('maintenance_snapshot')
         self.op('maintenance_rollback')
         self.assertNotEqual(epoch(), before)
+
+    def test_rollback_probe_writes_only_the_sentinel_that_the_restored_disk_already_has(self):
+        self.op('maintenance_begin')
+        # Written through v1 before the first copy, so it is part of the pre-v2 snapshot.
+        self.assertEqual(self.w.writes, [('v1', worker.PROBE_SENTINEL)])
+        for op in ('maintenance_snapshot', 'maintenance_journal', 'maintenance_swap'):
+            self.op(op)
+        self.w.protocol = 2
+        self.op('maintenance_probe', path='a.txt')
+        self.op('maintenance_end')
+        self.op('maintenance_begin')
+        self.op('maintenance_snapshot')
+        self.op('maintenance_rollback')
+        self.assertEqual(self.w.files_of(self.agent)[worker.PROBE_SENTINEL], worker.PROBE_SENTINEL_CONTENT)
+        self.w.writes.clear()
+        self.w.protocol = None
+        probe = self.op('maintenance_probe', path='a.txt')
+        # The agent's own file is only read.
+        self.assertEqual(self.w.writes, [('v1', worker.PROBE_SENTINEL)])
+        self.assertEqual(probe['write'], {'path': worker.PROBE_SENTINEL})
+        self.assertEqual(probe['read']['path'], 'a.txt')
+
+    def test_an_agent_file_named_like_the_sentinel_is_never_overwritten(self):
+        self.w.files_of(self.agent)[worker.PROBE_SENTINEL] = 'do agente'
+        with self.assertRaisesRegex(ValueError, 'probe_sentinel_conflict'):
+            self.op('maintenance_begin')
+        self.assertEqual(self.w.files_of(self.agent)[worker.PROBE_SENTINEL], 'do agente')
+        self.assertIsNone(self.w.one('SELECT 1 FROM maintenance'))
 
     def test_begin_checks_the_asset_hashes(self):
         (worker.ASSETS / 'rootfs-v2.ext4').write_bytes(b'tampered')
