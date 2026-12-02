@@ -54,17 +54,19 @@ for (const [index, report] of reports.entries()) {
     });
 
     void test(`${name}: no semantic mutation is green`, (t) => {
-        const { kinds, green } = tally(generateSemanticMutations(report, cases, { ...options, all }));
+        // The other fixture is of another run, to splice from.
+        const other = reports[(index + 1) % reports.length];
+        const { kinds, green } = tally(generateSemanticMutations(report, cases, { ...options, all, other }));
         t.diagnostic(`semantic mutations by kind: ${JSON.stringify(kinds)}; green: ${green.length}`);
         assert.deepEqual(green, []);
     });
 }
 
 void test("the mutations cover every kind, and leave the report as it was", () => {
-    const [report] = reports;
-    const before = JSON.stringify(report);
+    const [report, other] = reports;
+    const before = [JSON.stringify(report), JSON.stringify(other)];
     const structural = generateMutations(report, cases);
-    const semantic = generateSemanticMutations(report, cases, options);
+    const semantic = generateSemanticMutations(report, cases, { ...options, other });
     for (const mutation of [...structural, ...semantic]) mutation.apply();
 
     const kinds = new Set([...structural, ...semantic].map((mutation) => mutation.kind));
@@ -88,6 +90,14 @@ void test("the mutations cover every kind, and leave the report as it was", () =
         "absent target",
         "marker",
         "time",
+        "http record",
+        "dns name",
+        "count",
+        "splice",
+        "duration",
+        "beats",
+        "observation",
+        "run id",
     ]) {
         assert.ok(kinds.has(kind), kind);
     }
@@ -104,17 +114,28 @@ void test("the mutations cover every kind, and leave the report as it was", () =
         /\.title: exchange with protected\|/,
         /\.projectName: exchange with protected\|fetch\|firefox$/,
         /\.kind: enum "press"$/,
+        // Review 7's: a request to another case's host, a hidden target, another run's project, beats bunched.
+        /\.record: http record another case's host, this one's in the path$/,
+        /annotations\[2\]\.description\(json\)\[0\]\.count: count 1$/,
+        /^\(report\): splice the webkit project$/,
+        /\.results\[0\]\.duration: duration less than none$/,
+        /\.description\(json\): beats bunched$/,
     ]) {
         assert.ok(
             [...structural, ...semantic].some((mutation) => pattern.test(mutation.name)),
             String(pattern),
         );
     }
-    assert.equal(JSON.stringify(report), before);
+    assert.deepEqual([JSON.stringify(report), JSON.stringify(other)], before);
 });
 
 void test("the fields left free are few, and each says why", () => {
-    assert.ok(FREE_FIELDS.length <= 3);
-    assert.ok(FREE_FIELDS.filter((field) => !field.sameCase).every((field) => /results/.test(String(field.role))));
+    assert.ok(FREE_FIELDS.length <= 4);
+    // Outside the attempts, only what a record of the case's own host asked for, never the host or name itself.
+    assert.ok(
+        FREE_FIELDS.filter((field) => !field.sameCase).every((field) =>
+            /results|record\\\.\(method\|path\|type\)\$/.test(String(field.role)),
+        ),
+    );
     for (const field of FREE_FIELDS) assert.ok(field.reason.length > 20, String(field.role));
 });

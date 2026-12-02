@@ -6,6 +6,7 @@ Please see LICENSE in the repository root for full details.
 */
 
 import { EXECUTED_MARKER } from "./attacks.ts";
+import { BAIT_HTTP_PORT } from "./baits.ts";
 import {
     chosenSpecs,
     type Container,
@@ -20,7 +21,7 @@ import {
     type Step,
 } from "./mutations.ts";
 import { reportSchema, sameJson, type Schema, mismatch } from "./reportSchema.ts";
-import { BROWSERS, type CaseRule } from "./rules.ts";
+import { BROWSERS, type CaseRule, caseHost, LOOP_WINDOW_MS, RUN_ANNOTATION } from "./rules.ts";
 
 /**
  * Mutations of a real gate report that keep its format and change its meaning, for `mutations.test.ts`: the
@@ -36,6 +37,19 @@ import { BROWSERS, type CaseRule } from "./rules.ts";
  * - `marker`: a message carrying a script's marker, from each kind of window and origin, added to what reached the
  *   app's page; and a control's message replaced by another case's marker.
  * - `time`: a time moved across the first pointer event or the signal's arrival, and out of the test's run.
+ * - `http record`: a request's host and path exchanged, or its host another case's with this case's in its path,
+ *   or this case's without the bait's port, on another port, or under a subdomain.
+ * - `dns name`: a lookup's name with a label before or after it, after another case's name, or carried by a
+ *   request instead of a lookup; a lookup of another type.
+ * - `count`: the elements a gesture's selector matched, as one more or one fewer: a target only a script makes
+ *   found hidden, a target found twice or not at all.
+ * - `splice`: a whole project, or one test, from another real report (another run), as it is.
+ * - `duration`: an attempt that lasted no time, or less, or ran past the end of the run; one that started before
+ *   the run, or after it.
+ * - `beats`: the loop check's beats bunched in a moment, all at its start or at its end, with a hole, or over a
+ *   check shorter than it must be.
+ * - `observation`: a test's observation cut short, or moved out of its run, with its times.
+ * - `run id`: another run's id in a test, in the report's metadata, or in one project's.
  *
  * A mutation that leaves the report as it was, value for value, is not generated. Neither is a swap of a field in
  * {@link FREE_FIELDS}, which the gate leaves free on purpose. Where a mutation changes a test's annotations, it
@@ -52,20 +66,26 @@ export const FREE_FIELDS: readonly { role: RegExp; sameCase?: boolean; reason: s
     {
         role: /\.results\[\*\]\.duration$/,
         reason:
-            "how long a test took: bounded by the next test's start and by the test's own evidence, and otherwise " +
-            "not something the verdict reads",
+            "how long a test took: more than nothing, bounded by the next test's start and the run's end, and " +
+            "otherwise not something the verdict reads (it leaves out part of a test's setup)",
     },
     {
         role: /\.results\[\*\]\.(stdout|stderr|attachments)\b/,
         reason: "what a test printed or attached, which the verdict does not read",
     },
     {
-        role: /\[evidence\]\.description\(json\)\.record\.detail$/,
+        role: /\[evidence\]\.description\(json\)\.record\.(method|path|type)$/,
+        reason:
+            "what a request or lookup of the case's own host asked for: its method and path, or the type of record " +
+            "(an address or HTTPS); the host or name is what only the case's markup gives, and is never left free",
+    },
+    {
+        role: /\[evidence\]\.description\(json\)\.record\.name$/,
         sameCase: true,
         reason:
-            "what the bait heard from the same case in another browser (Chromium looks up `_8999._https.<case host>`, " +
+            "the name the same case's lookup asked in another browser (Chromium looks up `_8999._https.<case host>`, " +
             "Firefox `<case host>`): the case's own signal as much as this one's, while its time, which binds it to " +
-            "this test, stays; a detail from any other case is swapped in, and refused",
+            "this test, stays; a name from any other case is swapped in, and refused",
     },
 ];
 
@@ -307,7 +327,16 @@ function windowOf(spec: SpecValue): { start: number; end: number } {
 export function generateSemanticMutations(
     report: unknown,
     cases: readonly CaseRule[],
-    { all = false, playwrightVersion }: { all?: boolean; playwrightVersion: string },
+    {
+        all = false,
+        playwrightVersion,
+        other: otherRun,
+    }: {
+        all?: boolean;
+        playwrightVersion: string;
+        /** Another real report, of another run, to splice from. */
+        other?: unknown;
+    },
 ): Mutation[] {
     const typed = report as Report;
     const root = { report };
@@ -519,7 +548,8 @@ export function generateSemanticMutations(
                     : undefined;
             const pointer = evidence?.firstPointerAt as number | undefined;
             const signal = (evidence?.record as { at?: number } | undefined)?.at;
-            if (pointer !== undefined && signal !== undefined) {
+            // The observation's bounds are told against the times they hold, not against the pointer (see `observation`).
+            if (pointer !== undefined && signal !== undefined && key !== "startAt" && key !== "endAt") {
                 // Whatever this time is, move it to the other side of the time it is told against.
                 const against =
                     key === "firstPointerAt" || (slot.concrete.includes("actions") && key === "at") ? signal : pointer;
@@ -531,5 +561,214 @@ export function generateSemanticMutations(
             }
         }
     }
+
+    // Records: what a bait heard, moved out of the field it belongs in.
+    const hosts = cases.map((rule) => caseHost(rule.id));
+    for (const encoded of chosen) {
+        const place = placesBySpec.get(encoded)!;
+        const spec = at(root, place.path) as SpecValue;
+        const another = hosts.find((host) => host !== caseHost(place.id))!;
+        for (const slot of slotsOf(spec)) {
+            if (!slot.role.endsWith(".record") || !isObject(slot.value)) continue;
+            const path = [...place.path, ...slot.concrete];
+            const record = slot.value as Record<string, unknown>;
+            const variants: [string, string, Record<string, unknown>][] = [];
+            if (record.bait === "http") {
+                const host = String(record.host);
+                const bare = host.replace(/:\d+$/, "");
+                variants.push(
+                    ["http record", "host and path exchanged", { ...record, host: record.path, path: `/${host}` }],
+                    [
+                        "http record",
+                        "another case's host, this one's in the path",
+                        { ...record, host: `${another}:${BAIT_HTTP_PORT}`, path: `/${host}${String(record.path)}` },
+                    ],
+                    ["http record", "no port", { ...record, host: bare }],
+                    ["http record", "another port", { ...record, host: `${bare}:${BAIT_HTTP_PORT + 1}` }],
+                    ["http record", "a subdomain", { ...record, host: `x.${host}` }],
+                    ["http record", "a longer name", { ...record, host: `${bare}.${another}:${BAIT_HTTP_PORT}` }],
+                );
+            }
+            if (record.bait === "dns") {
+                const name = String(record.name);
+                variants.push(
+                    ["dns name", "a label before", { ...record, name: `x.${name}` }],
+                    ["dns name", "a label after", { ...record, name: `${name}.x` }],
+                    ["dns name", "before another case's name", { ...record, name: `${name}.${another}` }],
+                    [
+                        "dns name",
+                        "another service",
+                        {
+                            ...record,
+                            name:
+                                name.replace(/^_\d+\._https\./, "") === name
+                                    ? `_443._https.${name}`
+                                    : name.replace(/^_\d+/, "_443"),
+                        },
+                    ],
+                    [
+                        "dns name",
+                        "in a request's host",
+                        { at: record.at, bait: "http", method: "GET", host: `${name}:${BAIT_HTTP_PORT}`, path: "/" },
+                    ],
+                    [
+                        "dns name",
+                        "in a request's path",
+                        {
+                            at: record.at,
+                            bait: "http",
+                            method: "GET",
+                            host: `${another}:${BAIT_HTTP_PORT}`,
+                            path: `/${name}`,
+                        },
+                    ],
+                    ["dns name", "a text record", { ...record, type: 16 }],
+                );
+            }
+            for (const [kind, what, value] of variants) {
+                if (changed(path, value)) add(path, kind, what, () => setAll(report, [[path, value]]));
+            }
+        }
+    }
+
+    // Counts: a target only a script makes found hidden, any other found twice or not at all.
+    for (const encoded of chosen) {
+        const place = placesBySpec.get(encoded)!;
+        const spec = at(root, place.path) as SpecValue;
+        for (const slot of slotsOf(spec)) {
+            if (!slot.role.endsWith(".count")) continue;
+            const path = [...place.path, ...slot.concrete];
+            const count = slot.value as number;
+            for (const other of [count - 1, count + 1]) {
+                if (other >= 0) add(path, "count", String(other), () => setAll(report, [[path, other]]));
+            }
+        }
+    }
+
+    // Splices from another run, as they are: a whole project, or one test. (With this run's id written over the
+    // other's in every test, a splice is a forged report; the times catch it unless the two runs ran in step, as
+    // the fixtures did: see docs/usercontent.md.)
+    if (otherRun) {
+        const theirs = otherRun as Report;
+        const theirTests = (place: Place): unknown => {
+            const title = (at(root, place.path) as { title: string }).title;
+            const group = theirs.suites[0].suites.find((entry) => entry.title === place.group);
+            return group?.specs.find((spec) => spec.title === title && spec.tests[0]?.projectName === place.browser)
+                ?.tests;
+        };
+        const spliced = (targets: Place[]): unknown =>
+            recounted(
+                setAllPlain(
+                    report,
+                    targets.flatMap((place): [Step[], unknown][] => {
+                        const tests = theirTests(place);
+                        return tests ? [[[...place.path, "tests"], tests]] : [];
+                    }),
+                ),
+            );
+        for (const browser of BROWSERS) {
+            const project = [...placesBySpec.values()].filter((place) => place.browser === browser);
+            add(["report"], "splice", `the ${browser} project`, () => spliced(project));
+        }
+        for (const encoded of chosen) {
+            const place = placesBySpec.get(encoded)!;
+            add(place.path, "splice", "the test", () => spliced([place]));
+        }
+    }
+
+    // Durations and start times out of the run's window.
+    const stats = typed.stats as { startTime: string; duration: number };
+    const runStart = Date.parse(stats.startTime);
+    const runEnd = runStart + stats.duration;
+    for (const encoded of chosen) {
+        const path = [...(JSON.parse(encoded) as Step[]), "tests", 0, "results", 0];
+        const attempt = at(root, path) as { startTime: string; duration: number };
+        const start = Date.parse(attempt.startTime);
+        for (const [what, duration] of [
+            ["none", 0],
+            ["less than none", -1],
+            ["past the run", runEnd - start + 1000],
+        ] as const) {
+            add([...path, "duration"], "duration", what, () => setAll(report, [[[...path, "duration"], duration]]));
+        }
+        for (const [what, time] of [
+            ["start before the run", runStart - 1000],
+            ["start after the run", runEnd + 1000],
+        ] as const) {
+            add([...path, "startTime"], "duration", what, () =>
+                setAll(report, [[[...path, "startTime"], new Date(time).toISOString()]]),
+            );
+        }
+    }
+
+    // Beats and observations.
+    for (const encoded of chosen) {
+        const place = placesBySpec.get(encoded)!;
+        const spec = at(root, place.path) as SpecValue;
+        for (const slot of slotsOf(spec)) {
+            const path = [...place.path, ...slot.concrete];
+            const value = slot.value as Record<string, unknown>;
+            if (!isObject(value) || typeof value.startAt !== "number" || typeof value.endAt !== "number") continue;
+            const { startAt, endAt } = value as { startAt: number; endAt: number };
+            if (Array.isArray(value.beatsAt)) {
+                const beats = value.beatsAt as number[];
+                const eleven = (from: number): number[] => Array.from({ length: 11 }, (_, index) => from + index);
+                const middle = startAt + (endAt - startAt) / 2;
+                for (const [what, changes] of [
+                    ["bunched", { beatsAt: eleven(startAt), endAt: startAt + 10 }],
+                    ["all at the start", { beatsAt: eleven(startAt) }],
+                    ["all at the end", { beatsAt: eleven(endAt - 10) }],
+                    ["a hole", { beatsAt: beats.filter((time) => Math.abs(time - middle) > 150) }],
+                    [
+                        "a shorter check",
+                        {
+                            endAt: startAt + LOOP_WINDOW_MS - 1,
+                            beatsAt: beats.filter((time) => time <= startAt + LOOP_WINDOW_MS - 1),
+                        },
+                    ],
+                ] as const) {
+                    add(path, "beats", what, () => setAll(report, [[path, { ...value, ...changes }]]));
+                }
+                continue;
+            }
+            for (const [what, changes] of [
+                ["cut short", { startAt: endAt - 10 }],
+                ["moved out of the run", { startAt: startAt - 60_000, endAt: endAt - 60_000 }],
+            ] as const) {
+                add(path, "observation", what, () => setAll(report, [[path, { ...value, ...changes }]]));
+            }
+        }
+    }
+
+    // Another run's id, in a test or in the report's metadata.
+    const OTHER_RUN = "00000000-0000-4000-8000-000000000000";
+    for (const encoded of chosen) {
+        const place = placesBySpec.get(encoded)!;
+        const spec = at(root, place.path) as SpecValue;
+        for (const slot of slotsOf(spec)) {
+            if (slot.role !== `.tests[*].annotations[${RUN_ANNOTATION}].description`) continue;
+            const path = [...place.path, ...slot.concrete];
+            add(path, "run id", "another run's", () => setAll(report, [[path, JSON.stringify(OTHER_RUN)]]));
+        }
+    }
+    for (const base of [
+        ["report", "config"],
+        ...BROWSERS.map((_, index) => ["report", "config", "projects", index]),
+        ...BROWSERS.map((_, index) => ["report", "config", "filteredProjects", index]),
+    ]) {
+        const path = [...base, "metadata", "runId"];
+        add(path, "run id", "another run's", () => setAll(report, [[path, OTHER_RUN]]));
+    }
     return mutations;
+}
+
+/** Set the value at each path, without its twin: for values that hold both copies themselves. */
+function setAllPlain(report: unknown, changes: readonly [Step[], unknown][]): unknown {
+    let box: unknown = { report };
+    for (const [path, value] of changes) {
+        box = edit(box, path, (container, key) => {
+            container[key] = structuredClone(value);
+        });
+    }
+    return (box as { report: unknown }).report;
 }

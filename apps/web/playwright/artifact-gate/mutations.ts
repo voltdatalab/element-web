@@ -84,6 +84,7 @@ function retyped(value: unknown): unknown {
 
 /** The annotations whose description is JSON the spec wrote: all but `test.skip()`'s. */
 export const JSON_ANNOTATIONS = new Set([
+    "run",
     "evidence",
     "gestures",
     "stray messages",
