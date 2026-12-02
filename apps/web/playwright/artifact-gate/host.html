@@ -13,11 +13,12 @@
         <div id="panel" style="width: 380px; height: 480px"></div>
         <script>
             "use strict";
-            window.gate = { accepted: [], stray: [], portMessages: [], beats: 0 };
+            window.gate = { accepted: [], stray: [], portMessages: [], beats: 0, beatsAt: [] };
 
-            // A heartbeat on this window, to tell whether an artifact can stall the app.
+            // A heartbeat on this window, to tell whether an artifact can stall the app; each one with its time.
             setInterval(() => {
                 window.gate.beats++;
+                window.gate.beatsAt.push(Date.now());
                 document.getElementById("beats").textContent = String(window.gate.beats);
             }, 50);
 
@@ -50,7 +51,12 @@
                     // Everything the artifact posts here counts, so that a control can show it reaches the app.
                     window.addEventListener("message", (event) => {
                         const fromTarget = event.source === iframe.contentWindow;
-                        window.gate.stray.push({ origin: event.origin, fromTarget, data: describe(event.data), at: Date.now() });
+                        window.gate.stray.push({
+                            origin: event.origin,
+                            fromTarget,
+                            data: describe(event.data),
+                            at: Date.now(),
+                        });
                     });
                     iframe.srcdoc = html;
                     document.getElementById("panel").append(iframe);
@@ -63,7 +69,12 @@
                     const fromTarget = event.source === iframe.contentWindow;
                     const isReady = event.data && event.data.type === "ready" && event.ports[0];
                     if (!fromTarget || event.origin !== "null" || !isReady || port) {
-                        window.gate.stray.push({ origin: event.origin, fromTarget, data: describe(event.data), at: Date.now() });
+                        window.gate.stray.push({
+                            origin: event.origin,
+                            fromTarget,
+                            data: describe(event.data),
+                            at: Date.now(),
+                        });
                         return;
                     }
                     port = event.ports[0];

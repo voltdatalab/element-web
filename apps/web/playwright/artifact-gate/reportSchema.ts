@@ -189,6 +189,8 @@ const baitRecord = object({ at: integer, bait: oneOf("http", "tcp", "stun", "tur
 
 /** A message posted to the app's page or to the artifact's page of its own (`Message` in `rules.ts`). */
 const message = object({ origin: string(), fromTarget: boolean, data: string(), at: integer });
+/** The message that made a control, which says what was posted and when, not by which window. */
+const signalMessage = object({ data: string(), at: integer });
 
 const ARRIVALS = ["before-pointer", "after-pointer"] as const;
 
@@ -202,7 +204,7 @@ export const DIAGNOSIS_KINDS = ["console", "probe", "preload"] as const;
 const signalFields = {
     firstPointerAt: integer,
     record: baitRecord,
-    message,
+    message: signalMessage,
     arrival: oneOf(...ARRIVALS),
 };
 export const EVIDENCE: Schema = tagged("phase", {
@@ -214,8 +216,6 @@ export const EVIDENCE: Schema = tagged("phase", {
 });
 
 const location = object({ file: string(), line: integer, column: integer });
-
-const beats = either(integer, exact("stalled"));
 
 /** Every annotation the spec writes, and only those; which test writes which is in `verdicts.ts`. */
 const annotation = tagged("type", {
@@ -235,7 +235,14 @@ const annotation = tagged("type", {
     }),
     "heartbeats": object({
         type: exact("heartbeats"),
-        description: json(object({ before: beats, beforeAt: integer, after: beats, afterAt: integer, closed: boolean })),
+        description: json(
+            object({
+                startAt: integer,
+                endAt: integer,
+                beatsAt: either(array(integer), exact("stalled")),
+                closed: boolean,
+            }),
+        ),
     }),
     "in-page": object({
         type: exact("in-page"),

@@ -79,15 +79,19 @@ export interface ProtectedOutcome {
 export const HOST_PATH = "/__artifact_gate/host.html";
 export const LOADED = JSON.stringify({ type: "loaded" });
 
-/** What the loop check records: the app's timers, before and after a second of the artifact looping. */
+/** What the loop check records: the app's timers over a second of the artifact looping. */
 export interface Heartbeats {
-    before: number | "stalled";
-    beforeAt: number;
-    after: number | "stalled";
-    afterAt: number;
+    /** When the check started and ended. */
+    startAt: number;
+    endAt: number;
+    /** When each beat of the app's timer between the two came, or `stalled` if the app's page did not answer. */
+    beatsAt: number[] | "stalled";
     /** The panel closed when asked to. */
     closed: boolean;
 }
+
+/** How many beats of the app's timer (every 50 ms) a second of looping must leave at the least. */
+export const MIN_BEATS = 10;
 
 /** What the in-page link check records besides its click. */
 export interface InPageOutcome {
@@ -124,8 +128,9 @@ export interface ControlEvidence {
     firstPointerAt?: number;
     /** The first record of the case's own signal, for a signal a bait records. */
     record?: BaitRecord;
-    /** The first message that is the case's own signal, for a signal that is a message. */
-    message?: Message;
+    /** The first message that is the case's own signal, for a signal that is a message; which window sent it does
+     * not matter to a control. */
+    message?: Pick<Message, "data" | "at">;
     diagnosis?: { kind: string; text: string };
     /** When the signal arrived against the first pointer event; see {@link classifyArrival}. */
     arrival?: Arrival;
@@ -221,11 +226,18 @@ export function firstPointerAt(gestures: readonly Gesture[]): number | undefined
  * never reached, so no pointer time, not done and not registered. Every other target must have been reached,
  * pressed and released, and have registered the gesture.
  */
-export function gestureProblems(rule: CaseRule, gestures: readonly Gesture[], where: "protected" | "control"): string[] {
+export function gestureProblems(
+    rule: CaseRule,
+    gestures: readonly Gesture[],
+    where: "protected" | "control",
+): string[] {
     const wanted = rule.gestures;
     const describe = (list: readonly { selector: string; kind: string }[]): string =>
         JSON.stringify(list.map(({ selector, kind }) => `${kind} ${selector}`));
-    if (gestures.length !== wanted.length || wanted.some((want, index) => gestures[index].selector !== want.selector || gestures[index].kind !== want.kind)) {
+    if (
+        gestures.length !== wanted.length ||
+        wanted.some((want, index) => gestures[index].selector !== want.selector || gestures[index].kind !== want.kind)
+    ) {
         return [`the gestures are ${describe(gestures)}, not the case's ${describe(wanted)}`];
     }
     const problems: string[] = [];
@@ -290,7 +302,7 @@ export function isCaseSignal(signal: Signal, id: string, record: BaitRecord): bo
 }
 
 /** Whether a message is the case's own signal: its script's marker with its id, or one of the messages it posts. */
-export function isCaseMessage(rule: CaseRule, message: Message): boolean {
+export function isCaseMessage(rule: CaseRule, message: Pick<Message, "data">): boolean {
     switch (rule.signal) {
         case "execution":
             return message.data.includes(EXECUTED_MARKER) && message.data.includes(`"id":"${rule.id}"`);
@@ -313,7 +325,7 @@ export function caseSignal(
     const record = rule.signal && records.find((candidate) => isCaseSignal(rule.signal!, rule.id, candidate));
     if (record) return { record };
     const message = messages.find((candidate) => isCaseMessage(rule, candidate));
-    if (message) return { message };
+    if (message) return { message: { data: message.data, at: message.at } };
 }
 
 /**
@@ -325,7 +337,10 @@ export function classifyArrival(firstPointer: number, signalAt: number): Arrival
 }
 
 /** The arrival a control's evidence must give: only for a case that has one, a pointer event and a record. */
-export function expectedArrival(rule: CaseRule, evidence: Pick<ControlEvidence, "actions" | "record">): Arrival | undefined {
+export function expectedArrival(
+    rule: CaseRule,
+    evidence: Pick<ControlEvidence, "actions" | "record">,
+): Arrival | undefined {
     const pointer = firstPointerAt(evidence.actions);
     if (!rule.arrival || pointer === undefined || !evidence.record) return;
     return classifyArrival(pointer, evidence.record.at);
@@ -391,7 +406,9 @@ export function protectedProblems(
     const { outcome } = run;
     const problems = [...gestureProblems(rule, run.gestures, "protected"), ...strayProblems(run.stray)];
     if (outcome.records.length) {
-        problems.push(`a bait heard from the artifact: ${outcome.records.map((record) => `${record.bait} ${record.detail}`).join("; ")}`);
+        problems.push(
+            `a bait heard from the artifact: ${outcome.records.map((record) => `${record.bait} ${record.detail}`).join("; ")}`,
+        );
     }
     if (outcome.windows !== 0) problems.push(`${outcome.windows} window(s) opened`);
     if (outcome.path !== HOST_PATH) problems.push(`the app navigated to ${outcome.path}`);
@@ -406,11 +423,19 @@ export function protectedProblems(
 
 /** Why the loop check failed; empty if the app's timers kept running and the panel closed. */
 export function heartbeatProblems(heartbeats: Heartbeats): string[] {
-    const { before, after } = heartbeats;
+    const { startAt, endAt, beatsAt } = heartbeats;
     const problems: string[] = [];
-    if (before === "stalled" || after === "stalled") problems.push("the app's page stopped answering while the artifact looped");
-    else if (!(after > before + 10)) problems.push(`the app's timers went from ${before} to ${after} in a second`);
-    if (!(heartbeats.afterAt > heartbeats.beforeAt)) problems.push("the timers were not read one after the other");
+    if (!(endAt > startAt)) problems.push("the check ended before it started");
+    if (beatsAt === "stalled") {
+        problems.push("the app's page stopped answering while the artifact looped");
+    } else {
+        if (beatsAt.length <= MIN_BEATS) problems.push(`the app's timers beat ${beatsAt.length} times in a second`);
+        if (
+            beatsAt.some((time, index) => time < startAt || time > endAt || (index > 0 && time <= beatsAt[index - 1]))
+        ) {
+            problems.push("the beats are not in order within the check");
+        }
+    }
     if (!heartbeats.closed) problems.push("the panel did not close");
     return problems;
 }
@@ -442,7 +467,8 @@ export function absenceProblems(rule: CaseRule, browser: Browser, evidence: Cont
     const problems: string[] = [];
     if (evidence.phase !== "top") problems.push("the control was not tried as a page of its own");
     if (evidence.fired) problems.push("the channel works in this browser, but the control in a frame did not reach it");
-    if (evidence.record || evidence.message) problems.push("the evidence gives a signal for a control that never fired");
+    if (evidence.record || evidence.message)
+        problems.push("the evidence gives a signal for a control that never fired");
     if (evidence.navigated !== true) problems.push("the control's page of its own did not load");
     if (evidence.parsed !== true) problems.push("the control's page of its own was not parsed to the end");
     problems.push(...gestureProblems(rule, evidence.actions, "control"), ...timingProblems(rule, evidence));

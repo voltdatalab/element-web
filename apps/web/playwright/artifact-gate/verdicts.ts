@@ -275,7 +275,12 @@ function incoherence(report: CheckedReport): string[] {
 function identityProblems(tests: readonly Placed[], wanted: readonly Slot[]): string[] {
     const problems: string[] = [];
     const groups = [...new Set(tests.map(({ group }) => group))].map((group) => group.title);
-    if (!sameJson(groups, GROUPS.filter((group) => wanted.some((slot) => slot.group === group)))) {
+    if (
+        !sameJson(
+            groups,
+            GROUPS.filter((group) => wanted.some((slot) => slot.group === group)),
+        )
+    ) {
         problems.push(`the groups are ${JSON.stringify(groups)}, not the spec's`);
     }
 
@@ -297,7 +302,13 @@ function identityProblems(tests: readonly Placed[], wanted: readonly Slot[]): st
     }
     if (!problems.length) {
         const index = wanted.findIndex(
-            (slot, at) => slotKey(slot) !== slotKey({ group: tests[at].group.title, browser: tests[at].test.projectName, title: tests[at].spec.title }),
+            (slot, at) =>
+                slotKey(slot) !==
+                slotKey({
+                    group: tests[at].group.title,
+                    browser: tests[at].test.projectName,
+                    title: tests[at].spec.title,
+                }),
         );
         if (index >= 0) problems.push(`the tests are out of order from ${slotKey(wanted[index])}`);
     }
@@ -310,7 +321,9 @@ function timesIn(value: unknown, found: number[] = []): number[] {
         for (const item of value) timesIn(item, found);
     } else if (value !== null && typeof value === "object") {
         for (const [key, item] of Object.entries(value)) {
-            if (typeof item === "number" && (key === "at" || key.endsWith("At"))) found.push(item);
+            const time = key === "at" || key.endsWith("At");
+            if (time && typeof item === "number") found.push(item);
+            else if (time && Array.isArray(item)) found.push(...item.filter((entry) => typeof entry === "number"));
             else timesIn(item, found);
         }
     }
@@ -329,7 +342,12 @@ const parsedAnnotation = (annotation: ReportAnnotation): unknown =>
  */
 function timelineProblems(tests: readonly Placed[], wanted: readonly Slot[]): string[] {
     const problems: string[] = [];
-    const bySlot = new Map(tests.map((entry) => [slotKey({ group: entry.group.title, browser: entry.test.projectName, title: entry.spec.title }), entry]));
+    const bySlot = new Map(
+        tests.map((entry) => [
+            slotKey({ group: entry.group.title, browser: entry.test.projectName, title: entry.spec.title }),
+            entry,
+        ]),
+    );
     const run = [...wanted]
         .sort(
             (a, b) =>
@@ -369,21 +387,25 @@ function timelineProblems(tests: readonly Placed[], wanted: readonly Slot[]): st
         if (!places.has(call)) places.set(call, new Set());
         places.get(call)!.add(JSON.stringify(place));
     };
-    const callOf = new Map(wanted.map((slot) => [`${slot.group}|${slot.title}`, slot.rule.check ? slot.rule.id : "way out"]));
+    const callOf = new Map(
+        wanted.map((slot) => [`${slot.group}|${slot.title}`, slot.rule.check ? slot.rule.id : "way out"]),
+    );
     for (const { group, spec, test } of tests) {
         note(`test ${group.title} ${callOf.get(`${group.title}|${spec.title}`)}`, [spec.line, spec.column]);
         for (const annotation of test.annotations) {
             if (annotation.type !== "skip") continue;
             const call = annotation.description === WEBKIT_CONTROL_SKIP ? "webkit" : "absent";
             note(`skip ${call}`, annotation.location);
-            if (!annotation.location!.file.endsWith(`/${SPEC_FILE}`)) problems.push(`a skip of ${spec.title} is not in the spec`);
+            if (!annotation.location!.file.endsWith(`/${SPEC_FILE}`))
+                problems.push(`a skip of ${spec.title} is not in the spec`);
         }
     }
     const seen = new Map<string, string>();
     for (const [call, where] of places) {
         if (where.size !== 1) problems.push(`the ${call} call is in ${where.size} places`);
         for (const place of where) {
-            if (seen.has(place) && seen.get(place) !== call) problems.push(`the ${call} call is where the ${seen.get(place)} call is`);
+            if (seen.has(place) && seen.get(place) !== call)
+                problems.push(`the ${call} call is where the ${seen.get(place)} call is`);
             seen.set(place, call);
         }
     }
@@ -393,7 +415,8 @@ function timelineProblems(tests: readonly Placed[], wanted: readonly Slot[]): st
     const ordered = [...groupLines.keys()];
     for (const [index, group] of ordered.entries()) {
         const next = ordered[index + 1]?.line ?? Infinity;
-        if (index > 0 && !(group.line > ordered[index - 1].line)) problems.push(`the ${group.title} group is out of place`);
+        if (index > 0 && !(group.line > ordered[index - 1].line))
+            problems.push(`the ${group.title} group is out of place`);
         if (group.specs.some((spec) => !(spec.line > group.line && spec.line < next))) {
             problems.push(`a test of the ${group.title} group is outside it`);
         }
@@ -452,14 +475,22 @@ export function judge(input: Report, cases: readonly CaseRule[], options: JudgeO
     if (wrongShape) return refused([`malformed report: ${wrongShape}`], cases);
     const report = input as CheckedReport;
     const incoherent = incoherence(report);
-    if (incoherent.length) return refused(incoherent.map((problem) => `incoherent report: ${problem}`), cases);
+    if (incoherent.length)
+        return refused(
+            incoherent.map((problem) => `incoherent report: ${problem}`),
+            cases,
+        );
 
     const tests = placed(report);
     const wanted = slots(cases);
     const unbound = identityProblems(tests, wanted);
     if (unbound.length) return refused(unbound, cases);
     const untimely = timelineProblems(tests, wanted);
-    if (untimely.length) return refused(untimely.map((problem) => `incoherent report: ${problem}`), cases);
+    if (untimely.length)
+        return refused(
+            untimely.map((problem) => `incoherent report: ${problem}`),
+            cases,
+        );
 
     const problems: string[] = [];
     if (report.errors.length) {
@@ -468,7 +499,8 @@ export function judge(input: Report, cases: readonly CaseRule[], options: JudgeO
     }
 
     const byCell = new Map<string, ReportTest>();
-    for (const [index, slot] of wanted.entries()) byCell.set(cellKey(slot.group, slot.rule.id, slot.browser), tests[index].test);
+    for (const [index, slot] of wanted.entries())
+        byCell.set(cellKey(slot.group, slot.rule.id, slot.browser), tests[index].test);
 
     const counts: Record<Verdict, number> = { passed: 0, failed: 0, justified: 0, unjustified: 0, missing: 0 };
     const cells = new Map<string, Map<Browser, Cell>>();
@@ -476,7 +508,10 @@ export function judge(input: Report, cases: readonly CaseRule[], options: JudgeO
         const row = new Map<Browser, Cell>();
         for (const browser of BROWSERS) {
             const protectedSlot = { group: "protected" as const, rule, browser, title: rule.titles.protected };
-            const controlSlot = rule.titles.controls === undefined ? undefined : { group: "controls" as const, rule, browser, title: rule.titles.controls };
+            const controlSlot =
+                rule.titles.controls === undefined
+                    ? undefined
+                    : { group: "controls" as const, rule, browser, title: rule.titles.controls };
             const cell = judgeCell(
                 protectedSlot,
                 byCell.get(cellKey("protected", rule.id, browser))!,
@@ -556,7 +591,8 @@ function judgeCell(
     const evidence = json<ControlEvidence>(test, EVIDENCE_ANNOTATION);
     if (controlAttempt.status === "passed") {
         const unproven = firedProblems(rule, evidence);
-        if (unproven.length) return { verdict: "unjustified", detail: `the control passed, but ${unproven.join("; ")}` };
+        if (unproven.length)
+            return { verdict: "unjustified", detail: `the control passed, but ${unproven.join("; ")}` };
         return { verdict: "passed", detail: evidence.arrival ? `arrival ${evidence.arrival}` : "" };
     }
 

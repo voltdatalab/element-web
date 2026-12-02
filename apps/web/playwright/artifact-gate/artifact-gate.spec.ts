@@ -77,6 +77,7 @@ interface GateState {
     stray: Message[];
     portMessages: string[];
     beats: number;
+    beatsAt: number[];
     closed?: boolean;
 }
 
@@ -176,12 +177,7 @@ function artifactFrame(page: Page, mode: "protected" | "control"): FrameLocator 
  *   release to the frame, and so leaves the element `:active`; Firefox and WebKit do. On a page of its own, the
  *   page's own event record also shows no click.)
  */
-async function gesture(
-    page: Page,
-    scope: Page | FrameLocator,
-    selector: string,
-    kind: GestureKind,
-): Promise<Gesture> {
+async function gesture(page: Page, scope: Page | FrameLocator, selector: string, kind: GestureKind): Promise<Gesture> {
     const target = scope.locator(selector);
     let at: number | undefined;
     try {
@@ -300,7 +296,12 @@ function windowsOpened(context: BrowserContext, page: Page): Page[] {
  * heard, whether the page loaded and was parsed, whether each action reached its element, and the diagnosis
  * declared for this case and browser, if the browser shows it.
  */
-async function runTopLevel(page: Page, attack: Attack, rule: CaseRule, browser: ControlBrowser): Promise<ControlEvidence> {
+async function runTopLevel(
+    page: Page,
+    attack: Attack,
+    rule: CaseRule,
+    browser: ControlBrowser,
+): Promise<ControlEvidence> {
     const declared = attack.absence?.[browser];
     const consoleLines: string[] = [];
     page.on("console", (message) => consoleLines.push(message.text()));
@@ -395,16 +396,20 @@ test.describe("protected", () => {
         ] as const);
         await page.waitForTimeout(1000);
 
-        const read = (): Promise<number | "stalled"> =>
+        const read = (): Promise<number[] | "stalled"> =>
             Promise.race([
-                page.evaluate(() => window.gate.beats),
+                page.evaluate(() => window.gate.beatsAt),
                 new Promise<"stalled">((resolve) => setTimeout(() => resolve("stalled"), 5000)),
             ]);
+        const startAt = Date.now();
         const before = await read();
-        const beforeAt = Date.now();
         await page.waitForTimeout(1000);
         const after = await read();
-        const afterAt = Date.now();
+        const endAt = Date.now();
+        const beatsAt =
+            before === "stalled" || after === "stalled"
+                ? "stalled"
+                : after.filter((time) => time >= startAt && time <= endAt);
 
         const closed = await page
             .getByRole("button", { name: "Fechar" })
@@ -412,7 +417,7 @@ test.describe("protected", () => {
             .then(() => expect(page.locator("#panel iframe")).toHaveCount(0))
             .then(() => true)
             .catch(() => false);
-        const heartbeats: Heartbeats = { before, beforeAt, after, afterAt, closed };
+        const heartbeats: Heartbeats = { startAt, endAt, beatsAt, closed };
         record("heartbeats", heartbeats);
 
         expect(heartbeatProblems(heartbeats)).toEqual([]);
