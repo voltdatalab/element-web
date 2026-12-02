@@ -264,6 +264,39 @@ Para a conferência de drenagem, com o serviço **parado**, em `apps/agents`, us
 
 Os testes `RoomSharing.test.ts`, `AgentMatrixClient.test.ts`, `store.test.ts` e `pi.test.ts` cobrem identidade, audiência, fila, revogação concorrente, recuperação e isolamento. O cenário `playwright/e2e/agents/shared-agent.spec.ts` usa Synapse descartável, duas instâncias do Element, E2EE real e Pi/SQLite com provider determinístico. As fixtures `shared-model.ts` e `shared-browser-agent.ts` são importadas explicitamente pelo teste; não usam credenciais reais nem o socket Firecracker. Esse teste local não acessa o laboratório.
 
+### Controle de conversa entre agentes (modo sombra)
+
+Fatia 1 do desenho 1.6. Um bot por sala com vínculo ativo, o **cronista**, dá a cada evento do próprio sync uma posição e uma época fixas em `agents.sqlite`. Para cada turno de sala que o fluxo atual admitiu de um agente (bots desta instalação e `ELEMENT_AGENTS_OTHER_BOTS`, separados por vírgula), um recibo registra o que a fatia 2 decidiria. Nada muda na admissão, na entrega ou no prompt. O livro nunca interrompe o sync: um erro vira uma linha de log fixa e um contador, e o lote seguinte abre uma pausa. A coluna `room_turns.sender_kind` (`'pessoa'` ou `'agente'`) é preenchida logo depois da admissão.
+
+**Relatório.** `node src/turnRecovery.ts agents <diretório-de-estado>` imprime um JSON só com contagens, sem IDs nem textos:
+
+- `schema`: `ok`, `ausente` (o livro nunca criou o esquema) ou `falhou`, com a última mensagem de erro e o horário;
+- `rooms`: salas com cronista, divididas em `valid`, `revoked` (vínculo do cronista não está mais ativo na revisão gravada) e `expired` (arrendamento vencido pelo relógio de parede), e quantas estão em pausa ou em época de pessoa;
+- `contexts.normal`, `contexts.retomada` e `contexts.troca`: medições separadas por contexto. `normal` é tráfego com cronista válido fora de pausa; `retomada` é lacuna, retomada forçada por `agents-off` e suas reapresentações; `troca` é termo novo ou sala sem cronista válido. Cada contexto traz `covered`, `expired`, `pending`, `coverage`, `latency` (baldes até 5, 30, 60 e 600 s), `receipts` (decisões por estado e motivo), `simulated_notices` e `window_person`;
+- `pending`: observações ainda sem posição e recibos aguardando, com a idade da mais antiga em segundos;
+- `counters`: contadores globais (`ledger_errors`, `schema_errors`, `terms_new`, `resumes_gap`, `resumes_forced`, `resumes_replayed`).
+
+**Cobertura.** Por contexto: `coverage = covered / (covered + expired + pending)`. `covered` soma os eventos que um bot não cronista viu já posicionados com os que foram posicionados depois de vistos (os baldes de `latency`). `expired` são eventos vistos e nunca posicionados em 600 s. `pending` são os ainda sem posição, atribuídos ao contexto atual da sala. Toda recusa em `receipts` é uma discordância com o comportamento atual, porque só há recibo para turno que o fluxo atual admitiu.
+
+**Critério para ligar a fatia 2** (desenho 1.6, §9), lido só em `contexts.normal` depois de 7 dias:
+
+- `schema.state = ok`;
+- `ledger_errors = 0`;
+- `coverage = 1` com `pending = 0` na leitura;
+- 95% das posições em até 60 s (`le_5s + le_30s + le_60s ≥ 0,95 × soma dos baldes`);
+- toda recusa em `receipts` explicada.
+
+`retomada` e `troca` mostram quanto tempo o serviço passou em pausa ou sem cronista e não entram no critério.
+
+**Volta ao `:7`.** Com o serviço parado, rode `node src/turnRecovery.ts agents-off <diretório-de-estado>` **antes** de `factory-off`. O comando usa a mesma trava do serviço e:
+
+- descarta só linhas criadas pelas regras da fatia 2 (`controlled=1`; nenhuma na fatia 1);
+- recusa recibos aguardando;
+- exige uma retomada do próximo cronista;
+- recusa a volta se houver turno de sala interrompido em `pi-anthropic.sqlite`.
+
+Turnos do fluxo atual, inclusive a menção explícita de um bot, continuam para o `:7`.
+
 ## Barreira contra segredo colado no chat
 
 Uma mensagem de pessoa com um segredo em formato conhecido (chave privada, AWS, GitHub, GitLab, Anthropic, OpenAI, Google, Slack, Stripe, Matrix, bot do Telegram, npm, PyPI, DigitalOcean, JWT ou URL com senha) **não é interpretada nem gravada**. Vale para turnos na DM e nas salas compartilhadas e para comandos do dono (`!clawdia …`, decisões de delegação inclusive). O detector (`src/secretBarrier.ts`) examina `body`, `formatted_body` e os dois campos de `m.new_content`, antes de qualquer interpretação; cada campo tem o limite de 20.000 caracteres, e um campo maior faz a mensagem inteira ser ignorada. Nada chega ao Pi nem ao provedor. A resposta é um aviso fixo que nomeia o tipo detectado, nunca o valor, e recomenda trocar a credencial; na sala, o aviso vai à própria sala. Exemplos de documentação (como `AKIAIOSFODNN7EXAMPLE`), valores com `EXAMPLE` e prefixos seguidos de poucos caracteres distintos não bloqueiam; marcadores como `user:password@` ou `user:${SENHA}@` também não. Não há desvio, nem para bloco de código.
