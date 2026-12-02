@@ -442,7 +442,7 @@ void test("DM turn: a status send that never returns neither delays nor blocks t
     assert.equal(attempts, 1);
 });
 
-void test("DM restart: a recorded answer's status says it will be sent, then the answer goes out once", async (t) => {
+void test("DM restart: a recorded answer goes out once and first; only then its status is settled as done", async (t) => {
     const f = managerFixture(t);
     f.store.admit(f.agent, "$turn", "pedido");
     f.store.beginExecution("$turn");
@@ -451,9 +451,10 @@ void test("DM restart: a recorded answer's status says it will be sent, then the
     const bot = await f.manager.recover(f.agent);
     await f.manager.drain(f.agent, bot);
     for (let i = 0; i < 100 && f.store.turnStatus(f.agent.id, "$turn")?.state !== "final"; i++) await flush();
-    assert.equal(f.log.filter((entry) => entry === "answer:resposta pronta").length, 1);
+    // The pending answer has priority: no intermediate text is encrypted before it, and the status ends done.
+    assert.deepEqual(f.log, ["answer:resposta pronta", "status:Concluído"]);
     assert.equal(f.store.turnStatus(f.agent.id, "$turn")?.state, "final");
-    assert.equal(f.log.at(-1), "status:Concluído");
+    assert.equal(f.store.turnStatus(f.agent.id, "$turn")?.sent_text, "Concluído");
     assert.equal(f.faux.state.callCount, 0);
 });
 
