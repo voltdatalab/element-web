@@ -1070,3 +1070,48 @@ void test("room typing: renewed while the turn runs; after revocation only false
     ]);
     assert.equal(f.roomSends().length, 0);
 });
+
+void test("room typing: a failed audience lookup for typing stops positive signals but never suspends the room", async (t) => {
+    const f = await fixture(t);
+    await f.activate();
+    t.mock.timers.enable({ apis: ["setInterval"] });
+    const flush = async (): Promise<void> => {
+        for (let i = 0; i < 20; i++) await new Promise<void>((resolve) => setImmediate(resolve));
+    };
+    const started = deferred();
+    const gate = deferred<string>();
+    f.hooks.reply = async () => {
+        started.resolve();
+        return gate.promise;
+    };
+    f.sharing.receive(room, f.message("$transient"));
+    const work = f.sharing.tick();
+    try {
+        await Promise.race([started.promise, work]);
+        await flush();
+        // Only the room state lookup of the 20 s renewal fails, as a 503 would.
+        f.hooks.state = async () => {
+            throw new Error("matrix_503");
+        };
+        t.mock.timers.tick(20_000);
+        await flush();
+        f.hooks.state = async () => {};
+        t.mock.timers.tick(20_000);
+        await flush();
+    } finally {
+        gate.resolve("Resposta da sala");
+    }
+    await work;
+    await flush();
+    assert.equal(f.store.grant(f.agent.id, room)?.state, "active");
+    assert.equal(
+        f.store.database.prepare("SELECT state FROM room_turns WHERE event_id='$transient'").get()?.state,
+        "delivered",
+    );
+    assert.equal(f.roomSends().length, 1);
+    assert.deepEqual(f.typing, [
+        [room, true],
+        [room, false],
+        [room, false],
+    ]);
+});

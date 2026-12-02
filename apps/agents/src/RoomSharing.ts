@@ -262,6 +262,17 @@ export class RoomSharing {
         if (!this.current(grant)) throw new Error("room_access_revoked");
     }
 
+    /**
+     * The audience check of a typing signal: the same comparison as `authorize`, without suspending the grant or
+     * aborting anything. A failure only stops positive signals; the turn's own checks decide about access.
+     */
+    private async typingAudience(grant: RoomGrant): Promise<void> {
+        if (!this.current(grant)) throw new Error("room_access_revoked");
+        const audience = await this.audience(grant.room_id);
+        if (JSON.stringify(audience) !== grant.audience_json || !this.current(grant))
+            throw new Error("room_audience_changed");
+    }
+
     private abortInvalidConversations(): void {
         for (const [key, { grant, value }] of this.conversations) {
             if (!this.current(grant) && !this.aborted.has(key)) {
@@ -410,10 +421,10 @@ export class RoomSharing {
                 const conversation = await this.conversation(grant);
                 await this.authorize(grant);
                 if (!this.store.beginRoomExecution(message, conversationFileName())) continue;
-                // Positive typing signals need the room's current authorization; clearing never does.
+                // Positive typing signals need the room's current audience; clearing never does.
                 let typing = this.typing.get(grant.room_id);
                 if (!typing) this.typing.set(grant.room_id, (typing = matrixTyping(this.bot, grant.room_id)));
-                const endTyping = typing.begin(() => this.authorize(grant));
+                const endTyping = typing.begin(() => this.typingAudience(grant));
                 try {
                     answer = await conversation.reply(message.event_id, this.prompt(message));
                 } catch (error) {
