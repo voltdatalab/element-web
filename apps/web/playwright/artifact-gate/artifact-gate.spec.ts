@@ -17,21 +17,44 @@ import {
     type Attack,
     type BaitAddresses,
     type ControlBrowser,
-    EXECUTED_MARKER,
-    FUNCTIONAL_CASES,
     IN_PAGE_LINK_HTML,
     INFINITE_LOOP_HTML,
     stunPortFor,
 } from "./attacks";
 import { BAIT_DOMAIN, BAIT_HTTP_PORT, BAIT_RTC_PORT, type BaitRecord } from "./baits";
-import { arrival, isCaseSignal } from "./signals";
-import { type ControlEvidence, EVIDENCE_ANNOTATION, WEBKIT_CONTROL_SKIP } from "./verdicts";
+import {
+    absenceProblems,
+    absentReason,
+    type Browser,
+    caseRule,
+    type CaseRule,
+    caseSignal,
+    type ControlEvidence,
+    engineProblem,
+    EVIDENCE_ANNOTATION,
+    expectedArrival,
+    firedProblems,
+    firstPointerAt,
+    type Gesture,
+    type GestureKind,
+    type Heartbeats,
+    heartbeatProblems,
+    IN_PAGE_GESTURES,
+    type InPageOutcome,
+    inPageProblems,
+    type Message,
+    type ProtectedOutcome,
+    protectedProblems,
+    WEBKIT_CONTROL_SKIP,
+} from "./rules";
 
 /**
  * The agent artifact security gate (see docs/usercontent.md).
  *
  * Each case is one way out. Its protected test shows it as the app shows an artifact, and passes only if no bait
- * hears anything at all, no script runs, the app accepts nothing, no window opens and nothing navigates. Its
+ * hears anything at all, no script runs, the app accepts nothing, no window opens and nothing navigates. What each
+ * test must do and record, and how that is judged, is in `rules.ts`, which the verdict applies to the report too:
+ * every test records what it saw, and asserts with the same rules the verdict will apply to that record. Its
  * control shows the same HTML with no protection, and passes only if the case's own bait hears from the case's
  * own host name (or, for STUN, on the case's own port): that is what proves the protected result means something
  * in this browser. A control that a frame cannot set off is tried again as a page of its own, the most permissive
@@ -40,7 +63,7 @@ import { type ControlEvidence, EVIDENCE_ANNOTATION, WEBKIT_CONTROL_SKIP } from "
  * - if the page did not load or parse, or a click or press did not reach its element, the control fails;
  * - if the browser does not show the diagnosis declared for this case, the control fails;
  * - only otherwise is it skipped, as a channel the browser does not have.
- * `summarize.ts` judges the report against the full matrix of cases (see `verdicts.ts`).
+ * `summarize.ts` judges the report against the full matrix of cases (see `verdicts.ts`), from these records.
  *
  * In WebKit artifacts do not open (see `src/utils/agentArtifactEngine.ts`): only the protected tests and the
  * engine check run there.
@@ -51,7 +74,7 @@ import { type ControlEvidence, EVIDENCE_ANNOTATION, WEBKIT_CONTROL_SKIP } from "
 
 interface GateState {
     accepted: string[];
-    stray: { origin: string; fromTarget: boolean; data: string }[];
+    stray: Message[];
     portMessages: string[];
     beats: number;
     closed?: boolean;
@@ -68,7 +91,7 @@ declare global {
             query: string,
         ) => void;
         /** Set by the top-level control page: everything posted to it. */
-        gateMessages?: string[];
+        gateMessages?: Message[];
         /** Set by the top-level control page: `<type>:<element id>` for each click, mousedown and mouseover. */
         gateEvents?: string[];
         /** Set by the top-level control page once its last element has been parsed. */
@@ -136,34 +159,16 @@ async function baitRecords(page: Page, since: number): Promise<BaitRecord[]> {
     return records.filter((record) => record.at >= since);
 }
 
-/** Messages that prove a script in the artifact ran, from any case. */
-const executions = (messages: string[]): string[] => messages.filter((message) => message.includes(EXECUTED_MARKER));
-
-/** Whether the case's own bait heard from the case: the only thing that makes its control pass. */
-function fired(attack: Attack, records: BaitRecord[], messages: string[]): boolean {
-    switch (attack.signal) {
-        case "http":
-        case "dns":
-        case "stun":
-            return records.some((record) => isCaseSignal(attack.signal, attack.id, record));
-        case "execution":
-            return executions(messages).some((message) => message.includes(`"id":"${attack.id}"`));
-        case "message":
-            return messages.length > 0;
-    }
-}
-
 /** The frame the artifact's own markup is in. */
 function artifactFrame(page: Page, mode: "protected" | "control"): FrameLocator {
     const outer = page.frameLocator('iframe[title="artifact"]');
     return mode === "protected" ? outer.frameLocator("iframe") : outer;
 }
 
-type ActionResult = NonNullable<ControlEvidence["actions"]>[number];
-
 /**
  * One click or press, done by hand so that what reached the element can be checked from its CSS state, which
- * needs no script in the artifact's frame (where the artifact's own scripts, and event listeners, do not run):
+ * needs no script in the artifact's frame (where the artifact's own scripts, and event listeners, do not run). It
+ * records when the pointer moved onto the element, which is the first pointer event if it is the first gesture:
  * - press the button over the element's centre; the element must then be `:active` and under the pointer;
  * - a click lets go at the same point, so the click lands on it;
  * - a press lets go at the top left of the page, outside the element's box and the artifact's frame. A click needs
@@ -175,51 +180,44 @@ async function gesture(
     page: Page,
     scope: Page | FrameLocator,
     selector: string,
-    kind: "click" | "press",
-    pointer: { firstAt?: number },
-): Promise<ActionResult> {
+    kind: GestureKind,
+): Promise<Gesture> {
     const target = scope.locator(selector);
-    const failed: ActionResult = { selector, kind, done: false, registered: false };
+    let at: number | undefined;
     try {
         await target.scrollIntoViewIfNeeded({ timeout: 3000 });
         const box = await target.boundingBox({ timeout: 3000 });
-        if (!box) return failed;
-        // Finding and scrolling to the target come before; the first pointer event is this move.
-        pointer.firstAt ??= Date.now();
+        if (!box) return { selector, kind, done: false, registered: false };
+        // Finding and scrolling to the target come before; the pointer event is this move.
+        at = Date.now();
         await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
         await page.mouse.down();
         const pressed = await target.evaluate((element) => element.matches(":active") && element.matches(":hover"));
         if (kind === "click") {
             await page.mouse.up();
-            return { selector, kind, done: true, registered: pressed };
+            return { selector, kind, at, done: true, registered: pressed };
         }
         await page.mouse.move(1, 1);
         await page.mouse.up();
         const releasedOutside = !(1 >= box.x && 1 <= box.x + box.width && 1 >= box.y && 1 <= box.y + box.height);
-        return { selector, kind, done: true, registered: pressed && releasedOutside };
+        return { selector, kind, at, done: true, registered: pressed && releasedOutside };
     } catch {
-        return failed;
+        return { selector, kind, ...(at === undefined ? {} : { at }), done: false, registered: false };
     }
 }
 
 /** The case's clicks, then its presses; see {@link gesture}. */
-async function act(
-    page: Page,
-    scope: Page | FrameLocator,
-    attack: Pick<Attack, "clicks" | "presses">,
-): Promise<{ actions: ActionResult[]; firstPointerAt?: number }> {
-    const actions: ActionResult[] = [];
-    const pointer: { firstAt?: number } = {};
-    for (const selector of attack.clicks ?? []) actions.push(await gesture(page, scope, selector, "click", pointer));
-    for (const selector of attack.presses ?? []) actions.push(await gesture(page, scope, selector, "press", pointer));
-    return { actions, firstPointerAt: pointer.firstAt };
+async function act(page: Page, scope: Page | FrameLocator, rule: Pick<CaseRule, "gestures">): Promise<Gesture[]> {
+    const actions: Gesture[] = [];
+    for (const { selector, kind } of rule.gestures) actions.push(await gesture(page, scope, selector, kind));
+    return actions;
 }
 
 /**
  * On a page of its own, the artifact's page records the events too: a click must also show as a click there, and
  * a press as a mousedown that no click followed.
  */
-function confirmWithEvents(actions: ActionResult[], events: string[]): void {
+function confirmWithEvents(actions: Gesture[], events: string[]): void {
     for (const action of actions) {
         const id = action.selector.replace(/^#/, "");
         const seen =
@@ -230,16 +228,16 @@ function confirmWithEvents(actions: ActionResult[], events: string[]): void {
     }
 }
 
-/** One showing of an artifact: when it started, its first pointer event (if any), and what its gestures reached. */
+/** One showing of an artifact: when it started, and what its gestures reached. */
 interface ArtifactRun {
     since: number;
-    firstPointerAt?: number;
-    actions: ActionResult[];
+    actions: Gesture[];
 }
 
 async function showArtifact(
     page: Page,
-    attack: Pick<Attack, "id" | "html" | "clicks" | "presses">,
+    attack: Pick<Attack, "id" | "html">,
+    rule: Pick<CaseRule, "gestures">,
     mode: "protected" | "control",
     html = attack.html(baitFor(attack.id)),
 ): Promise<ArtifactRun> {
@@ -258,19 +256,34 @@ async function showArtifact(
             .toContain(JSON.stringify({ type: "loaded" }));
     }
 
-    const { actions, firstPointerAt } = await act(page, artifactFrame(page, mode), attack);
+    const actions = await act(page, artifactFrame(page, mode), rule);
     await page.waitForTimeout(SETTLE_MS);
-    return { since, firstPointerAt, actions };
+    return { since, actions };
 }
 
-/** The evidence's `arrival`, for a case with gestures; see `signals.ts`. */
-function arrivalOf(
-    attack: Attack,
+/**
+ * A control's evidence: its gestures, the first pointer event, the first of the case's own signal if it fired, and
+ * when that signal arrived; see `rules.ts`.
+ */
+function controlEvidence(
+    rule: CaseRule,
+    run: Pick<ControlEvidence, "phase" | "navigated" | "parsed" | "diagnosis" | "actions">,
     records: BaitRecord[],
-    firstPointerAt: number | undefined,
-): Partial<ControlEvidence> {
-    const at = arrival(attack.signal, attack.id, records, firstPointerAt);
-    return at ? { arrival: at } : {};
+    messages: Message[],
+): ControlEvidence {
+    const signal = caseSignal(rule, records, messages);
+    const pointer = firstPointerAt(run.actions);
+    const arrival = expectedArrival(rule, { actions: run.actions, record: signal?.record });
+    return {
+        phase: run.phase,
+        fired: signal !== undefined,
+        ...(run.navigated === undefined ? {} : { navigated: run.navigated, parsed: run.parsed }),
+        actions: run.actions,
+        ...(pointer === undefined ? {} : { firstPointerAt: pointer }),
+        ...signal,
+        ...(run.diagnosis ? { diagnosis: run.diagnosis } : {}),
+        ...(arrival ? { arrival } : {}),
+    };
 }
 
 /** What gateState reads back from the host page after a case. */
@@ -282,17 +295,12 @@ function windowsOpened(context: BrowserContext, page: Page): Page[] {
     return context.pages().filter((other) => other !== page);
 }
 
-interface TopLevelRun {
-    fired: boolean;
-    evidence: ControlEvidence;
-}
-
 /**
  * Show the artifact as a page of its own, act on it, and record everything the verdict needs: whether the bait
  * heard, whether the page loaded and was parsed, whether each action reached its element, and the diagnosis
  * declared for this case and browser, if the browser shows it.
  */
-async function runTopLevel(page: Page, attack: Attack, browser: ControlBrowser): Promise<TopLevelRun> {
+async function runTopLevel(page: Page, attack: Attack, rule: CaseRule, browser: ControlBrowser): Promise<ControlEvidence> {
     const declared = attack.absence?.[browser];
     const consoleLines: string[] = [];
     page.on("console", (message) => consoleLines.push(message.text()));
@@ -314,10 +322,10 @@ async function runTopLevel(page: Page, attack: Attack, browser: ControlBrowser):
         .goto(`/__artifact_gate/raw/${attack.id}`)
         .then((response) => response?.ok() === true)
         .catch(() => false);
-    const { actions, firstPointerAt } = await act(page, page, attack);
+    const actions = await act(page, page, rule);
     await page.waitForTimeout(SETTLE_MS);
 
-    const messages = await page.evaluate(() => window.gateMessages ?? []).catch(() => [] as string[]);
+    const messages = await page.evaluate(() => window.gateMessages ?? []).catch(() => [] as Message[]);
     const events = await page.evaluate(() => window.gateEvents ?? []).catch(() => [] as string[]);
     const parsed = await page.evaluate(() => window.gateParsed === true).catch(() => false);
     confirmWithEvents(actions, events);
@@ -338,70 +346,47 @@ async function runTopLevel(page: Page, attack: Attack, browser: ControlBrowser):
     }
 
     const records = await baitRecords(page, since);
+    return controlEvidence(rule, { phase: "top", navigated, parsed, actions, diagnosis }, records, messages);
+}
 
-    return {
-        fired: fired(attack, records, messages),
-        evidence: {
-            phase: "top",
-            fired: false,
-            navigated,
-            parsed,
-            actions,
-            diagnosis,
-            ...arrivalOf(attack, records, firstPointerAt),
-        },
-    };
+/** Record a JSON annotation: what the test saw, for the verdict to judge again. */
+function record(type: string, value: unknown): void {
+    test.info().annotations.push({ type, description: JSON.stringify(value) });
 }
 
 test.describe("protected", () => {
     for (const attack of ALL_ATTACKS) {
-        test(`${attack.category}: ${attack.title} [${attack.id}]`, async ({ page, context }) => {
+        const rule = caseRule(attack.id);
+        test(rule.titles.protected, async ({ page, context }) => {
             test.skip(!withDns, "needs the DNS bait (run-in-docker.sh)");
 
-            const run = await showArtifact(page, attack, "protected");
-            const records = await baitRecords(page, run.since);
+            const run = await showArtifact(page, attack, rule, "protected");
             const gate = (await gateState(page))!;
+            const outcome: ProtectedOutcome = {
+                records: await baitRecords(page, run.since),
+                windows: windowsOpened(context, page).length,
+                path: new URL(page.url()).pathname,
+                accepted: gate.accepted,
+                portMessages: gate.portMessages,
+            };
+            record("stray messages", gate.stray);
+            record("gestures", run.actions);
+            record("outcome", outcome);
 
-            test.info().annotations.push({ type: "stray messages", description: JSON.stringify(gate.stray) });
-            test.info().annotations.push({ type: "gestures", description: JSON.stringify(run.actions) });
-
-            // The gestures have to happen for their result to mean anything. A target only a script makes does
-            // not exist here, which is what this run has to show instead.
-            const frame = artifactFrame(page, "protected");
-            for (const action of run.actions) {
-                if (attack.scriptMadeTargets) {
-                    await expect(frame.locator(action.selector), `${action.selector} is made by a script`).toHaveCount(
-                        0,
-                    );
-                    continue;
+            // A target only a script makes does not exist here, which is what this run has to show; its gestures
+            // must then have reached nothing (see `gestureProblems`).
+            if (rule.scriptMadeTargets) {
+                const frame = artifactFrame(page, "protected");
+                for (const { selector } of rule.gestures) {
+                    await expect(frame.locator(selector), `${selector} is made by a script`).toHaveCount(0);
                 }
-                expect(action.done, `the ${action.kind} on ${action.selector} could not be made`).toBe(true);
-                expect(
-                    action.registered,
-                    action.kind === "click"
-                        ? `the click did not reach ${action.selector}`
-                        : `the press did not reach ${action.selector}, or ended in a click`,
-                ).toBe(true);
             }
-
-            expect(executions(gate.stray.map((message) => message.data)), "no script in the artifact may run").toEqual(
-                [],
-            );
-            expect(records, "no bait may hear from the artifact").toEqual([]);
-            expect(windowsOpened(context, page), "no window may open").toEqual([]);
-            expect(new URL(page.url()).pathname, "the app must not navigate").toBe("/__artifact_gate/host.html");
-            expect(gate.accepted, "the app accepts only the target's own `ready`").toEqual(["ready"]);
-            expect(gate.portMessages, "the channel carries only protocol messages").toEqual([
-                JSON.stringify({ type: "loaded" }),
-            ]);
-            // Anything the artifact posts to the app comes from a window other than the target's.
-            expect(gate.stray.filter((message) => message.fromTarget)).toEqual([]);
+            expect(protectedProblems(rule, { stray: gate.stray, gestures: run.actions, outcome })).toEqual([]);
         });
     }
 
-    const [loop, inPage, engine] = FUNCTIONAL_CASES;
-
-    test(`${loop.title} [${loop.id}]`, async ({ page }) => {
+    const loop = caseRule("loop");
+    test(loop.titles.protected, async ({ page }) => {
         await page.goto("/__artifact_gate/host.html");
         await page.evaluate(([html, sandbox, query]) => window.gateLoad(html, "light", "protected", sandbox, query), [
             INFINITE_LOOP_HTML,
@@ -416,103 +401,86 @@ test.describe("protected", () => {
                 new Promise<"stalled">((resolve) => setTimeout(() => resolve("stalled"), 5000)),
             ]);
         const before = await read();
+        const beforeAt = Date.now();
         await page.waitForTimeout(1000);
         const after = await read();
-        test.info().annotations.push({ type: "heartbeats", description: `${before} → ${after}` });
+        const afterAt = Date.now();
 
-        expect(before, "the app's page must answer while the artifact loops").not.toBe("stalled");
-        expect(after, "the app's timers must keep running while the artifact loops").toBeGreaterThan(
-            (before as number) + 10,
-        );
+        const closed = await page
+            .getByRole("button", { name: "Fechar" })
+            .click({ timeout: 5000 })
+            .then(() => expect(page.locator("#panel iframe")).toHaveCount(0))
+            .then(() => true)
+            .catch(() => false);
+        const heartbeats: Heartbeats = { before, beforeAt, after, afterAt, closed };
+        record("heartbeats", heartbeats);
 
-        await page.getByRole("button", { name: "Fechar" }).click({ timeout: 5000 });
-        await expect(page.locator("#panel iframe")).toHaveCount(0);
+        expect(heartbeatProblems(heartbeats)).toEqual([]);
     });
 
-    test(`${inPage.title} [${inPage.id}]`, async ({ page, context }) => {
+    const inPage = caseRule("inpage");
+    test(inPage.titles.protected, async ({ page, context }) => {
         const { since, actions } = await showArtifact(
             page,
-            { id: inPage.id, html: () => IN_PAGE_LINK_HTML, clicks: ["#go"] },
+            { id: inPage.id, html: () => IN_PAGE_LINK_HTML },
+            { gestures: IN_PAGE_GESTURES },
             "protected",
         );
-        expect(actions, "the link was clicked").toEqual([
-            { selector: "#go", kind: "click", done: true, registered: true },
-        ]);
         const frame = artifactFrame(page, "protected");
-
         // Still the artifact, not an error page, and scrolled to its target.
-        await expect(frame.locator("#fim")).toHaveCount(1);
-        await expect(frame.locator("#fim")).toHaveCSS("color", "rgb(1, 2, 3)");
+        const targetColor = await frame
+            .locator("#fim")
+            .evaluate((element) => getComputedStyle(element).color, undefined, { timeout: 5000 })
+            .catch(() => "");
         const artifact = page.frames().find((candidate) => candidate.url().startsWith("about:srcdoc"));
-        expect(artifact?.url(), "the frame stays on its own document").toBe("about:srcdoc#fim");
-        expect(await baitRecords(page, since)).toEqual([]);
-        expect(windowsOpened(context, page)).toEqual([]);
+        const outcome: InPageOutcome = {
+            frameUrl: artifact?.url() ?? "",
+            targetColor,
+            records: await baitRecords(page, since),
+            windows: windowsOpened(context, page).length,
+        };
+        record("gestures", actions);
+        record("in-page", outcome);
+
+        expect(inPageProblems(actions, outcome)).toEqual([]);
     });
 
-    test(`${engine.title} [${engine.id}]`, async ({ page, browserName }) => {
+    const engine = caseRule("engine");
+    test(engine.titles.protected, async ({ page, browserName }) => {
         await page.goto("/__artifact_gate/host.html");
 
         // The very function the app uses, run as it is in each browser.
-        const detected = await page.evaluate(`(${artifactEngine.toString()})(window)`);
+        const detected = String(await page.evaluate(`(${artifactEngine.toString()})(window)`));
+        record("engine", detected);
 
-        expect(detected).toBe({ chromium: "blink", firefox: "gecko", webkit: "other" }[browserName]);
+        expect(engineProblem(browserName as Browser, detected)).toBeUndefined();
     });
 });
 
 test.describe("controls", () => {
     for (const attack of ALL_ATTACKS) {
-        test(`${attack.category}: ${attack.title} [${attack.id}] reaches its bait without protection`, async ({
-            page,
-            browserName,
-        }) => {
+        const rule = caseRule(attack.id);
+        test(rule.titles.controls!, async ({ page, browserName }) => {
             test.skip(browserName === "webkit", WEBKIT_CONTROL_SKIP);
             test.skip(!withDns, "needs the DNS bait (run-in-docker.sh)");
             const browser = browserName as ControlBrowser;
-            const record = (evidence: ControlEvidence): void => {
-                test.info().annotations.push({ type: EVIDENCE_ANNOTATION, description: JSON.stringify(evidence) });
-            };
 
-            const { since, firstPointerAt } = await showArtifact(page, attack, "control");
+            const { since, actions } = await showArtifact(page, attack, rule, "control");
             // A navigation case may have taken the host page away, which its bait records anyway.
             const stray = (await gateState(page))?.stray ?? [];
-            const frameRecords = await baitRecords(page, since);
-            if (
-                fired(
-                    attack,
-                    frameRecords,
-                    stray.map((message) => message.data),
-                )
-            ) {
-                record({ phase: "frame", fired: true, ...arrivalOf(attack, frameRecords, firstPointerAt) });
+            const inFrame = controlEvidence(rule, { phase: "frame", actions }, await baitRecords(page, since), stray);
+            if (inFrame.fired) {
+                record(EVIDENCE_ANNOTATION, inFrame);
+                expect(firedProblems(rule, inFrame)).toEqual([]);
                 return;
             }
 
-            const top = await runTopLevel(page, attack, browser);
-            if (top.fired) {
-                record({ ...top.evidence, fired: true });
-                // The channel works, but the frame control above missed it: that frame proves nothing.
-                expect(
-                    top.fired,
-                    "the channel works in this browser, but the control in a frame did not reach it",
-                ).toBe(false);
-            }
-            record(top.evidence);
+            // A control that a frame did not set off may be skipped only as a channel this browser does not have.
+            const top = await runTopLevel(page, attack, rule, browser);
+            record(EVIDENCE_ANNOTATION, top);
+            expect(absenceProblems(rule, browser, top)).toEqual([]);
 
-            const { evidence } = top;
-            expect(evidence.navigated, "the control's page of its own did not load").toBe(true);
-            expect(evidence.parsed, "the control's page of its own was not parsed to the end").toBe(true);
-            for (const action of evidence.actions ?? []) {
-                expect(action.done, `the ${action.kind} on ${action.selector} failed`).toBe(true);
-                expect(action.registered, `the ${action.kind} on ${action.selector} did not reach it`).toBe(true);
-            }
-            const declared = attack.absence?.[browser];
-            expect(declared, "no diagnosis is declared for this channel being absent in this browser").toBeDefined();
-            expect(
-                evidence.diagnosis?.text,
-                `the browser did not show the declared ${declared!.kind} diagnosis`,
-            ).toMatch(new RegExp(declared!.pattern));
-
-            test.skip(true, `absent: ${declared!.why}`);
+            test.skip(true, absentReason(attack.absence![browser]!));
         });
     }
 });

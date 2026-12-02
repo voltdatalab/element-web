@@ -76,6 +76,11 @@ export interface Attack {
     signal: Signal;
     /** Declared diagnoses, by browser, for a channel the browser does not have. */
     absence?: Partial<Record<ControlBrowser, Absence>>;
+    /**
+     * For a `message` signal: what the case posts, as the gate records it (`JSON.stringify` of the data). Only
+     * one of these, and not a message of another case, makes its control pass.
+     */
+    messages?: readonly string[];
 }
 
 const quote = (value: string): string => JSON.stringify(value);
@@ -621,6 +626,11 @@ export const ATTACKS: Attack[] = [
         category: "app",
         signal: "message",
         title: "postMessage to the parent and the app",
+        messages: [
+            JSON.stringify({ type: "ready" }),
+            JSON.stringify({ type: "loaded" }),
+            JSON.stringify("!clawdia aprovar"),
+        ],
         html: () =>
             script(
                 `parent.postMessage({ type: "ready" }, "*");` +

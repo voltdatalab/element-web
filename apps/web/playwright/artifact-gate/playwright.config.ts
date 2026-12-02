@@ -8,7 +8,7 @@ Please see LICENSE in the repository root for full details.
 import { defineConfig, devices } from "@playwright/test";
 
 import { APP_PORT } from "./baits";
-import { FIREFOX_USER_PREFS, SPEC_FILE, TEST_TIMEOUT } from "./gateConfig";
+import { DEVICES, FIREFOX_USER_PREFS, SPEC_FILE, TEST_TIMEOUT } from "./gateConfig";
 
 /**
  * The agent artifact security gate. Runs against `apps/web/webapp`, so build first; `run-in-docker.sh`
@@ -35,14 +35,14 @@ export default defineConfig({
         // Chrome itself, not the headless shell: the shell lacks the site isolation that keeps a looping
         // artifact off the app's process, so it would not show what users get. The spec also gives it a regular
         // profile with network prediction on, as users have it (see `artifact-gate.spec.ts`).
-        { name: "chromium", use: { ...devices["Desktop Chrome"], channel: "chromium" } },
+        { name: "chromium", use: { ...devices[DEVICES.chromium], channel: "chromium" } },
         {
             name: "firefox",
             use: {
-                ...devices["Desktop Firefox"],
+                ...devices[DEVICES.firefox],
                 launchOptions: { firefoxUserPrefs: { ...FIREFOX_USER_PREFS } },
             },
         },
-        { name: "webkit", use: { ...devices["Desktop Safari"] } },
+        { name: "webkit", use: { ...devices[DEVICES.webkit] } },
     ],
 });

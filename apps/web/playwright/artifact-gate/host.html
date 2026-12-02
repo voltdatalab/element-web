@@ -50,7 +50,7 @@
                     // Everything the artifact posts here counts, so that a control can show it reaches the app.
                     window.addEventListener("message", (event) => {
                         const fromTarget = event.source === iframe.contentWindow;
-                        window.gate.stray.push({ origin: event.origin, fromTarget, data: describe(event.data) });
+                        window.gate.stray.push({ origin: event.origin, fromTarget, data: describe(event.data), at: Date.now() });
                     });
                     iframe.srcdoc = html;
                     document.getElementById("panel").append(iframe);
@@ -63,7 +63,7 @@
                     const fromTarget = event.source === iframe.contentWindow;
                     const isReady = event.data && event.data.type === "ready" && event.ports[0];
                     if (!fromTarget || event.origin !== "null" || !isReady || port) {
-                        window.gate.stray.push({ origin: event.origin, fromTarget, data: describe(event.data) });
+                        window.gate.stray.push({ origin: event.origin, fromTarget, data: describe(event.data), at: Date.now() });
                         return;
                     }
                     port = event.ports[0];

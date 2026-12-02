@@ -5,13 +5,13 @@ SPDX-License-Identifier: AGPL-3.0-only
 Please see LICENSE in the repository root for full details.
 */
 
-// Run with `node --test apps/web/playwright/artifact-gate/signals.test.ts`; run-in-docker.sh does before the gate.
+// Run with `node --test apps/web/playwright/artifact-gate/rules.test.ts`; run-in-docker.sh does before the gate.
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import type { BaitRecord } from "./baits.ts";
-import { arrival, isCaseSignal, namesCase } from "./signals.ts";
+import { arrival, isCaseSignal, namesCase } from "./rules.ts";
 
 const at = (time: number, bait: BaitRecord["bait"], detail: string): BaitRecord => ({ at: time, bait, detail });
 

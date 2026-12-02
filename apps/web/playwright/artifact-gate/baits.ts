@@ -153,7 +153,8 @@ export async function startGateServers({
             response.setHeader("Content-Type", CONTENT_TYPES[".html"]);
             response.end(
                 "<!doctype html><script>window.gateMessages = []; window.gateEvents = [];" +
-                    'addEventListener("message", (event) => window.gateMessages.push(JSON.stringify(event.data)));' +
+                    'addEventListener("message", (event) => window.gateMessages.push({ origin: event.origin,' +
+                    " fromTarget: event.source === window, data: JSON.stringify(event.data), at: Date.now() }));" +
                     'for (const type of ["click", "mousedown", "mouseover"]) addEventListener(type, (event) => {' +
                     'const target = event.target instanceof Element ? event.target.closest("[id]") : null;' +
                     'window.gateEvents.push(type + ":" + (target ? target.id : "")); }, true);</script>' +

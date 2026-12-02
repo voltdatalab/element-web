@@ -19,6 +19,9 @@ export const CONFIG_FILE = "apps/web/playwright/artifact-gate/playwright.config.
 /** The spec file, the only one the gate runs. */
 export const SPEC_FILE = "artifact-gate.spec.ts";
 
+/** The device each project emulates, from Playwright's own descriptors. */
+export const DEVICES = { chromium: "Desktop Chrome", firefox: "Desktop Firefox", webkit: "Desktop Safari" } as const;
+
 /** Firefox as its users have it, where Playwright's build differs in a way the gate depends on. */
 export const FIREFOX_USER_PREFS = {
     // Desktop Firefox isolates sites in processes of their own; Playwright's build does not by default.
