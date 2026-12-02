@@ -72,9 +72,21 @@ void test("the artifact paragraph goes only into a conversation with a workspace
         conversationInstructions("Nome", "Desc", false, undefined, true),
         conversationInstructions("Nome", "Desc", false),
     );
-    for (const required of ["self-contained .html", "64 KiB", "380px", "var(--ea-destaque)", "data: URIs"]) {
+    for (const required of [
+        "self-contained .html",
+        "HTML and CSS only",
+        "Do not use JavaScript",
+        "inline SVG",
+        "@keyframes",
+        "64 KiB",
+        "380px",
+        "var(--ea-destaque)",
+        "data: URIs",
+    ]) {
         assert.ok(ARTIFACT_INSTRUCTIONS.includes(required), required);
     }
+    // Nothing in it may invite a script.
+    assert.doesNotMatch(ARTIFACT_INSTRUCTIONS, /inline CSS and JavaScript|JavaScript only/);
 });
 
 /** Open a DM the way the service does, with a faux model standing in for `provider`, and read back its instructions. */

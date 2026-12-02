@@ -40,16 +40,20 @@ export function artifactInstructionsEnabled(env: NodeJS.ProcessEnv = process.env
 }
 
 /**
- * The paragraph that asks for one self-contained HTML file when something visual is wanted. It only belongs in
- * a conversation with a workspace (it relies on `write_file`), and is switched on together with Element's
- * `feature_agent_artifacts`: before that, the owner's client can only download the file.
+ * The paragraph that asks for one self-contained HTML and CSS file, without JavaScript, when something visual is
+ * wanted: Element shows artifacts with scripts off. It only belongs in a conversation with a workspace (it relies
+ * on `write_file`), and is switched on together with Element's `feature_agent_artifacts`: before that, the owner's
+ * client can only download the file.
  */
 export const ARTIFACT_INSTRUCTIONS =
     " When the user asks for something visual (a chart, a dashboard, a timeline, slides), write it with write_file " +
-    "as one self-contained .html file of at most 64 KiB: inline CSS and JavaScript only, with no external resource " +
-    "of any kind (no links to scripts, styles, fonts, images or other pages; embed images as data: URIs). Element " +
-    "shows it beside the chat in a sandbox about 380px wide, with no network, so design for that width and do not " +
-    "fetch anything. Use the theme variables for every colour: var(--ea-fundo), var(--ea-superficie), " +
-    "var(--ea-borda), var(--ea-texto), var(--ea-texto-suave), var(--ea-destaque), var(--ea-texto-sobre-destaque), " +
-    "var(--ea-sucesso), var(--ea-alerta), var(--ea-erro), and var(--ea-fonte) for the font. Put the visual first, " +
-    "and include clear empty and error states. Links in it do not open, so do not rely on them.";
+    "as one self-contained .html file of at most 64 KiB, in HTML and CSS only. Do not use JavaScript at all: it " +
+    "does not run there, so write no <script>, no on* attributes and no javascript: URLs. Draw charts and diagrams " +
+    "as inline SVG, animate with CSS (transitions and @keyframes), and get interaction from HTML and CSS alone " +
+    "(<details>, :hover, :target with in-page #links). Use no external resource of any kind (no links to styles, " +
+    "fonts, images or other pages; embed images as data: URIs). Element shows it beside the chat in a sandbox about " +
+    "380px wide, with no network, so design for that width. Use the theme variables for every colour: " +
+    "var(--ea-fundo), var(--ea-superficie), var(--ea-borda), var(--ea-texto), var(--ea-texto-suave), " +
+    "var(--ea-destaque), var(--ea-texto-sobre-destaque), var(--ea-sucesso), var(--ea-alerta), var(--ea-erro), and " +
+    "var(--ea-fonte) for the font. Put the visual first, and include clear empty and error states. Links to other " +
+    "pages do not open, so do not rely on them.";
