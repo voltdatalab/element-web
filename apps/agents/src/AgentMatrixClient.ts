@@ -123,8 +123,12 @@ export class AgentMatrixClient extends MatrixClient {
 
     /**
      * The SDK loop advances its cursor in memory before processing a batch and keeps going after a failure, which
-     * would skip the failed batch. This loop saves the cursor only after a batch is fully admitted and, after any
-     * failure, reads the saved cursor again and retries with a growing wait, so the failed batch is presented again.
+     * would skip the failed batch. This loop keeps each batch it received until the batch is finished, in order:
+     * every admission committed, its cursor saved, then `afterSync`. A failed step is retried, after a growing wait,
+     * before any new `/sync`: the retained batch is presented again (admissions deduplicate by event ID), so a later
+     * response from the same cursor, which may be `limited` and omit the failed event, never replaces it. The cursor
+     * used for `/sync` is only one this loop saved: a value the storage holds in memory after a failed write is never
+     * used, and the write is retried first.
      */
     protected override async startSync(
         emit?: (event: string, ...payload: unknown[]) => Promise<unknown>,
@@ -132,32 +136,51 @@ export class AgentMatrixClient extends MatrixClient {
         this.halted = false;
         let token = (await Promise.resolve(this.storageProvider.getSyncToken()))!;
         let wait = this.syncRetryMs;
+        let retained: { batch: SharingSync; stage: "admit" | "save" | "after" } | undefined;
         const loop = async (): Promise<void> => {
             while (!this.halted) {
                 try {
-                    const batch = (await this.doSync(token)) as SharingSync;
-                    if (this.halted) return;
-                    await this.processSync(batch, emit);
-                    await Promise.resolve(this.storageProvider.setSyncToken(batch.next_batch));
-                    token = batch.next_batch;
+                    if (!retained) {
+                        const batch = (await this.doSync(token)) as SharingSync;
+                        if (this.halted) return;
+                        noteLimited(batch);
+                        retained = { batch, stage: "admit" };
+                    }
+                    if (retained.stage === "admit") {
+                        await this.admit(retained.batch, emit);
+                        retained.stage = "save";
+                    }
+                    if (retained.stage === "save") {
+                        await Promise.resolve(this.storageProvider.setSyncToken(retained.batch.next_batch));
+                        token = retained.batch.next_batch;
+                        retained.stage = "after";
+                    }
+                    // After the save, so the room and owner cursors it records match the saved one.
+                    this.afterSync?.(retained.batch);
+                    retained = undefined;
                     wait = this.syncRetryMs;
                 } catch (error) {
                     if (this.halted) return;
                     logMatrixError("MatrixHttpClient", "sync", error);
                     await new Promise((resolve) => setTimeout(resolve, wait));
                     wait = Math.min(wait * 2, this.syncRetryMaxMs);
-                    try {
-                        token = (await Promise.resolve(this.storageProvider.getSyncToken()))!;
-                    } catch {
-                        // Keep the last saved cursor this loop knows.
-                    }
                 }
             }
         };
         void loop();
     }
 
+    /** Admit a batch, then run `afterSync`; the loop above runs the two apart, around saving the cursor. */
     protected override async processSync(
+        batch: SharingSync,
+        emit?: (event: string, ...payload: unknown[]) => Promise<unknown>,
+    ): Promise<void> {
+        await this.admit(batch, emit);
+        this.afterSync?.(batch);
+    }
+
+    /** Every event of the batch dispatched in order, each after the held admissions before it; throws on a failure. */
+    private async admit(
         batch: SharingSync,
         emit?: (event: string, ...payload: unknown[]) => Promise<unknown>,
     ): Promise<void> {
@@ -181,11 +204,20 @@ export class AgentMatrixClient extends MatrixClient {
             });
             if (!(await this.drainHeld())) failed = true;
             if (failed) throw new Error("matrix_event_admission_failed");
-            this.afterSync?.(batch);
         } catch (error) {
             // Admissions already started settle before the batch is presented again.
             await this.drainHeld();
             throw error;
         }
     }
+}
+
+/**
+ * A joined room whose timeline is `limited` lost events between the cursor and this response. Detectable, but not
+ * recoverable from the client: logged with a count only. After a process restart with a batch retained but not
+ * admitted, the homeserver may answer the saved cursor this way and omit the event that failed.
+ */
+function noteLimited(batch: SharingSync): void {
+    const limited = Object.values(batch.rooms?.join ?? {}).filter((room) => room.timeline?.limited).length;
+    if (limited) console.error("Matrix sync timeline limited", limited);
 }

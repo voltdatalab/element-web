@@ -1646,8 +1646,17 @@ void test("owner DM: pending notices precede the model answer; exact, scoped dec
                 },
             };
         });
+        let retries = 0;
+        const client = restarted as AgentMatrixClient;
+        const before = client.beforeSync!;
+        client.beforeSync = (batch) => {
+            retries += 1;
+            return before(batch);
+        };
         await Reflect.get(restarted, "startSync").call(restarted);
-        await until(() => syncs >= 3);
+        // The failed batch is retained and admitted again, with no new /sync from any cursor.
+        await until(() => retries >= 3);
+        assert.equal(syncs, 1);
         assert.equal(stops.mock.callCount(), stopped);
         restarted.stop();
         assert.equal(saves.mock.callCount(), 0);

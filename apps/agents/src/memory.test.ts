@@ -25,7 +25,7 @@ import {
     type FauxResponseStep,
 } from "@earendil-works/pi-ai/providers/faux";
 import type { HookApi } from "@earendil-works/pi-durable";
-import type { MatrixClient } from "matrix-bot-sdk";
+import { MemoryStorageProvider, type MatrixClient } from "matrix-bot-sdk";
 import { AgentMatrixClient } from "./AgentMatrixClient.ts";
 import { loadFactory } from "./FactoryManifest.ts";
 import { AgentManager } from "./matrix.ts";
@@ -551,6 +551,90 @@ void test("memory: an event after an owner command in the same batch is dispatch
     release(true);
     await running;
     assert.deepEqual(notesAtDispatch, [1]);
+});
+
+void test("memory: a failed command is retried from the retained batch, even if a later /sync would be limited without it", async (t) => {
+    const f = setup(t);
+    class LoopClient extends AgentMatrixClient {
+        public asked: string[] = [];
+        public constructor() {
+            const storage = new MemoryStorageProvider();
+            storage.setSyncToken("saved");
+            super("https://test.invalid", "not-a-real-token", storage);
+            this.syncRetryMs = 1;
+            this.syncRetryMaxMs = 2;
+        }
+        protected override doSync(token: string): Promise<SharingSync> {
+            this.asked.push(token);
+            const event = (id: string, body: string) => ({
+                event_id: id,
+                sender: OWNER,
+                type: "m.room.message",
+                content: { msgtype: "m.text", body },
+            });
+            // A second response from the same cursor would be limited and no longer carry the failed command.
+            if (this.asked.length === 1)
+                return Promise.resolve({
+                    next_batch: "next",
+                    rooms: {
+                        join: { [DM]: { timeline: { events: [event("$forget", "!clawdia memoria esquecer m1")] } } },
+                    },
+                });
+            if (token === "saved")
+                return Promise.resolve({
+                    next_batch: "later",
+                    rooms: {
+                        join: { [DM]: { timeline: { limited: true, events: [event("$recent", "!clawdia memoria")] } } },
+                    },
+                });
+            return new Promise(() => {});
+        }
+        public begin(): Promise<void> {
+            return this.startSync();
+        }
+    }
+    await f.owner("$add", "!clawdia memoria lembrar Nota a esquecer");
+    const bot = new LoopClient();
+    const memory = new DmMemory(f.store.database, f.agent, f.self, {
+        audience: async () => true,
+        hold: (work) => bot.holdSync(work),
+    });
+    const sharing = new RoomSharing(
+        f.agent,
+        f.bot as unknown as MatrixClient,
+        f.store,
+        { serverName: "test", stateDir: f.dir, model: "faux-1" },
+        undefined,
+        undefined,
+        memory,
+    );
+    bot.on("room.message", (room: string, event: Parameters<RoomSharing["receive"]>[1]) =>
+        sharing.receive(room, event),
+    );
+    // The first admission of the retirement fails.
+    f.store.database.exec(
+        "CREATE TEMP TRIGGER crash BEFORE INSERT ON room_controls BEGIN SELECT RAISE(ABORT,'crash'); END",
+    );
+    await bot.begin();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    f.store.database.exec("DROP TRIGGER crash");
+    for (let i = 0; i < 200 && bot.asked.length < 2; i++) await new Promise((resolve) => setTimeout(resolve, 5));
+    bot.stop();
+    assert.deepEqual(bot.asked, ["saved", "next"]);
+    assert.deepEqual(
+        f.store.database
+            .prepare("SELECT op,count(*) AS n FROM memory_events GROUP BY op ORDER BY op")
+            .all()
+            .map((row) => [row.op, row.n]),
+        [
+            ["add", 1],
+            ["forget", 1],
+        ],
+    );
+    assert.equal(
+        f.store.database.prepare("SELECT reply FROM room_controls WHERE event_id='$forget'").get()?.reply,
+        forgetReply(1),
+    );
 });
 
 void test("memory: tool writes inject the block, answer without the text, refuse a stale generation and a stale version", async (t) => {

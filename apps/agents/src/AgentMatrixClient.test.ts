@@ -7,7 +7,10 @@ Please see LICENSE in the repository root for full details.
 
 import { test, mock } from "node:test";
 import assert from "node:assert/strict";
-import { MemoryStorageProvider } from "matrix-bot-sdk";
+import { chmodSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { MemoryStorageProvider, SimpleFsStorageProvider } from "matrix-bot-sdk";
 import { AgentMatrixClient } from "./AgentMatrixClient.ts";
 import type { SharedMessage, SharingSync } from "./roomSharingTypes.ts";
 
@@ -23,7 +26,7 @@ class TestClient extends AgentMatrixClient {
 /** The real sync loop over scripted `/sync` responses, retrying after 1 ms. */
 class LoopClient extends AgentMatrixClient {
     public sync: (token: string) => Promise<SharingSync> = async () => new Promise(() => {});
-    public constructor(homeserver: string, token: string, storage: MemoryStorageProvider) {
+    public constructor(homeserver: string, token: string, storage: MemoryStorageProvider | SimpleFsStorageProvider) {
         super(homeserver, token, storage);
         this.syncRetryMs = 1;
         this.syncRetryMaxMs = 2;
@@ -86,7 +89,7 @@ void test("sync brackets event admission, persists its cursor afterwards, and ne
     assert.equal(joins.mock.callCount(), 0);
 });
 
-void test("a failed batch is fetched again from the saved cursor, never from the advanced one", async (t) => {
+void test("a failed batch is retained and presented again before any new /sync, never skipped", async (t) => {
     for (const decisions of [false, true]) {
         const storage = new MemoryStorageProvider();
         storage.setSyncToken("saved");
@@ -97,7 +100,7 @@ void test("a failed batch is fetched again from the saved cursor, never from the
         let fail = true;
         bot.sync = async (token) => {
             asked.push(token);
-            return asked.length <= 2 ? { next_batch: "next" } : new Promise(() => {});
+            return asked.length === 1 ? { next_batch: "next" } : new Promise(() => {});
         };
         bot.beforeSync = () => {
             if (fail) {
@@ -106,9 +109,9 @@ void test("a failed batch is fetched again from the saved cursor, never from the
             }
         };
         await bot.begin();
-        await until(() => asked.length === 3);
+        await until(() => asked.length === 2);
         bot.halt();
-        assert.deepEqual(asked, ["saved", "saved", "next"]);
+        assert.deepEqual(asked, ["saved", "next"]);
         assert.equal(storage.getSyncToken(), "next");
         assert.equal(stop.mock.callCount(), 0);
     }
@@ -132,7 +135,7 @@ void test("an admission held past its event fails mid-batch without an unhandled
         const asked: string[] = [];
         bot.sync = async (token) => {
             asked.push(token);
-            if (asked.length > 2) return new Promise(() => {});
+            if (asked.length > 1) return new Promise(() => {});
             return {
                 next_batch: "next",
                 rooms: {
@@ -171,10 +174,11 @@ void test("an admission held past its event fails mid-batch without an unhandled
         const after: string[] = [];
         bot.afterSync = (batch) => after.push(batch.next_batch);
         await bot.begin();
-        await until(() => after.length === 1);
+        await until(() => after.length === 1 && asked.length === 2);
         bot.halt();
         assert.deepEqual(unhandled, [], `decisions=${decisions}`);
-        assert.deepEqual(asked.slice(0, 2), ["saved", "saved"]);
+        // The retained batch is presented again without a new /sync.
+        assert.deepEqual(asked, ["saved", "next"]);
         // The failed pass suppresses the rest of the batch; the second pass admits every event in order.
         assert.deepEqual(admitted, ["$cmd", "$cmd", "$later"]);
         assert.equal(storage.getSyncToken(), "next");
@@ -200,4 +204,38 @@ void test("typing aborts its request at the transport deadline and carries the s
             ["PUT", "/_matrix/client/v3/rooms/!room%3Atest/typing/%40bot%3Atest", null, { typing: false }, 10_000],
         ],
     );
+});
+
+void test("a cursor whose write failed is written again before any /sync; the in-memory value is never used", async (t) => {
+    const dir = mkdtempSync(path.join(tmpdir(), "sync-cursor-"));
+    t.after(() => {
+        chmodSync(file, 0o600);
+        rmSync(dir, { recursive: true, force: true });
+    });
+    const file = path.join(dir, "matrix.json");
+    const storage = new SimpleFsStorageProvider(file);
+    storage.setSyncToken("saved");
+    const bot = new LoopClient("https://test.invalid", "not-a-real-token", storage);
+    const asked: string[] = [];
+    const after: string[] = [];
+    bot.afterSync = (batch) => after.push(batch.next_batch);
+    bot.sync = async (token) => {
+        asked.push(token);
+        return asked.length === 1 ? { next_batch: "next" } : new Promise(() => {});
+    };
+    // The write of the new cursor fails with EACCES; the storage then reports "next" from memory only.
+    chmodSync(file, 0o400);
+    await bot.begin();
+    await until(() => storage.getSyncToken() === "next");
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.deepEqual(asked, ["saved"]);
+    assert.equal(JSON.parse(readFileSync(file, "utf8")).syncToken, "saved");
+    // The owner and room cursors (afterSync) wait for the saved cursor too.
+    assert.deepEqual(after, []);
+    chmodSync(file, 0o600);
+    await until(() => asked.length === 2);
+    bot.halt();
+    assert.deepEqual(asked, ["saved", "next"]);
+    assert.equal(JSON.parse(readFileSync(file, "utf8")).syncToken, "next");
+    assert.deepEqual(after, ["next"]);
 });
