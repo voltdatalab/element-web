@@ -33,3 +33,23 @@ export function artifactEventContent(
         "m.relates_to": { "m.in_reply_to": { event_id: replyTo } },
     };
 }
+
+/** Whether the service tells new conversations how to write artifacts (`ELEMENT_AGENTS_ARTIFACTS=1`). */
+export function artifactInstructionsEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+    return env.ELEMENT_AGENTS_ARTIFACTS === "1";
+}
+
+/**
+ * The paragraph that asks for one self-contained HTML file when something visual is wanted. It only belongs in
+ * a conversation with a workspace (it relies on `write_file`), and is switched on together with Element's
+ * `feature_agent_artifacts`: before that, the owner's client can only download the file.
+ */
+export const ARTIFACT_INSTRUCTIONS =
+    " When the user asks for something visual (a chart, a dashboard, a timeline, slides), write it with write_file " +
+    "as one self-contained .html file of at most 64 KiB: inline CSS and JavaScript only, with no external resource " +
+    "of any kind (no links to scripts, styles, fonts, images or other pages; embed images as data: URIs). Element " +
+    "shows it beside the chat in a sandbox about 380px wide, with no network, so design for that width and do not " +
+    "fetch anything. Use the theme variables for every colour: var(--ea-fundo), var(--ea-superficie), " +
+    "var(--ea-borda), var(--ea-texto), var(--ea-texto-suave), var(--ea-destaque), var(--ea-texto-sobre-destaque), " +
+    "var(--ea-sucesso), var(--ea-alerta), var(--ea-erro), and var(--ea-fonte) for the font. Put the visual first, " +
+    "and include clear empty and error states. Links in it do not open, so do not rely on them.";
