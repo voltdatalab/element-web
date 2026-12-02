@@ -7,7 +7,7 @@ Please see LICENSE in the repository root for full details.
 
 import { test, mock, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { MatrixClient } from "matrix-bot-sdk";
@@ -37,7 +37,7 @@ function deferred<T = void>() {
 async function fixture(
     t: TestContext,
     realPi = false,
-    delegation?: (store: AgentStore, agentId: string) => Pick<DelegationCommands, "handle">,
+    delegation?: (store: AgentStore, agentId: string) => Pick<DelegationCommands, "handle" | "blockSecret">,
 ) {
     const folder = await mkdtemp(path.join(tmpdir(), "clawdia-sharing-"));
     const filename = path.join(folder, "agents.sqlite");
@@ -868,4 +868,159 @@ void test("round 2: delegation commands from anyone but the owner, or outside th
     // The owner in the DM is the only one whose command applies.
     f.sharing.receive(dm, f.message("$owner-approve", owner, "!clawdia aprovar aaaa0001", false));
     assert.equal(f.store.delegation(f.agent.id, "aaaa0001")?.state, "approved");
+});
+
+/** A synthetic GitHub token, assembled at run time so secret scanners do not flag this file. */
+const secretToken = ["gh", "p_", "Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9St0Uv1Wx2Yz"].join("");
+
+/** Files of the store that hold `value`, including the WAL. */
+async function storedCopies(folder: string, value: string): Promise<string[]> {
+    const found: string[] = [];
+    for (const name of ["agents.sqlite", "agents.sqlite-wal"]) {
+        const bytes = await readFile(path.join(folder, name)).catch(() => Buffer.alloc(0));
+        if (bytes.includes(value)) found.push(name);
+    }
+    return found;
+}
+
+void test("secret barrier: owner controls with a secret, raw or only in the decoded room ID, change no grant", async (t) => {
+    const f = await fixture(t);
+    const encoded = secretToken.replace("p_", "%70_");
+    const bodies: [string, string][] = [
+        ["$revoke-link", `!clawdia revogar https://matrix.to/#/!${secretToken}:test`],
+        ["$share-id", `!clawdia compartilhar !${secretToken}`],
+        // The raw text shows no token; only the canonical ID the parser would store does.
+        ["$share-encoded", `!clawdia compartilhar https://matrix.to/#/%21${encoded}:test`],
+    ];
+    for (const [id, body] of [...bodies, bodies[1]]) f.sharing.receive(dm, f.message(id, owner, body, false));
+    await f.sharing.tick();
+    assert.deepEqual(f.store.grants(f.agent.id), []);
+    assert.deepEqual(f.joins, []);
+    assert.deepEqual(
+        f.store.database
+            .prepare("SELECT event_id,room_id,revision,kind,delivered FROM room_controls ORDER BY rowid")
+            .all()
+            .map((row) => Object.values(row)),
+        bodies.map(([id]) => [id, "", 0, "secret", 1]),
+    );
+    const warning =
+        "Comando ignorado: ele contém o que parece ser um segredo (tipo: token do GitHub). Troque essa credencial.";
+    assert.deepEqual(
+        f.encrypted.map((event) => [event.room, event.content.body]),
+        bodies.map(() => [dm, warning]),
+    );
+    assert.deepEqual(
+        f.store.database
+            .prepare("SELECT event_id,scope,room_id,kinds_json FROM secret_blocks ORDER BY rowid")
+            .all()
+            .map((row) => Object.values(row)),
+        bodies.map(([id]) => [id, "command", "", '["github"]']),
+    );
+    f.store.database.exec("PRAGMA wal_checkpoint(PASSIVE)");
+    assert.deepEqual(await storedCopies(f.folder, secretToken), []);
+    assert.deepEqual(await storedCopies(f.folder, encoded), []);
+    assert.deepEqual(await storedCopies(f.folder, secretToken.slice(4)), []);
+});
+
+void test("secret barrier: an owner decision with a secret applies nothing and gets one warning", async (t) => {
+    const f = await fixture(
+        t,
+        false,
+        (store, agentId) => new DelegationCommands(agentId, store, "f".repeat(64), async () => {}),
+    );
+    f.store.claimDelegation({
+        agentId: f.agent.id,
+        id: "aaaa0001",
+        requestEventId: "$turn",
+        taskId: "task-1",
+        factoryId: "principal",
+        factoryHash: "f".repeat(64),
+        role: "analista",
+        station: "entregar",
+        modelTier: "hard",
+        argsSha256: "a".repeat(64),
+        needsOwner: true,
+        preview: "",
+        inputsChars: 1,
+        evidenceChars: 1,
+        maxChildrenPerRequest: 4,
+        maxParallelChildren: 2,
+    });
+    // The same batch processed twice, as after a restart before the sync cursor was saved.
+    for (let i = 0; i < 2; i++)
+        f.sharing.receive(dm, f.message("$approve", owner, `!clawdia aprovar aaaa0001 ${secretToken}`, false));
+    assert.equal(f.store.delegation(f.agent.id, "aaaa0001")?.state, "awaiting_owner");
+    assert.deepEqual(
+        f.store.database
+            .prepare("SELECT event_id,delegation_id,kind FROM delegation_commands")
+            .all()
+            .map((row) => Object.values(row)),
+        [["$approve", "", "invalid"]],
+    );
+    assert.deepEqual(
+        f.store.database
+            .prepare("SELECT kind FROM owner_notices WHERE event_id='$approve'")
+            .all()
+            .map((row) => row.kind),
+        ["fixed"],
+    );
+    assert.deepEqual(f.store.nextOwnerNotice(f.agent.id)?.kind, "request");
+    assert.deepEqual(
+        Object.values(f.store.database.prepare("SELECT body,answer FROM messages WHERE event_id='$approve'").get()!),
+        [
+            "",
+            "Comando ignorado: ele contém o que parece ser um segredo (tipo: token do GitHub). Troque essa credencial.",
+        ],
+    );
+    assert.equal(f.store.database.prepare("SELECT count(*) AS n FROM secret_blocks").get()?.n, 1);
+    f.store.database.exec("PRAGMA wal_checkpoint(PASSIVE)");
+    assert.deepEqual(await storedCopies(f.folder, secretToken), []);
+});
+
+void test("secret barrier: room turns with a secret in any inspected field are answered without the model", async (t) => {
+    const f = await fixture(t);
+    await f.activate();
+    const turn = (id: string, extra: Record<string, unknown>, body = "Olá"): SharedMessage => {
+        const message = f.message(id, peer, body);
+        return { ...message, content: { ...message.content, ...extra } };
+    };
+    f.sharing.receive(room, f.message("$body", peer, `Use esta chave: ${secretToken}`));
+    f.sharing.receive(room, turn("$formatted", { formatted_body: `<code>${secretToken}</code>` }));
+    f.sharing.receive(
+        room,
+        turn("$edit", { "m.relates_to": { rel_type: "m.replace" }, "m.new_content": { body: secretToken } }),
+    );
+    f.sharing.receive(room, turn("$edit-html", { "m.new_content": { formatted_body: `<b>${secretToken}</b>` } }));
+    f.sharing.receive(room, turn("$oversized", { formatted_body: "x".repeat(20_001) }));
+    f.sharing.receive(room, f.message("$body", peer, `Use esta chave: ${secretToken}`));
+    f.sharing.receive(room, f.message("$ok"));
+    await f.sharing.tick();
+    assert.deepEqual(
+        f.calls.map((call) => call.event),
+        ["$ok"],
+    );
+    const warning =
+        "Recebi uma mensagem com o que parece ser um segredo (tipo: token do GitHub). Não a li nem a enviei ao modelo. " +
+        "A mensagem continua visível a todos os membros: troque essa credencial. Reenvie o pedido sem o valor.";
+    assert.deepEqual(
+        f.store.database
+            .prepare("SELECT event_id,body,answer,state FROM room_turns ORDER BY rowid")
+            .all()
+            .map((row) => Object.values(row)),
+        [
+            ...["$body", "$formatted", "$edit", "$edit-html"].map((id) => [
+                id,
+                "[retida pela barreira de segredo]",
+                warning,
+                "delivered",
+            ]),
+            ["$ok", "Olá", "Resposta da sala", "delivered"],
+        ],
+    );
+    assert.deepEqual(
+        f.roomSends().map((send) => (send.body as { content: { body: string } }).content.body),
+        [warning, warning, warning, warning, "Resposta da sala"],
+    );
+    f.store.database.exec("PRAGMA wal_checkpoint(PASSIVE)");
+    assert.deepEqual(await storedCopies(f.folder, secretToken), []);
 });

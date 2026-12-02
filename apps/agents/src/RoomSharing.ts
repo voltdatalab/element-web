@@ -20,6 +20,14 @@ import {
     recordedConversationFile,
 } from "./pi.ts";
 import { isDecisionEdit, looksLikeDecision, type DelegationCommands } from "./DelegationCommands.ts";
+import {
+    commandWarning,
+    detectSecrets,
+    oversized,
+    roomWarning,
+    secretKinds,
+    type SecretKind,
+} from "./secretBarrier.ts";
 import type {
     RoomGrant,
     RoomControl,
@@ -45,7 +53,8 @@ export class RoomSharing {
     private readonly store: AgentStore;
     private readonly folder: string;
     private readonly open: OpenConversation;
-    private readonly delegation?: Pick<DelegationCommands, "handle">;
+    private readonly delegation?: Pick<DelegationCommands, "handle" | "blockSecret">;
+    private readonly barrier: boolean;
     private readonly conversations = new Map<string, { grant: RoomGrant; value: Promise<SharedConversation> }>();
     private readonly reconciled = new Set<string>();
     private readonly aborted = new Set<string>();
@@ -56,10 +65,11 @@ export class RoomSharing {
         agent: Agent,
         bot: MatrixClient,
         store: AgentStore,
-        config: { serverName: string; stateDir: string; model: string },
+        config: { serverName: string; stateDir: string; model: string; secretBarrier?: boolean },
         open?: OpenConversation,
-        delegation?: Pick<DelegationCommands, "handle">,
+        delegation?: Pick<DelegationCommands, "handle" | "blockSecret">,
     ) {
+        this.barrier = config.secretBarrier !== false;
         this.agent = agent;
         this.bot = bot;
         this.botId = `@clawdia_${agent.id.replaceAll("-", "")}:${config.serverName}`;
@@ -87,11 +97,13 @@ export class RoomSharing {
             this.closing ||
             event.content.msgtype !== "m.text" ||
             typeof event.content.body !== "string" ||
-            event.content.body.length > 20_000 ||
+            oversized(event.content) ||
             typeof event.event_id !== "string" ||
             event.sender === this.botId
         )
             return;
+        // Before any interpretation: a blocked event is never parsed, applied, stored or echoed.
+        const secret = this.barrier ? detectSecrets(event.content) : undefined;
         if (this.delegation && isDecisionEdit(event.content)) {
             if (roomId === this.agent.room_id && event.sender === this.agent.owner) {
                 this.store.ignoreFactoryDm(this.agent.id, [event.event_id]);
@@ -101,9 +113,9 @@ export class RoomSharing {
         }
         if (this.delegation && looksLikeDecision(event.content.body)) {
             if (roomId !== this.agent.room_id || this.store.roomEventIgnored(this.agent.id, event.event_id)) return;
-            if (event.sender === this.agent.owner)
-                this.delegation.handle(event.event_id, event.content.body, privateAudience);
-            else return this.store.unauthorizedAttempt(this.agent.id, event.event_id);
+            if (event.sender !== this.agent.owner) return this.store.unauthorizedAttempt(this.agent.id, event.event_id);
+            if (secret) this.delegation.blockSecret(event.event_id, secret.kinds);
+            else this.delegation.handle(event.event_id, event.content.body, privateAudience);
             return;
         }
         if (
@@ -111,7 +123,13 @@ export class RoomSharing {
             event.sender === this.agent.owner &&
             event.content.body.startsWith("!clawdia")
         ) {
-            const command = this.parseControl(event.content.body);
+            const command = secret
+                ? { kind: "secret" as const, kinds: secret.kinds }
+                : this.parseControl(event.content.body);
+            if (command.kind === "secret") {
+                this.store.secretControl(this.agent.id, event.event_id, commandWarning(command.kinds), command.kinds);
+                return;
+            }
             this.store.roomControl(this.agent.id, event.event_id, command.room, command.kind);
             this.abortInvalidConversations();
             return;
@@ -123,10 +141,18 @@ export class RoomSharing {
         if (!grant || grant.state !== "active" || !event.content["m.mentions"]?.user_ids?.includes(this.botId)) return;
         const audience = JSON.parse(grant.audience_json) as string[];
         if (!audience.includes(event.sender)) return;
-        this.store.admitRoom(grant, event.event_id, event.sender, event.content.body);
+        if (secret)
+            this.store.admitRoomBlocked(grant, event.event_id, event.sender, roomWarning(secret.kinds), secret.kinds);
+        else this.store.admitRoom(grant, event.event_id, event.sender, event.content.body);
     }
 
-    private parseControl(body: string): { kind: RoomControl["kind"]; room: string } {
+    /**
+     * The room ID that would be stored is checked again after decoding: a link can carry a secret the raw text
+     * does not show, such as percent-encoded characters.
+     */
+    private parseControl(
+        body: string,
+    ): { kind: Exclude<RoomControl["kind"], "secret">; room: string } | { kind: "secret"; kinds: SecretKind[] } {
         const match = /^!clawdia (compartilhar|revogar) (\S+)\s*$/.exec(body);
         if (!match) return { kind: "help", room: "" };
         let room = match[2];
@@ -140,6 +166,8 @@ export class RoomSharing {
             return { kind: "help", room: "" };
         }
         if (!/^![^\s/?#]{1,254}$/.test(room) || room === this.agent.room_id) return { kind: "help", room: "" };
+        const kinds = this.barrier ? secretKinds(room) : [];
+        if (kinds.length) return { kind: "secret", kinds };
         return { kind: match[1] === "compartilhar" ? "share" : "revoke", room };
     }
 

@@ -15,6 +15,7 @@ import { AgentStore } from "./store.ts";
 import { AgentManager } from "./matrix.ts";
 import { createInstallationModels, delegationProviders } from "./pi.ts";
 import { assertTierModels, readModelTiers } from "./modelTiers.ts";
+import { secretBarrierEnabled } from "./secretBarrier.ts";
 import { ServiceCodexCredentials } from "./ServiceCodexCredentials.ts";
 import { describeStartupError, loadDelegationFactories, readDelegationConfig } from "./delegationConfig.ts";
 
@@ -166,6 +167,7 @@ export async function main(): Promise<void> {
             model,
             stateDir,
             modelTiers,
+            secretBarrier: secretBarrierEnabled(),
             ...(factories ? { delegation: factories } : {}),
         },
         store,

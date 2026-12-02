@@ -9,6 +9,7 @@ import { createHash } from "node:crypto";
 import type { SharedMessage } from "./roomSharingTypes.ts";
 import type { AgentStore } from "./store.ts";
 import type { Delegation, DelegationCommandKind, DelegationReply } from "./delegationTypes.ts";
+import { commandWarning, type SecretKind } from "./secretBarrier.ts";
 
 /** Owner decisions and the independent legacy cancellation use the full eight-character ID. */
 const COMMAND = /^!clawdia (aprovar|recusar|cancelar) ([a-f0-9]{8})(?![\s\S])/;
@@ -82,6 +83,22 @@ export class DelegationCommands {
             void this.abort(id).catch(() => console.error("Delegation abort failed", this.agentId));
         }
         return true;
+    }
+
+    /**
+     * A decision that carries a secret: never parsed nor applied. Recorded once per event as an invalid command
+     * whose fixed reply is the barrier's warning, through the same table, deduplication and reply queue.
+     */
+    public blockSecret(eventId: string, kinds: readonly SecretKind[]): void {
+        this.store.delegationCommand(
+            this.agentId,
+            eventId,
+            "invalid",
+            "",
+            this.factoryHash,
+            () => ({ body: "", answer: commandWarning(kinds) }),
+            kinds,
+        );
     }
 }
 

@@ -36,6 +36,7 @@ import {
     sendApprovalNotices,
 } from "./DelegationCommands.ts";
 import type { ResolvedFactory } from "./factoryTypes.ts";
+import { detectSecrets, dmWarning, oversized } from "./secretBarrier.ts";
 
 /** Settings kept exclusively in the trusted service. */
 export interface AgentConfig {
@@ -48,6 +49,8 @@ export interface AgentConfig {
     delegation?: ReadonlyMap<string, ResolvedFactory>;
     /** Child model per factory tier (`PI_MODEL_TIERS`); the parent always uses `model`. */
     modelTiers?: ModelTiers;
+    /** The secret barrier; on unless explicitly false (`ELEMENT_AGENTS_SECRET_BARRIER=0`, emergency only). */
+    secretBarrier?: boolean;
 }
 
 /** Provision and run the private Matrix device and Pi conversation of each agent. */
@@ -244,6 +247,8 @@ export class AgentManager {
                 );
                 if (answer !== undefined) this.store.answer(message.event_id, answer);
             }
+            // Rows admitted before the barrier existed: before any sync can tick the room queue or drain the DM.
+            if (this.config.secretBarrier !== false) this.store.reinspectPending(agent.id);
             if (children) await children.recover();
             const machine = this.machine(agent);
             if (machine && !recoveryOnly && !this.store.machineProvisioned(agent.id))
@@ -380,8 +385,11 @@ export class AgentManager {
                                 (commands && (isDecisionEdit(event.content) || looksLikeDecision(event.content.body)))))
                     )
                         return;
-                    if (typeof event.content.body !== "string" || event.content.body.length > 20_000) return;
-                    this.store.admit(agent, event.event_id, event.content.body);
+                    // The barrier and the size limit also read formatted_body and m.new_content, absent from this type.
+                    if (typeof event.content.body !== "string" || oversized(event.content)) return;
+                    const secret = this.config.secretBarrier !== false ? detectSecrets(event.content) : undefined;
+                    if (secret) this.store.admitBlocked(agent, event.event_id, dmWarning(secret.kinds), secret.kinds);
+                    else this.store.admit(agent, event.event_id, event.content.body);
                     void this.drain(agent, bot);
                 },
             );

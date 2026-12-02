@@ -37,7 +37,8 @@ export interface RoomControl {
     event_id: string;
     room_id: string;
     revision: number;
-    kind: "share" | "revoke" | "help";
+    /** `secret`: blocked by the secret barrier, stored with no room and its reply already written. */
+    kind: "share" | "revoke" | "help" | "secret";
     reply: string | null;
     delivered: number;
 }
@@ -50,9 +51,10 @@ export interface SharedMessage {
     state_key?: string;
     content: {
         "body"?: string;
+        "formatted_body"?: unknown;
         "msgtype"?: string;
         "membership"?: string;
-        "m.new_content"?: { body?: unknown };
+        "m.new_content"?: { body?: unknown; formatted_body?: unknown };
         "m.relates_to"?: { rel_type?: string };
         "m.mentions"?: { user_ids?: string[] };
     };

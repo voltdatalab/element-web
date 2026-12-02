@@ -8,6 +8,7 @@ Please see LICENSE in the repository root for full details.
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
 import type { MachineArtifact } from "./MachineArtifact.ts";
+import { blockedBody, commandWarning, dmWarning, roomWarning, secretKinds, type SecretKind } from "./secretBarrier.ts";
 import type { RoomGrant, RoomTurn, RoomControl } from "./roomSharingTypes.ts";
 import type {
     Delegation,
@@ -112,6 +113,10 @@ export class AgentStore {
             );
             CREATE TABLE IF NOT EXISTS owner_warning_rate (
                 agent_id TEXT PRIMARY KEY, last_delivery INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS secret_blocks (
+                agent_id TEXT NOT NULL, event_id TEXT NOT NULL, scope TEXT NOT NULL CHECK(scope IN ('dm','room','command')),
+                room_id TEXT NOT NULL, kinds_json TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(agent_id,event_id)
             );
             CREATE TABLE IF NOT EXISTS owner_notices (
                 agent_id TEXT NOT NULL, event_id TEXT NOT NULL, delegation_id TEXT NOT NULL, kind TEXT NOT NULL,
@@ -305,6 +310,103 @@ export class AgentStore {
             .run(eventId, agent.id, body);
     }
 
+    /**
+     * Admit a DM message the secret barrier blocked: the fixed marker instead of the text and the warning as a ready
+     * answer, so it is delivered without ever reserving a model turn. Once per event.
+     */
+    public admitBlocked(agent: Agent, eventId: string, answer: string, kinds: readonly SecretKind[]): void {
+        this.transaction(() => {
+            if (
+                this.database
+                    .prepare("INSERT OR IGNORE INTO messages (event_id, agent_id, body, answer) VALUES (?, ?, ?, ?)")
+                    .run(eventId, agent.id, blockedBody, answer).changes === 1
+            )
+                this.secretBlocked(agent.id, eventId, "dm", agent.room_id ?? "", kinds);
+        });
+    }
+
+    /** Record that the barrier blocked an event: scope, room, kinds and time, never the value. */
+    private secretBlocked(
+        agentId: string,
+        eventId: string,
+        scope: "dm" | "room" | "command",
+        roomId: string,
+        kinds: readonly SecretKind[],
+    ): void {
+        this.database
+            .prepare("INSERT OR IGNORE INTO secret_blocks VALUES (?,?,?,?,?,unixepoch())")
+            .run(agentId, eventId, scope, roomId, JSON.stringify(kinds));
+    }
+
+    /**
+     * Run the barrier over rows admitted before it that nothing has reserved yet: DM and room turns without an answer
+     * and still eligible (`delivered=0`, `pending`), and owner controls without a reply. Each update repeats its guard,
+     * so a reserved (`-2`, `-3`, `executing`, `delivery_uncertain`) or answered row is never touched. A control whose
+     * stored room ID matches gets the fixed reply, and only its own grant revision is suspended if still active or
+     * checking; the ID itself stays in `room_controls` and `room_grants` as legacy data. Call before the device syncs.
+     */
+    public reinspectPending(agentId: string): void {
+        this.transaction(() => {
+            for (const row of this.database
+                .prepare(
+                    "SELECT event_id,body,agent_id FROM messages WHERE agent_id=? AND delivered=0 AND answer IS NULL",
+                )
+                .all(agentId)) {
+                const kinds = secretKinds(String(row.body));
+                if (
+                    kinds.length &&
+                    this.database
+                        .prepare(
+                            "UPDATE messages SET body=?,answer=? WHERE agent_id=? AND event_id=? AND delivered=0 AND answer IS NULL",
+                        )
+                        .run(blockedBody, dmWarning(kinds), agentId, row.event_id).changes === 1
+                )
+                    this.secretBlocked(agentId, String(row.event_id), "dm", this.get(agentId)?.room_id ?? "", kinds);
+            }
+            for (const row of this.database
+                .prepare(
+                    "SELECT event_id,room_id,body FROM room_turns WHERE agent_id=? AND state='pending' AND answer IS NULL",
+                )
+                .all(agentId)) {
+                const kinds = secretKinds(String(row.body));
+                if (
+                    kinds.length &&
+                    this.database
+                        .prepare(
+                            "UPDATE room_turns SET body=?,answer=? WHERE agent_id=? AND event_id=? AND state='pending' AND answer IS NULL",
+                        )
+                        .run(blockedBody, roomWarning(kinds), agentId, row.event_id).changes === 1
+                )
+                    this.secretBlocked(agentId, String(row.event_id), "room", String(row.room_id), kinds);
+            }
+            for (const row of this.database
+                .prepare(
+                    "SELECT event_id,room_id,revision FROM room_controls WHERE agent_id=? AND reply IS NULL AND delivered=0",
+                )
+                .all(agentId)) {
+                const kinds = secretKinds(String(row.room_id));
+                if (
+                    !kinds.length ||
+                    this.database
+                        .prepare(
+                            "UPDATE room_controls SET reply=? WHERE agent_id=? AND event_id=? AND reply IS NULL AND delivered=0",
+                        )
+                        .run(commandWarning(kinds), agentId, row.event_id).changes !== 1
+                )
+                    continue;
+                if (
+                    this.database
+                        .prepare(
+                            "UPDATE room_grants SET state='suspended' WHERE agent_id=? AND room_id=? AND revision=? AND state IN ('active','checking')",
+                        )
+                        .run(agentId, row.room_id, row.revision).changes
+                )
+                    this.blockRoom(agentId, String(row.room_id));
+                this.secretBlocked(agentId, String(row.event_id), "command", "", kinds);
+            }
+        });
+    }
+
     /** Reserved DM turns without a result, with the Pi file that ran them (`pi.sqlite` before files were recorded). */
     public interruptedMessages(agentId: string): { event_id: string; body: string; pi_file: string }[] {
         return this.database
@@ -438,6 +540,23 @@ export class AgentStore {
 
     public delivered(eventId: string): void {
         this.database.prepare("UPDATE messages SET delivered = 1 WHERE event_id = ? AND delivered=-3").run(eventId);
+    }
+
+    /**
+     * An owner control the barrier blocked: a row with no room, revision 0, kind `secret` and its reply already
+     * written, so no binary ever parses it as a share or revoke. No grant is created or changed. Once per event.
+     */
+    public secretControl(agentId: string, eventId: string, reply: string, kinds: readonly SecretKind[]): void {
+        this.transaction(() => {
+            if (
+                this.database
+                    .prepare(
+                        "INSERT OR IGNORE INTO room_controls (agent_id,event_id,room_id,revision,kind,reply) VALUES (?,?,'',0,'secret',?)",
+                    )
+                    .run(agentId, eventId, reply).changes === 1
+            )
+                this.secretBlocked(agentId, eventId, "command", "", kinds);
+        });
     }
 
     /** Owner control admission atomically fences old turns before any asynchronous work. */
@@ -596,6 +715,27 @@ export class AgentStore {
             SELECT agent_id,?,room_id,revision,?,? FROM room_grants
             WHERE agent_id=? AND room_id=? AND revision=? AND state='active'`)
             .run(eventId, sender, body, grant.agent_id, grant.room_id, grant.revision);
+    }
+
+    /** A room turn the barrier blocked: the marker and the warning as a ready answer, never a model turn. */
+    public admitRoomBlocked(
+        grant: RoomGrant,
+        eventId: string,
+        sender: string,
+        answer: string,
+        kinds: readonly SecretKind[],
+    ): void {
+        this.transaction(() => {
+            if (
+                this.database
+                    .prepare(`INSERT OR IGNORE INTO room_turns (agent_id,event_id,room_id,revision,sender,body,answer)
+                    SELECT agent_id,?,room_id,revision,?,?,? FROM room_grants
+                    WHERE agent_id=? AND room_id=? AND revision=? AND state='active'`)
+                    .run(eventId, sender, blockedBody, answer, grant.agent_id, grant.room_id, grant.revision)
+                    .changes === 1
+            )
+                this.secretBlocked(grant.agent_id, eventId, "room", grant.room_id, kinds);
+        });
     }
 
     /** As in the DM, ready text does not wait for an earlier model opening. */
@@ -898,6 +1038,7 @@ export class AgentStore {
         id: string,
         factoryHash: string,
         message: (reply: DelegationReply) => { body: string; answer: string | null },
+        blocked?: readonly SecretKind[],
     ): DelegationCommandResult {
         return this.transaction(() => {
             if (
@@ -954,6 +1095,7 @@ export class AgentStore {
                     .run(message("approval_closed").answer, row.approval_event_id, agentId);
             }
             this.database.prepare("INSERT INTO delegation_commands VALUES (?,?,?,?)").run(agentId, eventId, id, kind);
+            if (blocked) this.secretBlocked(agentId, eventId, "command", "", blocked);
             if (kind === "approve" && outcome === "applied") this.queueOwnerNotice(agentId, eventId, id, "approved");
             const reply = message(outcome);
             if (reply.answer !== null) this.queueOwnerNotice(agentId, eventId, id, "fixed");
