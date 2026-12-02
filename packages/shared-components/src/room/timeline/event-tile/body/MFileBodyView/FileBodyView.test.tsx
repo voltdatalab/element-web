@@ -44,7 +44,7 @@ const defaultSnapshot: FileBodyViewSnapshot = {
 class TestViewModel extends MockViewModel<FileBodyViewSnapshot> implements FileBodyViewActions {
     public onInfoClick?: () => void;
     public onDownloadClick?: () => void;
-    public onDownloadLinkClick?: (event: MouseEvent<HTMLAnchorElement>) => void;
+    public onDownloadLinkClick?: (event: MouseEvent<HTMLElement>) => void;
     public onDownloadIframeLoad?: () => void;
     public onOpenClick?: () => void;
 
@@ -198,7 +198,7 @@ describe("FileBodyView", () => {
     });
 
     it("invokes onDownloadLinkClick in unencrypted-download mode", () => {
-        const onDownloadLinkClick = vi.fn((event: MouseEvent<HTMLAnchorElement>) => event.preventDefault());
+        const onDownloadLinkClick = vi.fn((event: MouseEvent<HTMLElement>) => event.preventDefault());
         const vm = new TestViewModel(
             {
                 ...defaultSnapshot,
@@ -211,6 +211,27 @@ describe("FileBodyView", () => {
         renderWithI18n(<FileBodyView vm={vm} />);
 
         fireEvent.click(screen.getByRole("link", { name: "Download" }));
+        expect(onDownloadLinkClick).toHaveBeenCalledTimes(1);
+    });
+
+    it("offers the unencrypted download as a button without a link when asked to", () => {
+        const onDownloadLinkClick = vi.fn();
+        const vm = new TestViewModel(
+            {
+                ...defaultSnapshot,
+                state: FileBodyViewState.UNENCRYPTED,
+                showDownload: true,
+                downloadHref: "https://example.org/file",
+                downloadWithoutLink: true,
+            },
+            { onDownloadLinkClick },
+        );
+
+        const { container } = renderWithI18n(<FileBodyView vm={vm} />);
+
+        expect(screen.queryByRole("link", { name: "Download" })).not.toBeInTheDocument();
+        expect(container.querySelector("[href]")).toBeNull();
+        fireEvent.click(screen.getByRole("button", { name: "Download" }));
         expect(onDownloadLinkClick).toHaveBeenCalledTimes(1);
     });
 

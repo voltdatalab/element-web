@@ -92,6 +92,12 @@ export interface FileBodyViewSnapshot {
      */
     downloadHref?: string;
     /**
+     * Render the `UNENCRYPTED` download as a button with no `href`, for files whose download has to go through
+     * `onDownloadLinkClick` (to confirm first, say): a link would let the browser's own menu save the file
+     * around the click handler.
+     */
+    downloadWithoutLink?: boolean;
+    /**
      * Whether to render a control, inside the info row, that opens the file in a viewer. Only set for
      * file types the host knows how to display, so no action icons appear by default.
      */
@@ -124,9 +130,9 @@ export interface FileBodyViewActions {
      */
     onOpenClick?: () => void;
     /**
-     * Click handler for the unencrypted download anchor.
+     * Click handler for the unencrypted download anchor, or the button that stands in for it.
      */
-    onDownloadLinkClick?: (event: MouseEvent<HTMLAnchorElement>) => void;
+    onDownloadLinkClick?: (event: MouseEvent<HTMLElement>) => void;
     /**
      * Load handler for encrypted-download iframe.
      */
@@ -185,7 +191,7 @@ function getInfoIcon(infoIcon?: FileBodyViewInfoIcon): ComponentType<React.SVGAt
  *
  * Visibility/content for the info row and download controls are driven by snapshot fields:
  * - `showInfo`, `infoLabel`, `infoTooltip`, `infoIcon`, `infoHref`
- * - `showDownload`, `downloadLabel`, `downloadTitle`, `downloadHref`
+ * - `showDownload`, `downloadLabel`, `downloadTitle`, `downloadHref`, `downloadWithoutLink`
  *
  * Common usage patterns:
  * - info-only display: set `showInfo: true`, `showDownload: false`
@@ -216,6 +222,7 @@ export function FileBodyView({ vm, refIFrame, refLink, className }: Readonly<Fil
         downloadLabel,
         downloadTitle,
         downloadHref,
+        downloadWithoutLink,
         showOpen,
         openLabel,
         showInlineDownload,
@@ -355,19 +362,25 @@ export function FileBodyView({ vm, refIFrame, refLink, className }: Readonly<Fil
                     {info}
                     {showDownload && (
                         <div data-type="download">
-                            {/* Unencrypted media uses an anchor element with VM-controlled click behavior. */}
-                            <Button
-                                size="md"
-                                kind="secondary"
-                                Icon={DownloadIcon}
-                                as="a"
-                                href={downloadHref}
-                                target="_blank"
-                                rel="noreferrer noopener"
-                                onClick={vm.onDownloadLinkClick}
-                            >
-                                {resolvedDownloadLabel}
-                            </Button>
+                            {downloadWithoutLink ? (
+                                <Button size="md" kind="secondary" Icon={DownloadIcon} onClick={vm.onDownloadLinkClick}>
+                                    {resolvedDownloadLabel}
+                                </Button>
+                            ) : (
+                                // Unencrypted media uses an anchor element with VM-controlled click behavior.
+                                <Button
+                                    size="md"
+                                    kind="secondary"
+                                    Icon={DownloadIcon}
+                                    as="a"
+                                    href={downloadHref}
+                                    target="_blank"
+                                    rel="noreferrer noopener"
+                                    onClick={vm.onDownloadLinkClick}
+                                >
+                                    {resolvedDownloadLabel}
+                                </Button>
+                            )}
                         </div>
                     )}
                 </span>

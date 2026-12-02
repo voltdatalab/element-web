@@ -518,6 +518,24 @@ describe("FileBodyViewModel", () => {
             expect(vm.getSnapshot().state).toBe(FileBodyViewState.ENCRYPTED);
         });
 
+        it("offers the plain download without a link, so it cannot be saved around the confirmation", () => {
+            const vm = createArtifactVm({ showFileInfo: false, timelineRenderingType: TimelineRenderingType.File });
+
+            expect(vm.getSnapshot()).toMatchObject({ state: FileBodyViewState.UNENCRYPTED, downloadWithoutLink: true });
+            expect(vm.getSnapshot().downloadHref).toBeUndefined();
+        });
+
+        it("keeps the plain download link while the lab is off", () => {
+            const vm = createArtifactVm({
+                agentArtifactsEnabled: false,
+                showFileInfo: false,
+                timelineRenderingType: TimelineRenderingType.File,
+            });
+
+            expect(vm.getSnapshot()).toMatchObject({ downloadHref: "https://server/file" });
+            expect(vm.getSnapshot().downloadWithoutLink).toBeUndefined();
+        });
+
         it("asks before following the plain download link", async () => {
             const vm = createArtifactVm({ showFileInfo: false, timelineRenderingType: TimelineRenderingType.File });
             const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});

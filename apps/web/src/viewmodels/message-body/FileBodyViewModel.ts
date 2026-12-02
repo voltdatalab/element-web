@@ -217,7 +217,10 @@ export class FileBodyViewModel
                 showDownload,
                 downloadLabel,
                 downloadTitle: downloadTitle,
-                downloadHref: media.srcHttp,
+                // A link would let the browser's own menu save an artifact around the confirmation.
+                ...(FileBodyViewModel.downloadNeedsConfirmation(props)
+                    ? { downloadWithoutLink: true }
+                    : { downloadHref: media.srcHttp }),
                 showOpen,
                 openLabel,
                 showInlineDownload,
@@ -243,8 +246,12 @@ export class FileBodyViewModel
     }
 
     /** Whether a download has to be confirmed first: an agent artifact, with the artifacts lab on. */
+    private static downloadNeedsConfirmation(props: FileBodyViewModelProps): boolean {
+        return props.agentArtifactsEnabled === true && isAgentArtifactEvent(props.mxEvent);
+    }
+
     private get needsDownloadConfirmation(): boolean {
-        return this.props.agentArtifactsEnabled === true && isAgentArtifactEvent(this.props.mxEvent);
+        return FileBodyViewModel.downloadNeedsConfirmation(this.props);
     }
 
     private async downloadConfirmed(): Promise<boolean> {
@@ -313,7 +320,7 @@ export class FileBodyViewModel
         await this.decryptFile();
     };
 
-    public onDownloadLinkClick = (event: MouseEvent<HTMLAnchorElement>): void => {
+    public onDownloadLinkClick = (event: MouseEvent<HTMLElement>): void => {
         event.preventDefault();
         event.stopPropagation();
 
