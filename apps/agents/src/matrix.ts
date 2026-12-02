@@ -24,6 +24,7 @@ import {
     recordedConversationFile,
 } from "./pi.ts";
 import { AgentMatrixClient } from "./AgentMatrixClient.ts";
+import { homeserverRequest, keepCrossSigning, retryPause } from "./crossSigning.ts";
 import { tierModel, type ModelTiers } from "./modelTiers.ts";
 import { RoomSharing } from "./RoomSharing.ts";
 import type { SharedMessage } from "./roomSharingTypes.ts";
@@ -79,6 +80,9 @@ export class AgentManager {
     private readonly typing = new Map<string, TypingQueue>();
     private readonly observing = new Map<string, TurnObserver>();
     private readonly clients = new Map<string, Partial<AgentMatrixClient>>();
+    /** One cross-signing run per agent, awaited by `close()`. */
+    private readonly signing = new Map<string, Promise<unknown>>();
+    private readonly shutdown = new AbortController();
     private closing = false;
 
     private readonly config: AgentConfig;
@@ -362,6 +366,8 @@ export class AgentManager {
             let privateAudience = false;
             let anchored = false;
             bot.decisionsEnabled = !!commands;
+            // The listeners below drop events once `closing` is set; a batch that overlaps it is never acknowledged.
+            bot.admissionClosed = () => this.closing;
             bot.beforeSync = !commands
                 ? (batch) => sharing.beforeSync(batch)
                 : async (batch) => {
@@ -474,6 +480,8 @@ export class AgentManager {
             statuses?.reconcile();
             if (!machine || this.store.machineProvisioned(agent.id)) this.store.status(agent.id, "ready");
             void this.drain(agent, bot);
+            // Last: nothing after it can fail this start, so a failed start never leaves a signing run behind.
+            this.crossSign(agent, botId, bot);
             return bot;
         } catch (error) {
             bot.stop();
@@ -495,6 +503,30 @@ export class AgentManager {
             oldestSeconds: Math.max(0, ...stuck.map((item) => item.seconds)),
             stages: [...new Set(stuck.map((item) => item.stage))].sort(),
         };
+    }
+
+    /** Pause between cross-signing attempts; `close()` aborts it. */
+    protected crossSigningPause(ms: number, signal: AbortSignal): Promise<unknown> {
+        return retryPause(ms, signal);
+    }
+
+    /** Sign the started device with the agent's own identity, without delaying or failing the agent. */
+    private crossSign(agent: Agent, userId: string, bot: MatrixClient): void {
+        // A started client is kept for the manager's life, so a second run for the same agent would only repeat the
+        // first one's requests; none starts once shutdown began either.
+        if (this.closing || this.signing.has(agent.id)) return;
+        const work: Promise<unknown> = keepCrossSigning(
+            {
+                agentId: agent.id,
+                userId,
+                deviceId: `CLAWDIA_${agent.id}`,
+                localDevice: { deviceId: bot.crypto?.clientDeviceId, ed25519: bot.crypto?.clientDeviceEd25519 },
+                store: this.store,
+                request: homeserverRequest(this.config.homeserver, agent.bot_token!, this.shutdown.signal),
+            },
+            { signal: this.shutdown.signal, wait: (ms, signal) => this.crossSigningPause(ms, signal) },
+        ).finally(() => this.signing.delete(agent.id));
+        this.signing.set(agent.id, work);
     }
 
     /** Drain control notices even while the originating model turn is blocked. */
@@ -740,6 +772,7 @@ export class AgentManager {
 
     public async close(): Promise<void> {
         this.closing = true;
+        this.shutdown.abort();
         clearInterval(this.retry);
         for (const work of this.running.values()) {
             const bot = await work.catch(() => undefined);
@@ -747,6 +780,6 @@ export class AgentManager {
         }
         await Promise.all([...this.sharing.values()].map((sharing) => sharing.close()));
         await Promise.all([...this.conversations.values()].map((conversation) => conversation.close()));
-        await Promise.all([...this.draining.values(), ...this.notifying.values()]);
+        await Promise.all([...this.draining.values(), ...this.notifying.values(), ...this.signing.values()]);
     }
 }

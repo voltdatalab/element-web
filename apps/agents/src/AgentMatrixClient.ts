@@ -86,6 +86,11 @@ export class AgentMatrixClient extends MatrixClient {
      * the loop saves the cursor through the storage and then runs `afterSync`.
      */
     public finishSync?: (batch: SharingSync) => void;
+    /**
+     * True once the owner's listeners stopped admitting events (service shutdown). The flag must never go back to
+     * false: a batch whose admission ends while it is true may have lost events, so its cursor is never saved.
+     */
+    public admissionClosed?: () => boolean;
     /** From this age on, a retained batch is logged at each retry and reported by `syncRetained()`. */
     public retainedAlertMs = 120_000;
     /** First wait before a failed batch is fetched again from the saved cursor; it doubles up to the maximum. */
@@ -158,7 +163,7 @@ export class AgentMatrixClient extends MatrixClient {
                 try {
                     if (!retained) {
                         const batch = (await this.doSync(token)) as SharingSync;
-                        if (this.halted) return;
+                        if (this.interrupted()) return;
                         noteLimited(batch);
                         retained = { batch, stage: "admit" };
                         this.retainedSince = Date.now();
@@ -166,6 +171,9 @@ export class AgentMatrixClient extends MatrixClient {
                     if (retained.stage === "admit") {
                         this.retainedStage = "admission";
                         await this.admit(retained.batch, emit);
+                        // Listeners drop events once a stop or shutdown began: such a batch is never acknowledged,
+                        // and the homeserver presents it again from the saved cursor at the next start.
+                        if (this.interrupted()) return;
                         retained.stage = "save";
                     }
                     if (this.finishSync) {
@@ -187,7 +195,7 @@ export class AgentMatrixClient extends MatrixClient {
                     this.retainedStage = undefined;
                     wait = this.syncRetryMs;
                 } catch (error) {
-                    if (this.halted) return;
+                    if (this.interrupted()) return;
                     logMatrixError("MatrixHttpClient", "sync", error);
                     // A batch retained past the alert age is reported at every retry, with its step and age only.
                     const stuck = retained && this.syncRetained();
@@ -206,7 +214,13 @@ export class AgentMatrixClient extends MatrixClient {
         emit?: (event: string, ...payload: unknown[]) => Promise<unknown>,
     ): Promise<void> {
         await this.admit(batch, emit);
+        if (this.interrupted()) throw new Error("matrix_sync_interrupted_by_stop");
         this.afterSync?.(batch);
+    }
+
+    /** A stop or shutdown began, so the listeners may have dropped events of the batch being admitted. */
+    private interrupted(): boolean {
+        return this.halted || !!this.admissionClosed?.();
     }
 
     /** Every event of the batch dispatched in order, each after the held admissions before it; throws on a failure. */
