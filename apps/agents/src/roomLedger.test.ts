@@ -743,6 +743,16 @@ void test("ledger errors: a failed counter write is logged, retained in memory a
     assert.deepEqual(files(), before);
 });
 
+void test("ledger report: room_ledger_status without a column it reads is incompatible, not a crash", (t) => {
+    const f = fixture(t);
+    chronicled(f);
+    f.store.database.exec("ALTER TABLE room_ledger_status DROP COLUMN at_wall");
+    const report = ledgerReport(f.dir, f.clock.wall);
+    assert.deepEqual(report.schema, { state: "falhou", error: "schema_incompatible", at: null });
+    assert.equal(report.rooms.chronicled, 0);
+    assert.equal(report.generated_at, new Date(f.clock.wall).toISOString());
+});
+
 void test("ledger report: an incompatible or failed schema returns only the recorded diagnosis", (t) => {
     const f = fixture(t);
     chronicled(f);

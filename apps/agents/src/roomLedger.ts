@@ -792,6 +792,7 @@ export interface LedgerReport {
 
 /** Columns the report reads; a schema without them (for example, a migration rolled back) is diagnosed only. */
 const REPORT_COLUMNS: Record<string, string[]> = {
+    room_ledger_status: ["name", "state", "error", "at_wall"],
     room_chronicle: ["room_id", "agent_id", "revision", "current_epoch", "lease_until_wall"],
     room_epochs: ["room_id", "epoch_seq", "kind", "cause"],
     room_grants: ["agent_id", "room_id", "revision", "state"],
@@ -846,6 +847,10 @@ function readReport(db: DatabaseSync, now: number, probe?: () => void): LedgerRe
             REPORT_COLUMNS[from].every(
                 (name) => !!db.prepare(`SELECT 1 FROM pragma_table_info('${from}') WHERE name=?`).get(name),
             );
+        if (table("room_ledger_status") && !columns("room_ledger_status")) {
+            report.schema = { state: "falhou", error: "schema_incompatible", at: null };
+            return report;
+        }
         if (table("room_ledger_status")) {
             const status = db
                 .prepare("SELECT state,error,at_wall FROM room_ledger_status WHERE name='schema'")
