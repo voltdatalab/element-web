@@ -922,11 +922,16 @@ async function listen(t: TestContext, server: FakeHomeserver, hold: (route: stri
     return `http://127.0.0.1:${(http.address() as { port: number }).port}`;
 }
 
-/** Let a stopped sync loop return, then close its Rust machine: the binding aborts at exit while one is open. */
+/**
+ * Let a stopped sync loop return, then close its Rust machine: the binding aborts at exit while one is open. A machine
+ * closed while one of its calls runs corrupts the native heap, so the close waits for the engine's sync lock, which the
+ * SDK holds for each batch's crypto work and for crypto tracking.
+ */
 async function release(client: MatrixClient): Promise<void> {
     client.stop();
     await sleep(300);
-    (client.crypto as any).engine?.machine.close(); // Private SDK field.
+    const engine = (client.crypto as any).engine; // Private SDK fields.
+    await engine?.lock.acquire("sync", () => engine.machine.close());
 }
 
 async function until(condition: () => boolean): Promise<void> {
