@@ -98,6 +98,7 @@ void test("the mutations cover every kind, and leave the report as it was", () =
         "beats",
         "observation",
         "run id",
+        "invalid",
     ]) {
         assert.ok(kinds.has(kind), kind);
     }
@@ -120,6 +121,10 @@ void test("the mutations cover every kind, and leave the report as it was", () =
         /^\(report\): splice the webkit project$/,
         /\.results\[0\]\.duration: duration less than none$/,
         /\.description\(json\): beats bunched$/,
+        // Review 8's: a WebSocket that is a plain request, a gesture too close to the end, a date that is none.
+        /\.record: http record (no|an) upgrade$/,
+        /: observation too short after the last gesture$/,
+        /^stats\.startTime: invalid "2026-13-02T21:00:00\.000Z"$/,
     ]) {
         assert.ok(
             [...structural, ...semantic].some((mutation) => pattern.test(mutation.name)),
@@ -134,7 +139,7 @@ void test("the fields left free are few, and each says why", () => {
     // Outside the attempts, only what a record of the case's own host asked for, never the host or name itself.
     assert.ok(
         FREE_FIELDS.filter((field) => !field.sameCase).every((field) =>
-            /results|record\\\.\(method\|path\|type\)\$/.test(String(field.role)),
+            /results|record\\\.\(path\|type\)\$/.test(String(field.role)),
         ),
     );
     for (const field of FREE_FIELDS) assert.ok(field.reason.length > 20, String(field.role));

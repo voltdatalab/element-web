@@ -21,7 +21,7 @@ import {
     type Step,
 } from "./mutations.ts";
 import { reportSchema, sameJson, type Schema, mismatch } from "./reportSchema.ts";
-import { BROWSERS, type CaseRule, caseHost, LOOP_WINDOW_MS, RUN_ANNOTATION } from "./rules.ts";
+import { BROWSERS, type CaseRule, caseHost, LOOP_WINDOW_MS, RUN_ANNOTATION, SETTLE_MS } from "./rules.ts";
 
 /**
  * Mutations of a real gate report that keep its format and change its meaning, for `mutations.test.ts`: the
@@ -38,7 +38,8 @@ import { BROWSERS, type CaseRule, caseHost, LOOP_WINDOW_MS, RUN_ANNOTATION } fro
  *   app's page; and a control's message replaced by another case's marker.
  * - `time`: a time moved across the first pointer event or the signal's arrival, and out of the test's run.
  * - `http record`: a request's host and path exchanged, or its host another case's with this case's in its path,
- *   or this case's without the bait's port, on another port, or under a subdomain.
+ *   or this case's without the bait's port, on another port, or under a subdomain; its method changed, its
+ *   `Upgrade` header added or taken away.
  * - `dns name`: a lookup's name with a label before or after it, after another case's name, or carried by a
  *   request instead of a lookup; a lookup of another type.
  * - `count`: the elements a gesture's selector matched, as one more or one fewer: a target only a script makes
@@ -48,7 +49,10 @@ import { BROWSERS, type CaseRule, caseHost, LOOP_WINDOW_MS, RUN_ANNOTATION } fro
  *   the run, or after it.
  * - `beats`: the loop check's beats bunched in a moment, all at its start or at its end, with a hole, or over a
  *   check shorter than it must be.
- * - `observation`: a test's observation cut short, or moved out of its run, with its times.
+ * - `observation`: a test's observation cut short, or moved out of its run, with its times; its last gesture
+ *   ending too close to its end.
+ * - `invalid`: every number and time of a test, of its attempt and of the run made `NaN`, infinite or empty, and
+ *   every date one that does not exist (a 13th month, a 30th of February) or none.
  * - `run id`: another run's id in a test, in the report's metadata, or in one project's.
  *
  * A mutation that leaves the report as it was, value for value, is not generated. Neither is a swap of a field in
@@ -74,10 +78,11 @@ export const FREE_FIELDS: readonly { role: RegExp; sameCase?: boolean; reason: s
         reason: "what a test printed or attached, which the verdict does not read",
     },
     {
-        role: /\[evidence\]\.description\(json\)\.record\.(method|path|type)$/,
+        role: /\[evidence\]\.description\(json\)\.record\.(path|type)$/,
         reason:
-            "what a request or lookup of the case's own host asked for: its method and path, or the type of record " +
-            "(an address or HTTPS); the host or name is what only the case's markup gives, and is never left free",
+            "what a request or lookup of the case's own host, on the case's own channel, asked for: its path, or the " +
+            "type of record (an address or HTTPS); the host or name, the method and the Upgrade header are what " +
+            "make it the case's, and are never left free",
     },
     {
         role: /\[evidence\]\.description\(json\)\.record\.name$/,
@@ -584,6 +589,14 @@ export function generateSemanticMutations(
                         { ...record, host: `${another}:${BAIT_HTTP_PORT}`, path: `/${host}${String(record.path)}` },
                     ],
                     ["http record", "no port", { ...record, host: bare }],
+                    // The channel: a WebSocket handshake that is a plain request, a POST that is a GET, and back.
+                    ["http record", "another method", { ...record, method: record.method === "GET" ? "POST" : "GET" }],
+                    [
+                        "http record",
+                        record.upgrade ? "no upgrade" : "an upgrade",
+                        { ...record, upgrade: record.upgrade ? "" : "websocket" },
+                    ],
+                    ["http record", "the old upgrade method", { ...record, method: "UPGRADE", upgrade: "" }],
                     ["http record", "another port", { ...record, host: `${bare}:${BAIT_HTTP_PORT + 1}` }],
                     ["http record", "a subdomain", { ...record, host: `x.${host}` }],
                     ["http record", "a longer name", { ...record, host: `${bare}.${another}:${BAIT_HTTP_PORT}` }],
@@ -737,6 +750,23 @@ export function generateSemanticMutations(
             ] as const) {
                 add(path, "observation", what, () => setAll(report, [[path, { ...value, ...changes }]]));
             }
+            // The last gesture ending too close to the observation's end, though the observation is as long.
+            // A control's gestures are in its evidence; a protected test's, in its `gestures` annotation.
+            // A control that fired needs no time after its gestures: the bait's record is the evidence.
+            if (value.fired === true) continue;
+            const relative = Array.isArray(value.actions)
+                ? [...slot.concrete, "actions"]
+                : resolve(spec, [...slot.logical.slice(0, -3), { annotation: "gestures" }, "description", JSON_STEP]);
+            const gesturesPath = relative && [...place.path, ...relative];
+            const list = gesturesPath && (at(root, gesturesPath) as Record<string, unknown>[]);
+            if (list?.length) {
+                const late = list.map((gesture, index) =>
+                    index === list.length - 1 ? { ...gesture, endAt: endAt - SETTLE_MS + 1 } : gesture,
+                );
+                add(gesturesPath!, "observation", "too short after the last gesture", () =>
+                    setAll(report, [[gesturesPath!, late]]),
+                );
+            }
         }
     }
 
@@ -759,6 +789,28 @@ export function generateSemanticMutations(
         const path = [...base, "metadata", "runId"];
         add(path, "run id", "another run's", () => setAll(report, [[path, OTHER_RUN]]));
     }
+
+    // Values that cannot be compared: every number and time of the chosen tests, of their attempts and of the
+    // run, made not a number, infinite, empty, or a date that does not exist.
+    const NUMBERS = [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, ""];
+    const DATES = ["2026-13-02T21:00:00.000Z", "2026-02-30T21:00:00.000Z", "", "not a date"];
+    const invalid = (path: Step[], value: unknown): void => {
+        const others = typeof value === "number" ? NUMBERS : typeof value === "string" ? DATES : [];
+        for (const other of others) {
+            add(path, "invalid", JSON.stringify(other) ?? String(other), () => setAll(report, [[path, other]]));
+        }
+    };
+    for (const encoded of chosen) {
+        const place = placesBySpec.get(encoded)!;
+        const spec = at(root, place.path) as SpecValue;
+        for (const slot of slotsOf(spec)) {
+            const last = slot.concrete.at(-1);
+            if (typeof slot.value === "number") invalid([...place.path, ...slot.concrete], slot.value);
+            else if (last === "startTime") invalid([...place.path, ...slot.concrete], slot.value);
+        }
+    }
+    invalid(["report", "stats", "startTime"], stats.startTime);
+    invalid(["report", "stats", "duration"], stats.duration);
     return mutations;
 }
 
