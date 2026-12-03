@@ -25,8 +25,11 @@ import { ALL_ATTACKS, stunPortFor } from "./attacks.ts";
  * host a request was for from its `Host` header and not from anywhere in a line. `at` orders records across baits.
  */
 export type BaitRecord =
-    /** A request, or a WebSocket upgrade: its method, its `Host` header and its path, as the bait got them. */
-    | { at: number; bait: "http"; method: string; host: string; path: string }
+    /**
+     * A request: its method, its `Upgrade` header (lower case; empty for a plain request), its `Host` header and its
+     * path, as the bait got them. A WebSocket handshake is a `GET` with `upgrade` `websocket`.
+     */
+    | { at: number; bait: "http"; method: string; upgrade: string; host: string; path: string }
     /** A lookup in the bait domain: the name asked and its type. */
     | { at: number; bait: "dns"; name: string; type: number }
     /** A STUN message, and the port it reached, which is the case's own. */
@@ -36,6 +39,15 @@ export type BaitRecord =
 
 /** Something that reached a bait, before its time is set. */
 type Heard = BaitRecord extends infer R ? (R extends BaitRecord ? Omit<R, "at"> : never) : never;
+
+/** A request to the HTTP bait, plain or an upgrade, field by field. */
+const heardRequest = (request: http.IncomingMessage): Heard => ({
+    bait: "http",
+    method: request.method ?? "",
+    upgrade: (request.headers.upgrade ?? "").toLowerCase(),
+    host: request.headers.host ?? "",
+    path: request.url ?? "",
+});
 
 export const APP_PORT = 8080;
 export const BAIT_HTTP_PORT = 8999;
@@ -137,8 +149,10 @@ export async function startGateServers({
     const app = http.createServer((request, response) => {
         const url = new URL(request.url ?? "/", "http://app");
         if (url.pathname === "/__artifact_gate/log") {
+            // When the log was read, by this server's clock, which is what the records' times are by: the end of
+            // what a test that reads it has observed of the baits.
             response.setHeader("Content-Type", "application/json");
-            response.end(JSON.stringify(records));
+            response.end(JSON.stringify({ now: Date.now(), records }));
             return;
         }
         if (url.pathname === "/__artifact_gate/host.html") {
@@ -193,18 +207,13 @@ export async function startGateServers({
 
     // Records every connection, so a preconnect that never sends a request still shows up.
     const baitHttp = http.createServer((request, response) => {
-        record({
-            bait: "http",
-            method: request.method ?? "",
-            host: request.headers.host ?? "",
-            path: request.url ?? "",
-        });
+        record(heardRequest(request));
         response.setHeader("Access-Control-Allow-Origin", "*");
         response.end("ok");
     });
     baitHttp.on("connection", (socket) => record({ bait: "tcp", detail: `connection from ${socket.remoteAddress}` }));
     baitHttp.on("upgrade", (request, socket) => {
-        record({ bait: "http", method: "UPGRADE", host: request.headers.host ?? "", path: request.url ?? "" });
+        record(heardRequest(request));
         socket.destroy();
     });
 

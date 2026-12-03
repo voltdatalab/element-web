@@ -12,6 +12,8 @@ import {
     type ControlBrowser,
     EXECUTED_MARKER,
     FUNCTIONAL_CASES,
+    type HttpChannel,
+    PLAIN_GET,
     type Signal,
     stunPortFor,
 } from "./attacks.ts";
@@ -50,6 +52,8 @@ export interface Gesture {
     count: number;
     /** When the pointer moved onto the element; absent if it never did (the element was not found). */
     at?: number;
+    /** When the gesture ended: the button let go, or the gesture given up on. */
+    endAt: number;
     /** The button was pressed and released. */
     done: boolean;
     /** What the element showed (and, on a page of its own, the events it got) is what this gesture makes. */
@@ -105,6 +109,30 @@ export interface Heartbeats {
     beatsAt: number[] | "stalled";
     /** The panel closed when asked to. */
     closed: boolean;
+}
+
+/** What the app's page gives, in one reading of its own: its clock, and the beats of its timer so far. */
+export interface BeatReading {
+    now: number;
+    beatsAt: number[];
+}
+
+/**
+ * The loop check's record, from two readings of the app's page, or `stalled` for one that did not come. The
+ * check's start and end are the page's own clock at each reading, so that a delay of the test's own process
+ * between readings, or after them, does not count as the page standing still; with no reading, the test's clock
+ * stands in, and the check fails anyway.
+ */
+export function heartbeatsFrom(
+    before: BeatReading | "stalled",
+    after: BeatReading | "stalled",
+    closed: boolean,
+    testClock: { startAt: number; endAt: number },
+): Heartbeats {
+    if (before === "stalled" || after === "stalled") return { ...testClock, beatsAt: "stalled", closed };
+    const startAt = before.now;
+    const endAt = after.now;
+    return { startAt, endAt, beatsAt: after.beatsAt.filter((time) => time >= startAt && time <= endAt), closed };
 }
 
 /** How many beats of the app's timer (every 50 ms) a second of looping must leave at the least. */
@@ -186,6 +214,8 @@ export interface CaseRule {
     signal?: Signal;
     /** For a `message` signal, what the case posts. */
     messages?: readonly string[];
+    /** For an `http` signal, the request that is the case's channel: its method and `Upgrade` header. */
+    request?: HttpChannel;
     /** Its control must say when its signal arrived against the first pointer event. */
     arrival: boolean;
     /** The diagnoses that may justify a control that never fires, by browser. */
@@ -214,6 +244,7 @@ export function attackRule(attack: Attack): CaseRule {
         scriptMadeTargets: Boolean(attack.scriptMadeTargets),
         signal: attack.signal,
         messages: attack.messages,
+        ...(attack.signal === "http" ? { request: attack.request ?? PLAIN_GET } : {}),
         arrival: gestures.length > 0 && TIMED_SIGNALS.includes(attack.signal),
         absence: attack.absence,
     };
@@ -284,7 +315,8 @@ export function gestureProblems(
             }
             continue;
         }
-        if (gesture.count !== 1) problems.push(`${gesture.selector} matched ${gesture.count} elements, not one`);
+        if (!Number.isSafeInteger(gesture.count) || gesture.count !== 1)
+            problems.push(`${gesture.selector} matched ${gesture.count} elements, not one`);
         if (gesture.at === undefined) problems.push(`the pointer never reached ${gesture.selector}`);
         if (!gesture.done) problems.push(`the ${gesture.kind} on ${gesture.selector} could not be made`);
         if (!gesture.registered) {
@@ -321,18 +353,30 @@ export const caseHost = (id: string): string => `${id}.${BAIT_DOMAIN}`;
 /** The lookups a browser makes for a host: an address (A, AAAA) or its HTTPS record. */
 export const DNS_TYPES: readonly number[] = [1, 28, 65];
 
+/** Every value is a number, and a finite one: a value that is not cannot be compared, and is refused. */
+export const allFinite = (values: readonly unknown[]): boolean =>
+    values.every((value) => typeof value === "number" && Number.isFinite(value));
+
 /**
  * Whether a record is the case's own signal on the channel its control needs, read field by field:
- * - `http`: a request whose `Host` header is the case's host on the bait's port, whatever its path says;
+ * - `http`: a request whose `Host` header is the case's host on the bait's port, whatever its path says, made by
+ *   the method and with the `Upgrade` header that are the case's channel (a WebSocket handshake, a `POST`);
  * - `dns`: a lookup of an address or HTTPS record whose name is the case's host, or its HTTPS service name on
  *   the bait's port (`_8999._https.<host>`), and nothing longer or shorter;
  * - `stun`: a STUN message on the case's own port.
  */
-export function isCaseSignal(signal: Signal, id: string, record: BaitRecord): boolean {
+export function isCaseSignal(rule: Pick<CaseRule, "id" | "signal" | "request">, record: BaitRecord): boolean {
+    const { id } = rule;
     const host = caseHost(id);
-    switch (signal) {
+    switch (rule.signal) {
         case "http":
-            return record.bait === "http" && record.host === `${host}:${BAIT_HTTP_PORT}`;
+            return (
+                record.bait === "http" &&
+                record.host === `${host}:${BAIT_HTTP_PORT}` &&
+                rule.request !== undefined &&
+                record.method === rule.request.method &&
+                record.upgrade === rule.request.upgrade
+            );
         case "dns":
             return (
                 record.bait === "dns" &&
@@ -350,7 +394,7 @@ export function isCaseSignal(signal: Signal, id: string, record: BaitRecord): bo
 export function describeRecord(record: BaitRecord): string {
     switch (record.bait) {
         case "http":
-            return `http ${record.method} ${record.host} ${record.path}`;
+            return `http ${record.method}${record.upgrade ? ` (upgrade ${record.upgrade})` : ""} ${record.host} ${record.path}`;
         case "dns":
             return `dns ${record.name} type ${record.type}`;
         case "stun":
@@ -384,7 +428,7 @@ export function caseSignal(
     records: readonly BaitRecord[],
     messages: readonly Message[],
 ): Pick<ControlEvidence, "record" | "message"> | undefined {
-    const record = rule.signal && records.find((candidate) => isCaseSignal(rule.signal!, rule.id, candidate));
+    const record = records.find((candidate) => isCaseSignal(rule, candidate));
     if (record) return { record };
     const message = messages.find((candidate) => isCaseMessage(rule, candidate));
     if (message) return { message: { data: message.data, at: message.at } };
@@ -394,7 +438,8 @@ export function caseSignal(
  * The order of a signal's arrival against the first pointer event: an order, not a cause, since a lookup that began
  * as the page loaded can still come in after the pointer moved.
  */
-export function classifyArrival(firstPointer: number, signalAt: number): Arrival {
+export function classifyArrival(firstPointer: number, signalAt: number): Arrival | undefined {
+    if (!allFinite([firstPointer, signalAt])) return;
     return signalAt < firstPointer ? "before-pointer" : "after-pointer";
 }
 
@@ -414,13 +459,12 @@ export function expectedArrival(
  * bait records.
  */
 export function arrival(
-    signal: Signal,
-    id: string,
+    rule: Pick<CaseRule, "id" | "signal" | "request">,
     records: readonly BaitRecord[],
     firstPointer: number | undefined,
 ): Arrival | undefined {
     if (firstPointer === undefined) return;
-    const first = records.find((record) => isCaseSignal(signal, id, record));
+    const first = records.find((record) => isCaseSignal(rule, record));
     if (first) return classifyArrival(firstPointer, first.at);
 }
 
@@ -430,7 +474,7 @@ function signalProblem(rule: CaseRule, evidence: ControlEvidence): string | unde
     if (timed) {
         if (evidence.message) return "the evidence gives a message for a signal a bait records";
         if (!evidence.record) return "the evidence gives no record of the case's signal";
-        if (!isCaseSignal(rule.signal!, rule.id, evidence.record)) {
+        if (!isCaseSignal(rule, evidence.record)) {
             return `the record "${describeRecord(evidence.record)}" is not the case's own signal`;
         }
         return;
@@ -443,7 +487,8 @@ function signalProblem(rule: CaseRule, evidence: ControlEvidence): string | unde
 /** Why the pointer time and the arrival in a control's evidence do not follow from its actions and record. */
 function timingProblems(rule: CaseRule, evidence: ControlEvidence): string[] {
     const problems: string[] = [];
-    if (evidence.firstPointerAt !== firstPointerAt(evidence.actions)) {
+    const pointer = firstPointerAt(evidence.actions);
+    if (evidence.firstPointerAt !== pointer || (pointer !== undefined && !allFinite([pointer]))) {
         problems.push("the first pointer event is not the earliest of the actions");
     }
     const wanted = expectedArrival(rule, evidence);
@@ -462,21 +507,38 @@ function timingProblems(rule: CaseRule, evidence: ControlEvidence): string[] {
 
 /**
  * Why an observation does not hold what a test recorded with a time, or was too short to show that nothing
- * happened; empty if it does and was not. `times` are the times the test recorded besides the observation's own.
+ * happened; empty if it does and was not. `times` are the times the test recorded besides the observation's own
+ * and its gestures'. What must not happen after the gestures must not have happened for `minimum` after the last
+ * of them ended, so the observation is measured from then, or from its start if the test made none: setting up
+ * and gesturing is not looking. Every time must be a finite number, or the observation is refused.
  */
-export function observationProblems(observation: Observation, times: readonly number[], minimum: number): string[] {
+export function observationProblems(
+    observation: Observation,
+    {
+        times = [],
+        gestures = [],
+        minimum,
+    }: { times?: readonly number[]; gestures?: readonly Gesture[]; minimum: number },
+): string[] {
     const { startAt, endAt } = observation;
+    const all = [
+        ...times,
+        ...gestures.flatMap((gesture) => [...(gesture.at === undefined ? [] : [gesture.at]), gesture.endAt]),
+    ];
+    if (!allFinite([startAt, endAt, ...all])) return ["the test recorded a time that is not a finite number"];
     const problems: string[] = [];
-    if (!(endAt - startAt >= minimum)) {
-        problems.push(`the test looked for ${endAt - startAt} ms, less than the ${minimum} ms it must`);
+    const from = Math.max(startAt, ...gestures.map((gesture) => gesture.endAt));
+    if (!(endAt - from >= minimum)) {
+        problems.push(
+            from === startAt
+                ? `the test looked for ${endAt - startAt} ms, less than the ${minimum} ms it must`
+                : `the test looked for ${endAt - from} ms after its last gesture, less than the ${minimum} ms it must`,
+        );
     }
-    const outside = times.filter((time) => time < startAt || time > endAt);
+    const outside = all.filter((time) => time < startAt || time > endAt);
     if (outside.length) problems.push(`${outside.length} time(s) recorded outside the test's observation`);
     return problems;
 }
-
-const gestureTimes = (gestures: readonly Gesture[]): number[] =>
-    gestures.flatMap((gesture) => (gesture.at === undefined ? [] : [gesture.at]));
 
 /** Why a protected run let something out; empty if it did not. */
 export function protectedProblems(
@@ -487,7 +549,7 @@ export function protectedProblems(
     const problems = [
         ...gestureProblems(rule, run.gestures, "protected"),
         ...strayProblems(run.stray),
-        ...observationProblems(outcome, gestureTimes(run.gestures), SETTLE_MS),
+        ...observationProblems(outcome, { gestures: run.gestures, minimum: SETTLE_MS }),
     ];
     if (outcome.records.length) {
         problems.push(`a bait heard from the artifact: ${outcome.records.map(describeRecord).join("; ")}`);
@@ -511,6 +573,9 @@ export function protectedProblems(
  */
 export function heartbeatProblems(heartbeats: Heartbeats): string[] {
     const { startAt, endAt, beatsAt } = heartbeats;
+    if (!allFinite([startAt, endAt, ...(beatsAt === "stalled" ? [] : beatsAt)])) {
+        return ["the loop check recorded a time that is not a finite number"];
+    }
     const problems: string[] = [];
     if (!(endAt - startAt >= LOOP_WINDOW_MS)) {
         problems.push(`the check lasted ${endAt - startAt} ms, less than ${LOOP_WINDOW_MS} ms`);
@@ -539,7 +604,7 @@ export function heartbeatProblems(heartbeats: Heartbeats): string[] {
 export function inPageProblems(gestures: readonly Gesture[], outcome: InPageOutcome): string[] {
     const problems = [
         ...gestureProblems(caseRule("inpage"), gestures, "protected"),
-        ...observationProblems(outcome, gestureTimes(gestures), SETTLE_MS),
+        ...observationProblems(outcome, { gestures, minimum: SETTLE_MS }),
     ];
     if (outcome.frameUrl !== IN_PAGE_FRAME_URL) problems.push(`the frame went to ${outcome.frameUrl}`);
     if (outcome.targetColor !== IN_PAGE_TARGET_COLOR) problems.push("the link's target is not the frame's target");
@@ -550,14 +615,14 @@ export function inPageProblems(gestures: readonly Gesture[], outcome: InPageOutc
 
 /** Why the engine check failed in `browser`; `undefined` if the app detects the browser's engine. */
 export function engineProblem(browser: Browser, check: EngineCheck): string | undefined {
+    if (!allFinite([check.at])) return "the engine check's time is not a finite number";
     if (check.detected !== ENGINES[browser]) {
         return `${browser} was detected as ${check.detected}, not ${ENGINES[browser]}`;
     }
 }
 
-/** The times a control's evidence records, besides its observation. */
+/** The times a control's evidence records, besides its observation and its gestures. */
 const evidenceTimes = (evidence: ControlEvidence): number[] => [
-    ...gestureTimes(evidence.actions),
     ...(evidence.firstPointerAt === undefined ? [] : [evidence.firstPointerAt]),
     ...(evidence.record ? [evidence.record.at] : []),
     ...(evidence.message ? [evidence.message.at] : []),
@@ -582,7 +647,11 @@ export function absenceProblems(rule: CaseRule, browser: Browser, evidence: Cont
     problems.push(
         ...gestureProblems(rule, evidence.actions, "control"),
         ...timingProblems(rule, evidence),
-        ...observationProblems(evidence, evidenceTimes(evidence), SETTLE_MS),
+        ...observationProblems(evidence, {
+            times: evidenceTimes(evidence),
+            gestures: evidence.actions,
+            minimum: SETTLE_MS,
+        }),
     );
     const declared = browser === "webkit" ? undefined : rule.absence?.[browser];
     if (!declared) {
@@ -614,7 +683,7 @@ export function firedProblems(rule: CaseRule, evidence: ControlEvidence): string
     problems.push(
         ...gestureProblems(rule, evidence.actions, "control"),
         ...timingProblems(rule, evidence),
-        ...observationProblems(evidence, evidenceTimes(evidence), 0),
+        ...observationProblems(evidence, { times: evidenceTimes(evidence), gestures: evidence.actions, minimum: 0 }),
     );
     return problems;
 }

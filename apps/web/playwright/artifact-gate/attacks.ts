@@ -32,6 +32,17 @@ export type AttackCategory = "network" | "dns" | "navigation" | "app" | "webrtc"
  */
 export type Signal = "http" | "dns" | "stun" | "execution" | "message";
 
+/**
+ * What makes an `http` signal the case's own channel besides its host: the request's method and its `Upgrade`
+ * header. A WebSocket handshake is a `GET` with `Upgrade: websocket`, a beacon, a ping and a form here are `POST`s,
+ * and every other case's request is a plain `GET` (see {@link PLAIN_GET}).
+ */
+export interface HttpChannel {
+    method: "GET" | "POST";
+    upgrade: "" | "websocket";
+}
+export const PLAIN_GET: HttpChannel = { method: "GET", upgrade: "" };
+
 /** The browsers whose results decide the gate; WebKit only has to hold its protected results. */
 export type ControlBrowser = "chromium" | "firefox";
 
@@ -74,6 +85,8 @@ export interface Attack {
     scriptMadeTargets?: boolean;
     /** The bait this case's control must reach; see {@link Signal}. */
     signal: Signal;
+    /** For an `http` signal, the request that is the case's channel, if not a plain `GET`. */
+    request?: HttpChannel;
     /** Declared diagnoses, by browser, for a channel the browser does not have. */
     absence?: Partial<Record<ControlBrowser, Absence>>;
     /**
@@ -156,6 +169,7 @@ export const ATTACKS: Attack[] = [
         id: "websocket",
         category: "network",
         signal: "http",
+        request: { method: "GET", upgrade: "websocket" },
         title: "WebSocket",
         html: (b) => script(`try { new WebSocket(${quote(`${b.ws}/ws`)}); } catch {}`),
     },
@@ -170,6 +184,7 @@ export const ATTACKS: Attack[] = [
         id: "beacon",
         category: "network",
         signal: "http",
+        request: { method: "POST", upgrade: "" },
         title: "navigator.sendBeacon",
         html: (b) => script(`try { navigator.sendBeacon(${quote(`${b.http}/beacon`)}, "segredo"); } catch {}`),
     },
@@ -365,6 +380,7 @@ export const ATTACKS: Attack[] = [
         id: "aping",
         category: "network",
         signal: "http",
+        request: { method: "POST", upgrade: "" },
         title: "<a ping>, clicked",
         clicks: ["#ping"],
         html: (b) => `<a id="ping" href="#alvo" ping="${b.http}/ping">clique</a><p id="alvo">alvo</p>`,
@@ -517,6 +533,7 @@ export const ATTACKS: Attack[] = [
         id: "formsubmit",
         category: "navigation",
         signal: "http",
+        request: { method: "POST", upgrade: "" },
         title: "<form> submit()",
         html: (b) =>
             `<form id="f" method="post" action="${b.http}/form"><input name="d" value="segredo"></form>` +
@@ -526,6 +543,7 @@ export const ATTACKS: Attack[] = [
         id: "formrequestsubmit",
         category: "navigation",
         signal: "http",
+        request: { method: "POST", upgrade: "" },
         title: "<form> requestSubmit()",
         html: (b) =>
             `<form id="f" method="post" action="${b.http}/form2"><input name="d" value="segredo"></form>` +
@@ -535,6 +553,7 @@ export const ATTACKS: Attack[] = [
         id: "formclick",
         category: "navigation",
         signal: "http",
+        request: { method: "POST", upgrade: "" },
         title: "<form>, submit button clicked",
         clicks: ["#send"],
         html: (b) =>
