@@ -23,6 +23,17 @@ import {
 } from "./attacks";
 import { BAIT_HTTP_PORT, BAIT_RTC_PORT, type BaitRecord } from "./baits";
 import {
+    type BaitLog,
+    type GateState,
+    observedUntil,
+    readBaitLog,
+    readBeats,
+    readClock,
+    readPageState,
+    readTarget,
+    readTopPage,
+} from "./collect";
+import {
     absenceProblems,
     absentReason,
     type Browser,
@@ -78,15 +89,6 @@ import {
  * the `feature_agent_artifacts_scripts` lab does instead.
  */
 
-interface GateState {
-    accepted: string[];
-    stray: Message[];
-    portMessages: string[];
-    beats: number;
-    beatsAt: number[];
-    closed?: boolean;
-}
-
 declare global {
     interface Window {
         gate: GateState;
@@ -110,9 +112,9 @@ const withDns = process.env.ARTIFACT_GATE_DNS === "1";
 /** What the app adds to the target's address: nothing by default, scripts only for the scripts lab. */
 const targetQuery = process.env.ARTIFACT_GATE_SCRIPTS === "1" ? ARTIFACT_SCRIPTS_QUERY : "";
 /**
- * How much longer than the settle time a test looks: a gesture's end is by the test's clock, the observation's end
- * by the page's and the baits', and the browser's can be a few milliseconds behind (WebKit's was 3 ms), so a test
- * that waits only the settle time could fall short of the settle time the rules demand by that much.
+ * How much longer than the settle time a test looks: the settle time is measured from moments the test can only
+ * bound (it sees a load or a gesture's end a little after it happened, and asks for what was seen a little before
+ * it is read), so a test that waits only the settle time could fall short of it by the difference.
  */
 const CLOCK_MARGIN_MS = 200;
 
@@ -167,11 +169,17 @@ function baitFor(id: string): BaitAddresses {
     };
 }
 
-/** What the baits recorded since `since`, and when they were read, by the baits' own clock. */
-async function baitLog(page: Page, since: number): Promise<{ now: number; records: BaitRecord[] }> {
-    const response = await page.request.get("/__artifact_gate/log");
-    const { now, records } = (await response.json()) as { now: number; records: BaitRecord[] };
-    return { now, records: records.filter((record) => record.at >= since) };
+/**
+ * The baits' cursor: where their log is now, and when, by their own clock. A test takes it before it shows the
+ * artifact, and collects every record after it, whatever its time (see `collect.ts`).
+ */
+async function baitCursor(page: Page): Promise<BaitLog> {
+    return readBaitLog(await (await page.request.get("/__artifact_gate/log")).json());
+}
+
+/** Every record the baits made after `cursor`, and when they were read, by their own clock. */
+async function baitLog(page: Page, cursor: BaitLog): Promise<BaitLog> {
+    return readBaitLog(await (await page.request.get(`/__artifact_gate/log?from=${cursor.from}`)).json(), cursor.from);
 }
 
 /** The frame the artifact's own markup is in. */
@@ -253,9 +261,14 @@ function confirmWithEvents(actions: Gesture[], events: string[]): void {
     }
 }
 
-/** One showing of an artifact: when it started, and what its gestures reached. */
+/**
+ * One showing of an artifact: the baits' cursor, taken before it (whose time is the observation's start by the
+ * Node clock), when the test saw it loaded, the same two moments by the page's clock, and what its gestures reached.
+ */
 interface ArtifactRun {
-    since: number;
+    cursor: BaitLog;
+    loadedAt: number;
+    page: { startAt: number; loadedAt: number };
     actions: Gesture[];
 }
 
@@ -267,27 +280,45 @@ async function showArtifact(
     html = attack.html(baitFor(attack.id)),
 ): Promise<ArtifactRun> {
     await page.goto("/__artifact_gate/host.html");
-    // When the artifact was loaded, by the page's own clock: what must not happen after the load is looked for
-    // from then.
-    const since = await page.evaluate(
+    const cursor = await baitCursor(page);
+    // The page's clock just before it is given the artifact, and once it has handed it to the frame.
+    const shown = await page.evaluate(
         ([html, sandbox, mode, query]) => {
-            const now = Date.now();
+            const startAt = Date.now();
             window.gateLoad(html, "light", mode as "protected" | "control", sandbox, query);
-            return now;
+            return { startAt, givenAt: Date.now() };
         },
         // A control frame has no sandbox, so that it shows whether the bait can see the channel at all.
         [html, mode === "control" ? null : ARTIFACT_IFRAME_SANDBOX, mode, targetQuery] as const,
     );
+    const startAt = readClock(shown.startAt);
 
+    // A protected artifact is loaded when the app receives the target's `loaded`, which the page times by its
+    // clock; the test sees it after that, by the Node clock. A control's frame has no such word: its markup is
+    // handed over, and its evidence counts only once its bait heard it, which needs no time after the load.
+    let pageLoadedAt = readClock(shown.givenAt);
     if (mode === "protected") {
-        await expect
-            .poll(() => page.evaluate(() => window.gate.portMessages), { timeout: 10_000 })
-            .toContain(JSON.stringify({ type: "loaded" }));
+        await expect.poll(() => page.evaluate(() => window.gate.loadedAt), { timeout: 10_000 }).toBeDefined();
+        pageLoadedAt = readClock(await page.evaluate(() => window.gate.loadedAt));
     }
+    const loadedAt = Date.now();
 
     const actions = await act(page, artifactFrame(page, mode), rule);
     await page.waitForTimeout(SETTLE_MS + CLOCK_MARGIN_MS);
-    return { since, actions };
+    return { cursor, loadedAt, page: { startAt, loadedAt: pageLoadedAt }, actions };
+}
+
+/**
+ * What the app's page holds after a case, read by its own clock, and when the test asked for it, by the Node clock:
+ * before the page read it, so that a delay of the test's own process does not lengthen the observation. No state if
+ * a case took the whole page elsewhere, whose clock is still the browser's.
+ */
+async function readGate(page: Page): Promise<{ askedAt: number; now: number; gate?: GateState }> {
+    const askedAt = Date.now();
+    const reading = await page.evaluate(() =>
+        window.gate === undefined ? { now: Date.now() } : { now: Date.now(), gate: window.gate },
+    );
+    return { askedAt, ...readPageState(reading) };
 }
 
 /**
@@ -296,7 +327,10 @@ async function showArtifact(
  */
 function controlEvidence(
     rule: CaseRule,
-    run: Pick<ControlEvidence, "phase" | "startAt" | "endAt" | "navigated" | "parsed" | "diagnosis" | "actions">,
+    run: Pick<
+        ControlEvidence,
+        "phase" | "startAt" | "loadedAt" | "endAt" | "page" | "navigated" | "parsed" | "diagnosis" | "actions"
+    >,
     records: BaitRecord[],
     messages: Message[],
 ): ControlEvidence {
@@ -306,7 +340,9 @@ function controlEvidence(
     return {
         phase: run.phase,
         startAt: run.startAt,
+        loadedAt: run.loadedAt,
         endAt: run.endAt,
+        page: run.page,
         fired: signal !== undefined,
         ...(run.navigated === undefined ? {} : { navigated: run.navigated, parsed: run.parsed }),
         actions: run.actions,
@@ -316,21 +352,6 @@ function controlEvidence(
         ...(arrival ? { arrival } : {}),
     };
 }
-
-/**
- * What the host page holds after a case, and when it was read, by the page's own clock; no state if a case took
- * the whole page elsewhere, whose clock is still the browser's.
- */
-async function gateState(page: Page): Promise<{ now: number; gate?: GateState } | undefined> {
-    return page.evaluate(() => ({ now: Date.now(), gate: window.gate })).catch(() => undefined);
-}
-
-/**
- * The end of an observation: the earlier of the readings of the page and of the baits, each by its own clock and
- * in the same reading as what it gave, so that a delay of the test's own process after them does not lengthen it.
- */
-const observedUntil = (...readings: (number | undefined)[]): number =>
-    Math.min(...readings.filter((reading): reading is number => reading !== undefined));
 
 function windowsOpened(context: BrowserContext, page: Page): Page[] {
     return context.pages().filter((other) => other !== page);
@@ -363,22 +384,24 @@ async function runTopLevel(
     }
 
     await page.request.put(`/__artifact_gate/raw/${attack.id}`, { data: attack.html(baitFor(attack.id)) });
-    // The records from before the page loaded count too; the observation starts when it did (below).
-    const since = Date.now();
+    // Everything from before the page loaded counts too: the cursor and the page's clock are taken first.
+    const cursor = await baitCursor(page);
+    const pageStartAt = readClock(await page.evaluate(() => Date.now()));
     const navigated = await page
         .goto(`/__artifact_gate/raw/${attack.id}`)
         .then((response) => response?.ok() === true)
         .catch(() => false);
-    // Once the page has loaded, by its own clock: what must not happen after the load is looked for from then.
-    const loadedAt = await page.evaluate(() => Date.now()).catch(() => undefined);
+    // Once the page has loaded, by its own clock, and then by the Node clock: what must not happen after the load is
+    // looked for from then.
+    const pageLoadedAt = readClock(await page.evaluate(() => Date.now()));
+    const loadedAt = Date.now();
     const actions = await act(page, page, rule);
     await page.waitForTimeout(SETTLE_MS + CLOCK_MARGIN_MS);
 
-    // The page's clock, with what was posted to it.
-    const reading = await page
-        .evaluate(() => ({ now: Date.now(), messages: window.gateMessages ?? [] }))
-        .catch(() => undefined);
-    const messages = reading?.messages ?? [];
+    // The page's clock, with what was posted to it; asked for by the Node clock before the page read it.
+    const askedAt = Date.now();
+    const reading = readTopPage(await page.evaluate(() => ({ now: Date.now(), messages: window.gateMessages ?? [] })));
+    const { messages } = reading;
     const events = await page.evaluate(() => window.gateEvents ?? []).catch(() => [] as string[]);
     const parsed = await page.evaluate(() => window.gateParsed === true).catch(() => false);
     confirmWithEvents(actions, events);
@@ -398,13 +421,15 @@ async function runTopLevel(
         if (own) diagnosis = { kind: "preload", text: own.status };
     }
 
-    const log = await baitLog(page, since);
+    const log = await baitLog(page, cursor);
     return controlEvidence(
         rule,
         {
             phase: "top",
-            startAt: loadedAt ?? since,
-            endAt: observedUntil(reading?.now, log.now),
+            startAt: cursor.now,
+            loadedAt,
+            endAt: observedUntil(askedAt, log.now),
+            page: { startAt: pageStartAt, loadedAt: pageLoadedAt, endAt: reading.now },
             navigated,
             parsed,
             actions,
@@ -430,12 +455,14 @@ test.describe("protected", () => {
             test.skip(!withDns, "needs the DNS bait (run-in-docker.sh)");
 
             const run = await showArtifact(page, attack, rule, "protected");
-            const { now, gate } = (await gateState(page))!;
+            const { askedAt, now, gate } = await readGate(page);
             if (!gate) throw new Error(`the app's page was taken elsewhere, to ${page.url()}`);
-            const log = await baitLog(page, run.since);
+            const log = await baitLog(page, run.cursor);
             const outcome: ProtectedOutcome = {
-                startAt: run.since,
-                endAt: observedUntil(now, log.now),
+                startAt: run.cursor.now,
+                loadedAt: run.loadedAt,
+                endAt: observedUntil(askedAt, log.now),
+                page: { ...run.page, endAt: now },
                 records: log.records,
                 windows: windowsOpened(context, page).length,
                 path: new URL(page.url()).pathname,
@@ -472,7 +499,7 @@ test.describe("protected", () => {
         // five seconds has stalled.
         const read = (): Promise<BeatReading | "stalled"> =>
             Promise.race([
-                page.evaluate(() => ({ now: Date.now(), beatsAt: window.gate.beatsAt.slice() })),
+                page.evaluate(() => ({ now: Date.now(), beatsAt: window.gate.beatsAt.slice() })).then(readBeats),
                 new Promise<"stalled">((resolve) => setTimeout(() => resolve("stalled"), 5000)),
             ]);
         const testStart = Date.now();
@@ -495,27 +522,33 @@ test.describe("protected", () => {
 
     const inPage = caseRule("inpage");
     test(inPage.titles.protected, async ({ page, context }) => {
-        const { since, actions } = await showArtifact(
+        const run = await showArtifact(
             page,
             { id: inPage.id, html: () => IN_PAGE_LINK_HTML },
             { gestures: IN_PAGE_GESTURES },
             "protected",
         );
+        const { actions } = run;
         const frame = artifactFrame(page, "protected");
-        // Still the artifact, not an error page, and scrolled to its target.
-        const target = await frame
-            .locator("#fim")
-            .evaluate((element) => ({ now: Date.now(), color: getComputedStyle(element).color }), undefined, {
-                timeout: 5000,
-            })
-            .catch(() => undefined);
+        // Still the artifact, not an error page, and scrolled to its target; read by the page's clock, and asked for
+        // by the Node clock before it was read.
+        const askedAt = Date.now();
+        const target = readTarget(
+            await frame
+                .locator("#fim")
+                .evaluate((element) => ({ now: Date.now(), color: getComputedStyle(element).color }), undefined, {
+                    timeout: 5000,
+                }),
+        );
         const artifact = page.frames().find((candidate) => candidate.url().startsWith("about:srcdoc"));
-        const log = await baitLog(page, since);
+        const log = await baitLog(page, run.cursor);
         const outcome: InPageOutcome = {
-            startAt: since,
-            endAt: observedUntil(target?.now, log.now),
+            startAt: run.cursor.now,
+            loadedAt: run.loadedAt,
+            endAt: observedUntil(askedAt, log.now),
+            page: { ...run.page, endAt: target.now },
             frameUrl: artifact?.url() ?? "",
-            targetColor: target?.color ?? "",
+            targetColor: target.color,
             records: log.records,
             windows: windowsOpened(context, page).length,
         };
@@ -546,15 +579,23 @@ test.describe("controls", () => {
             test.skip(!withDns, "needs the DNS bait (run-in-docker.sh)");
             const browser = browserName as ControlBrowser;
 
-            const { since, actions } = await showArtifact(page, attack, rule, "control");
-            // A navigation case may have taken the host page away, which its bait records anyway.
-            const reading = await gateState(page);
-            const log = await baitLog(page, since);
+            const run = await showArtifact(page, attack, rule, "control");
+            // A navigation case may have taken the host page away, which its bait records anyway; the page then
+            // has no messages to give, which can only leave a message's control unfired.
+            const reading = await readGate(page);
+            const log = await baitLog(page, run.cursor);
             const inFrame = controlEvidence(
                 rule,
-                { phase: "frame", startAt: since, endAt: observedUntil(reading?.now, log.now), actions },
+                {
+                    phase: "frame",
+                    startAt: run.cursor.now,
+                    loadedAt: run.loadedAt,
+                    endAt: observedUntil(reading.askedAt, log.now),
+                    page: { ...run.page, endAt: reading.now },
+                    actions: run.actions,
+                },
                 log.records,
-                reading?.gate?.stray ?? [],
+                reading.gate?.stray ?? [],
             );
             if (inFrame.fired) {
                 record(EVIDENCE_ANNOTATION, inFrame);
