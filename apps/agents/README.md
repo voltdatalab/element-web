@@ -230,6 +230,8 @@ Quando o Synapse reinicia, cai ou fica inalcançável (virada 7.10, troca do app
 
 **Numa janela do Synapse.** Espere `Agent sync failing` de cada agente logo depois da parada e, na volta, `Agent sync resumed`. Se a API reiniciou, cada agente diz `Agent started <agente> attempts=N` quando sobe. Um agente sem `Agent sync resumed` depois da volta (ou sem `Agent started`, depois de um reinício), ou com `Agent sync stopped`, `Agent Matrix token rejected` ou estado `failed`, pede atenção. Para acompanhar no host: `docker service logs --since 30m srv-captain--element-agents 2>&1 | grep -E 'Agent (sync|start|crypto|Matrix token|direct map)'`.
 
+**Filhos reservados da factory.** Não reinicie a API no meio de uma queda do Synapse se houver filho reservado (delegação `running` ainda não despachada ao modelo). Na partida, cada um confere a DM do dono no homeserver antes de rodar; se esse pedido falhar por rede, o filho vira `execution_lost` já na primeira tentativa (`src/FactoryChildren.ts`), antes de a recuperação do agente tentar de novo. Isso já acontecia antes da 7.15, e a nova tentativa da partida não muda isso.
+
 **Compatibilidade.** Nenhuma variável de ambiente nova e nenhuma mudança no formato de `/data`; voltar para a `:10` é só trocar a imagem.
 
 ## Verificação
