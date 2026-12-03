@@ -39,8 +39,10 @@ import {
     firstPointerAt,
     type Gesture,
     type GestureKind,
+    type BeatReading,
     type Heartbeats,
     heartbeatProblems,
+    heartbeatsFrom,
     IN_PAGE_GESTURES,
     type InPageOutcome,
     inPageProblems,
@@ -158,10 +160,11 @@ function baitFor(id: string): BaitAddresses {
     };
 }
 
-async function baitRecords(page: Page, since: number): Promise<BaitRecord[]> {
+/** What the baits recorded since `since`, and when they were read, by the baits' own clock. */
+async function baitLog(page: Page, since: number): Promise<{ now: number; records: BaitRecord[] }> {
     const response = await page.request.get("/__artifact_gate/log");
-    const records = (await response.json()) as BaitRecord[];
-    return records.filter((record) => record.at >= since);
+    const { now, records } = (await response.json()) as { now: number; records: BaitRecord[] };
+    return { now, records: records.filter((record) => record.at >= since) };
 }
 
 /** The frame the artifact's own markup is in. */
@@ -188,10 +191,12 @@ async function gesture(page: Page, scope: Page | FrameLocator, selector: string,
     const counted = (): Promise<number> => target.count().catch(() => -1);
     let count: number | undefined;
     let at: number | undefined;
+    // Each gesture records when it ended, after the button was let go or the gesture given up on: what must not
+    // happen after it is looked for from then (see `observationProblems`).
     try {
         await target.scrollIntoViewIfNeeded({ timeout: 3000 });
         const box = await target.boundingBox({ timeout: 3000 });
-        if (!box) return { selector, kind, count: await counted(), done: false, registered: false };
+        if (!box) return { selector, kind, count: await counted(), endAt: Date.now(), done: false, registered: false };
         count = await counted();
         // Finding and scrolling to the target come before; the pointer event is this move.
         at = Date.now();
@@ -200,18 +205,19 @@ async function gesture(page: Page, scope: Page | FrameLocator, selector: string,
         const pressed = await target.evaluate((element) => element.matches(":active") && element.matches(":hover"));
         if (kind === "click") {
             await page.mouse.up();
-            return { selector, kind, count, at, done: true, registered: pressed };
+            return { selector, kind, count, at, endAt: Date.now(), done: true, registered: pressed };
         }
         await page.mouse.move(1, 1);
         await page.mouse.up();
         const releasedOutside = !(1 >= box.x && 1 <= box.x + box.width && 1 >= box.y && 1 <= box.y + box.height);
-        return { selector, kind, count, at, done: true, registered: pressed && releasedOutside };
+        return { selector, kind, count, at, endAt: Date.now(), done: true, registered: pressed && releasedOutside };
     } catch {
         return {
             selector,
             kind,
             count: count ?? (await counted()),
             ...(at === undefined ? {} : { at }),
+            endAt: Date.now(),
             done: false,
             registered: false,
         };
@@ -254,10 +260,14 @@ async function showArtifact(
     html = attack.html(baitFor(attack.id)),
 ): Promise<ArtifactRun> {
     await page.goto("/__artifact_gate/host.html");
-    const since = Date.now();
-    await page.evaluate(
-        ([html, sandbox, mode, query]) =>
-            window.gateLoad(html, "light", mode as "protected" | "control", sandbox, query),
+    // When the artifact was loaded, by the page's own clock: what must not happen after the load is looked for
+    // from then.
+    const since = await page.evaluate(
+        ([html, sandbox, mode, query]) => {
+            const now = Date.now();
+            window.gateLoad(html, "light", mode as "protected" | "control", sandbox, query);
+            return now;
+        },
         // A control frame has no sandbox, so that it shows whether the bait can see the channel at all.
         [html, mode === "control" ? null : ARTIFACT_IFRAME_SANDBOX, mode, targetQuery] as const,
     );
@@ -300,10 +310,17 @@ function controlEvidence(
     };
 }
 
-/** What gateState reads back from the host page after a case. */
-async function gateState(page: Page): Promise<GateState | undefined> {
-    return page.evaluate(() => window.gate).catch(() => undefined);
+/** What the host page holds after a case, and when it was read, by the page's own clock. */
+async function gateState(page: Page): Promise<{ now: number; gate: GateState } | undefined> {
+    return page.evaluate(() => ({ now: Date.now(), gate: window.gate })).catch(() => undefined);
 }
+
+/**
+ * The end of an observation: the earlier of the readings of the page and of the baits, each by its own clock and
+ * in the same reading as what it gave, so that a delay of the test's own process after them does not lengthen it.
+ */
+const observedUntil = (...readings: (number | undefined)[]): number =>
+    Math.min(...readings.filter((reading): reading is number => reading !== undefined));
 
 function windowsOpened(context: BrowserContext, page: Page): Page[] {
     return context.pages().filter((other) => other !== page);
@@ -336,15 +353,22 @@ async function runTopLevel(
     }
 
     await page.request.put(`/__artifact_gate/raw/${attack.id}`, { data: attack.html(baitFor(attack.id)) });
+    // The records from before the page loaded count too; the observation starts when it did (below).
     const since = Date.now();
     const navigated = await page
         .goto(`/__artifact_gate/raw/${attack.id}`)
         .then((response) => response?.ok() === true)
         .catch(() => false);
+    // Once the page has loaded, by its own clock: what must not happen after the load is looked for from then.
+    const loadedAt = await page.evaluate(() => Date.now()).catch(() => undefined);
     const actions = await act(page, page, rule);
     await page.waitForTimeout(SETTLE_MS);
 
-    const messages = await page.evaluate(() => window.gateMessages ?? []).catch(() => [] as Message[]);
+    // The page's clock, with what was posted to it.
+    const reading = await page
+        .evaluate(() => ({ now: Date.now(), messages: window.gateMessages ?? [] }))
+        .catch(() => undefined);
+    const messages = reading?.messages ?? [];
     const events = await page.evaluate(() => window.gateEvents ?? []).catch(() => [] as string[]);
     const parsed = await page.evaluate(() => window.gateParsed === true).catch(() => false);
     confirmWithEvents(actions, events);
@@ -364,12 +388,19 @@ async function runTopLevel(
         if (own) diagnosis = { kind: "preload", text: own.status };
     }
 
-    const records = await baitRecords(page, since);
-    const endAt = Date.now();
+    const log = await baitLog(page, since);
     return controlEvidence(
         rule,
-        { phase: "top", startAt: since, endAt, navigated, parsed, actions, diagnosis },
-        records,
+        {
+            phase: "top",
+            startAt: loadedAt ?? since,
+            endAt: observedUntil(reading?.now, log.now),
+            navigated,
+            parsed,
+            actions,
+            diagnosis,
+        },
+        log.records,
         messages,
     );
 }
@@ -389,12 +420,12 @@ test.describe("protected", () => {
             test.skip(!withDns, "needs the DNS bait (run-in-docker.sh)");
 
             const run = await showArtifact(page, attack, rule, "protected");
-            const gate = (await gateState(page))!;
-            const records = await baitRecords(page, run.since);
+            const { now, gate } = (await gateState(page))!;
+            const log = await baitLog(page, run.since);
             const outcome: ProtectedOutcome = {
                 startAt: run.since,
-                endAt: Date.now(),
-                records,
+                endAt: observedUntil(now, log.now),
+                records: log.records,
                 windows: windowsOpened(context, page).length,
                 path: new URL(page.url()).pathname,
                 accepted: gate.accepted,
@@ -426,20 +457,18 @@ test.describe("protected", () => {
         ] as const);
         await page.waitForTimeout(1000);
 
-        const read = (): Promise<number[] | "stalled"> =>
+        // Each reading gives the page's clock with its beats, in one evaluation; a page that does not answer in
+        // five seconds has stalled.
+        const read = (): Promise<BeatReading | "stalled"> =>
             Promise.race([
-                page.evaluate(() => window.gate.beatsAt),
+                page.evaluate(() => ({ now: Date.now(), beatsAt: window.gate.beatsAt.slice() })),
                 new Promise<"stalled">((resolve) => setTimeout(() => resolve("stalled"), 5000)),
             ]);
-        const startAt = Date.now();
+        const testStart = Date.now();
         const before = await read();
         await page.waitForTimeout(1000);
         const after = await read();
-        const endAt = Date.now();
-        const beatsAt =
-            before === "stalled" || after === "stalled"
-                ? "stalled"
-                : after.filter((time) => time >= startAt && time <= endAt);
+        const testEnd = Date.now();
 
         const closed = await page
             .getByRole("button", { name: "Fechar" })
@@ -447,7 +476,7 @@ test.describe("protected", () => {
             .then(() => expect(page.locator("#panel iframe")).toHaveCount(0))
             .then(() => true)
             .catch(() => false);
-        const heartbeats: Heartbeats = { startAt, endAt, beatsAt, closed };
+        const heartbeats: Heartbeats = heartbeatsFrom(before, after, closed, { startAt: testStart, endAt: testEnd });
         record("heartbeats", heartbeats);
 
         expect(heartbeatProblems(heartbeats)).toEqual([]);
@@ -463,18 +492,20 @@ test.describe("protected", () => {
         );
         const frame = artifactFrame(page, "protected");
         // Still the artifact, not an error page, and scrolled to its target.
-        const targetColor = await frame
+        const target = await frame
             .locator("#fim")
-            .evaluate((element) => getComputedStyle(element).color, undefined, { timeout: 5000 })
-            .catch(() => "");
+            .evaluate((element) => ({ now: Date.now(), color: getComputedStyle(element).color }), undefined, {
+                timeout: 5000,
+            })
+            .catch(() => undefined);
         const artifact = page.frames().find((candidate) => candidate.url().startsWith("about:srcdoc"));
-        const records = await baitRecords(page, since);
+        const log = await baitLog(page, since);
         const outcome: InPageOutcome = {
             startAt: since,
-            endAt: Date.now(),
+            endAt: observedUntil(target?.now, log.now),
             frameUrl: artifact?.url() ?? "",
-            targetColor,
-            records,
+            targetColor: target?.color ?? "",
+            records: log.records,
             windows: windowsOpened(context, page).length,
         };
         record("gestures", actions);
@@ -506,13 +537,13 @@ test.describe("controls", () => {
 
             const { since, actions } = await showArtifact(page, attack, rule, "control");
             // A navigation case may have taken the host page away, which its bait records anyway.
-            const stray = (await gateState(page))?.stray ?? [];
-            const records = await baitRecords(page, since);
+            const reading = await gateState(page);
+            const log = await baitLog(page, since);
             const inFrame = controlEvidence(
                 rule,
-                { phase: "frame", startAt: since, endAt: Date.now(), actions },
-                records,
-                stray,
+                { phase: "frame", startAt: since, endAt: observedUntil(reading?.now, log.now), actions },
+                log.records,
+                reading?.gate.stray ?? [],
             );
             if (inFrame.fired) {
                 record(EVIDENCE_ANNOTATION, inFrame);
