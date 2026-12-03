@@ -10,33 +10,10 @@ import { type ClientWidgetApi } from "matrix-widget-api";
 import { type MatrixClient } from "matrix-js-sdk/src/matrix";
 
 import SdkConfig from "./SdkConfig";
-import { ElementWidgetActions } from "./stores/widgets/ElementWidgetActions";
+import { OpenIdRequester, refuseOpenIdToken } from "./OpenIdGate";
 
 export function getConfigLivestreamUrl(): string | undefined {
     return SdkConfig.get("audio_stream_url");
-}
-
-// Dummy rtmp URL used to signal that we want a special audio-only stream
-const AUDIOSTREAM_DUMMY_URL = "rtmp://audiostream.dummy/";
-
-async function createLiveStream(matrixClient: MatrixClient, roomId: string): Promise<void> {
-    const openIdToken = await matrixClient.getOpenIdToken();
-
-    const url = getConfigLivestreamUrl() + "/createStream";
-
-    const response = await window.fetch(url, {
-        method: "POST",
-        headers: {
-            "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-            room_id: roomId,
-            openid_token: openIdToken,
-        }),
-    });
-
-    const respBody = await response.json();
-    return respBody["stream_id"];
 }
 
 export async function startJitsiAudioLivestream(
@@ -44,9 +21,7 @@ export async function startJitsiAudioLivestream(
     widgetApi: ClientWidgetApi,
     roomId: string,
 ): Promise<void> {
-    const streamId = await createLiveStream(matrixClient, roomId);
-
-    await widgetApi.transport.send(ElementWidgetActions.StartLiveStream, {
-        rtmpStreamKey: AUDIOSTREAM_DUMMY_URL + streamId,
-    });
+    // Creating the stream would hand the livestream service a Matrix OpenID token, which this Element gives only to its
+    // agents API (see OpenIdGate), so the stream is never created and the widget is never told to start it.
+    throw refuseOpenIdToken(OpenIdRequester.Livestream);
 }

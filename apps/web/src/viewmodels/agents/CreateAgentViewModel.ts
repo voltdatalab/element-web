@@ -16,6 +16,7 @@ import { setDMRoom } from "../../Rooms";
 import defaultDispatcher from "../../dispatcher/dispatcher";
 import { Action } from "../../dispatcher/actions";
 import type { ViewRoomPayload } from "../../dispatcher/payloads/ViewRoomPayload";
+import { fetchAgentsApi } from "../../OpenIdGate";
 
 interface Props {
     matrixClient: MatrixClient;
@@ -26,18 +27,6 @@ interface Draft {
     key: string;
     name: string;
     description: string;
-}
-
-/** How long to wait for the homeserver's OpenID token before offering a retry. */
-const OPENID_TIMEOUT_MS = 30_000;
-
-/** `promise`, or a rejection once `ms` pass without it settling: the homeserver may never answer. */
-function within<T>(promise: Promise<T>, ms: number): Promise<T> {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const deadline = new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(() => reject(new Error("openid_timeout")), ms);
-    });
-    return Promise.race([promise, deadline]).finally(() => clearTimeout(timer));
 }
 
 /** Owns a recoverable creation request, joining and opening its confirmed Matrix DM. */
@@ -99,19 +88,12 @@ export class CreateAgentViewModel extends BaseViewModel<CreateAgentSnapshot, Pro
         try {
             // The API only needs to know who the owner is. A Matrix OpenID token proves that and nothing more: it cannot
             // act for the owner and expires within the hour, so the session's access token never leaves the client.
-            // Each attempt asks for a new one, because the API accepts a token once, and waits for it at most 30 s.
-            const { access_token: openId } = await within(this.props.matrixClient.getOpenIdToken(), OPENID_TIMEOUT_MS);
-            this.controller.signal.throwIfAborted();
-            if (typeof openId !== "string" || !openId) throw new Error("openid_unavailable");
-            const response = await fetch("/clawdia/agents", {
-                method: "POST",
-                headers: {
-                    "Content-Type": "application/json",
-                    "Authorization": `MatrixOpenID ${openId}`,
-                    "Idempotency-Key": this.request.key,
-                },
+            // The OpenID gate asks for a new one on each attempt, because the API accepts a token once, waits for it at
+            // most 30 s, and sends nothing once the dialog has closed.
+            const response = await fetchAgentsApi(this.props.matrixClient, "/clawdia/agents", {
+                headers: { "Content-Type": "application/json", "Idempotency-Key": this.request.key },
                 body: JSON.stringify({ name: this.request.name, description: this.request.description }),
-                signal: AbortSignal.any([this.controller.signal, AbortSignal.timeout(90_000)]),
+                signal: this.controller.signal,
             });
             if (!response.ok) throw new Error("provisioning_failed");
             const result = (await response.json()) as { roomId: string; userId: string; status: string };

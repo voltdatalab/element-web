@@ -11,7 +11,7 @@ import { vi, describe, beforeEach, it, expect } from "vitest";
 import { type MatrixClient, RoomNameType } from "matrix-js-sdk/src/matrix";
 import { mockPlatformPeg } from "test-utils";
 
-import { createClientWithCreds } from "./createMatrixClient";
+import { createClientWithCreds, createMatrixClient } from "./createMatrixClient";
 import PlatformPeg from "../PlatformPeg";
 
 describe("createMatrixClient", () => {
@@ -152,6 +152,30 @@ describe("createMatrixClient", () => {
                     expect(roomName).toBe("Inviting Alice and 3 others");
                 });
             });
+        });
+    });
+
+    describe("Matrix OpenID tokens", () => {
+        // This Element gives Matrix OpenID tokens only to its agents API (see OpenIdGate).
+        it("refuses a request for one, and keeps the fetch the caller gives for everything else", async () => {
+            const fetchFn = vi.fn(
+                async () =>
+                    new Response(JSON.stringify({ user_id: "@user:test.dummy" }), {
+                        status: 200,
+                        headers: { "Content-Type": "application/json" },
+                    }),
+            );
+            const guarded = createMatrixClient({
+                baseUrl: "https://test.dummy",
+                userId: "@user:test.dummy",
+                accessToken: "access_token",
+                fetchFn,
+            });
+
+            await expect(guarded.whoami()).resolves.toEqual({ user_id: "@user:test.dummy" });
+            expect(fetchFn).toHaveBeenCalledOnce();
+            await expect(guarded.getOpenIdToken()).rejects.toMatchObject({ httpStatus: 403, errcode: "M_FORBIDDEN" });
+            expect(fetchFn).toHaveBeenCalledOnce();
         });
     });
 

@@ -43,8 +43,10 @@ describe("<SetIdServer />", () => {
         expect(asFragment()).toMatchSnapshot();
     });
 
-    it("should allow setting an identity server", async () => {
-        const { getByLabelText, findByText, getByRole, findByRole } = render(getComponent());
+    // This Element gives Matrix OpenID tokens only to its agents API (see OpenIdGate), so it cannot register with an
+    // identity server: changing it says why, and changes nothing.
+    it("should say why an identity server cannot be set", async () => {
+        const { getByLabelText, findByText, getByRole, queryByText } = render(getComponent());
 
         fetchMock.get("https://identity.example.org/_matrix/identity/v2", {
             body: {},
@@ -59,9 +61,16 @@ describe("<SetIdServer />", () => {
         const identServerField = getByLabelText("Enter a new identity server");
         await userEvent.type(identServerField, "https://identity.example.org");
         await userEvent.click(getByRole("button", { name: "Change" }));
-        await userEvent.click(await findByRole("button", { name: "Continue" }));
 
-        await expect(findByText("Your identity server has been changed")).resolves.toBeVisible();
+        await expect(
+            findByText("Element shares your Matrix identity only with its agents service, so this does not work here."),
+        ).resolves.toBeVisible();
+        expect(queryByText("Your identity server has been changed")).toBeNull();
+        expect(mockClient.getOpenIdToken).not.toHaveBeenCalled();
+        expect(mockClient.setAccountData).not.toHaveBeenCalled();
+        expect(fetchMock.callHistory.calls().map((call) => call.url)).toEqual([
+            "https://identity.example.org/_matrix/identity/v2",
+        ]);
     });
 
     it("should clear input on cancel", async () => {

@@ -15,6 +15,7 @@ import { MatrixClientPeg } from "./MatrixClientPeg";
 import SdkConfig from "./SdkConfig";
 import { type WidgetType } from "./widgets/WidgetType";
 import { parseUrl } from "./utils/UrlUtils";
+import { OpenIdRequester, refuseOpenIdToken } from "./OpenIdGate";
 
 // The version of the integration manager API we're intending to work with
 const imApiVersion = "1.1";
@@ -40,16 +41,6 @@ export default class ScalarAuthClient {
         const configApiUrl = SdkConfig.get("integrations_rest_url");
         const configUiUrl = SdkConfig.get("integrations_ui_url");
         this.isDefaultManager = apiUrl === configApiUrl && configUiUrl === uiUrl;
-    }
-
-    private writeTokenToStore(): void {
-        window.localStorage.setItem("mx_scalar_token_at_" + this.apiUrl, this.scalarToken ?? "");
-        if (this.isDefaultManager) {
-            // We remove the old token from storage to migrate upwards. This is safe
-            // to do because even if the user switches to /app when this is on /develop
-            // they'll at worst register for a new token.
-            window.localStorage.removeItem("mx_scalar_token"); // no-op when not present
-        }
     }
 
     private readTokenFromStore(): string | null {
@@ -163,22 +154,9 @@ export default class ScalarAuthClient {
     }
 
     public registerForToken(): Promise<string> {
-        // Get openid bearer token from the HS as the first part of our dance
-        return MatrixClientPeg.safeGet()
-            .getOpenIdToken()
-            .then((tokenObject) => {
-                // Now we can send that to scalar and exchange it for a scalar token
-                return this.exchangeForScalarToken(tokenObject);
-            })
-            .then((token) => {
-                // Validate it (this mostly checks to see if the IM needs us to agree to some terms)
-                return this.checkToken(token);
-            })
-            .then((token) => {
-                this.scalarToken = token;
-                this.writeTokenToStore();
-                return token;
-            });
+        // Registering would hand the integration manager a Matrix OpenID token, which this Element gives only to its
+        // agents API (see OpenIdGate). A scalar token stored before keeps working until the manager rejects it.
+        return Promise.reject(refuseOpenIdToken(OpenIdRequester.IntegrationManager));
     }
 
     public async exchangeForScalarToken(openidTokenObject: IOpenIDToken): Promise<string> {

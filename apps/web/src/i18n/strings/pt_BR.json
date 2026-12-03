@@ -3920,5 +3920,10 @@
         "description": "Descrição (opcional)",
         "preparing": "Preparando seu agente…",
         "retry_error": "Não foi possível abrir a conversa. Tente novamente para continuar criando o mesmo agente."
+    },
+    "clawdia_openid": {
+        "refused": "O %(brand)s só entrega a sua identidade Matrix ao serviço de agentes; por isso isto não funciona aqui.",
+        "widget_description": "Este widget pediu para verificar a sua identidade. O %(brand)s só entrega a sua identidade Matrix ao serviço de agentes; o widget não vai recebê-la e pode não funcionar:",
+        "widget_title": "Identidade não compartilhada"
     }
 }

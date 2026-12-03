@@ -19,6 +19,7 @@ import SettingsStore from "../settings/SettingsStore";
 import MultiInviter, { type CompletionStates } from "./MultiInviter";
 import AskInviteAnywayDialog from "../components/views/dialogs/AskInviteAnywayDialog";
 import ConfirmUserActionDialog from "../components/views/dialogs/ConfirmUserActionDialog";
+import IdentityAuthClient from "../IdentityAuthClient";
 
 const ROOMID = "!room:server";
 
@@ -260,6 +261,23 @@ describe("MultiInviter", () => {
             expect(inviter.getErrorText("foo@bar.com")).toMatchInlineSnapshot(
                 `"Cannot invite user by email without an identity server. You can connect to one under "Settings"."`,
             );
+        });
+
+        it("should say why an invite by e-mail does not work in this Element", async () => {
+            // The identity server gets no token: this Element gives Matrix OpenID tokens only to its agents API (see
+            // OpenIdGate). The SDK asks the identity server client for one before an invite by e-mail.
+            window.localStorage.clear();
+            vi.mocked(client.getIdentityServerUrl).mockReturnValue("https://identity.test");
+            client.inviteByEmail = vi.fn(async () => {
+                await new IdentityAuthClient().getAccessToken();
+                return {};
+            });
+            await inviter.invite(["foo@bar.com"]);
+            expect(inviter.getCompletionState("foo@bar.com")).toBe("error");
+            expect(inviter.getErrorText("foo@bar.com")).toMatchInlineSnapshot(
+                `"Element shares your Matrix identity only with its agents service, so this does not work here."`,
+            );
+            expect(client.getOpenIdToken).not.toHaveBeenCalled();
         });
 
         it("should ask if user wants to unban user if they have permission", async () => {

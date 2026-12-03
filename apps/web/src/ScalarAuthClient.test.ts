@@ -16,6 +16,7 @@ import { stubClient } from "test-utils";
 import ScalarAuthClient from "./ScalarAuthClient";
 import SdkConfig from "./SdkConfig";
 import { WidgetType } from "./widgets/WidgetType";
+import { OpenIdRequester } from "./OpenIdGate";
 
 describe("ScalarAuthClient", function () {
     const apiUrl = "https://test.com/api";
@@ -33,29 +34,21 @@ describe("ScalarAuthClient", function () {
         client = stubClient();
     });
 
-    it("should request a new token if the old one fails", async function () {
+    // This Element gives Matrix OpenID tokens only to its agents API (see OpenIdGate), so it never registers.
+    it("refuses to register with the integration manager, without asking for an OpenID token", async function () {
         const sac = new ScalarAuthClient(apiUrl + 0, uiUrl);
-
-        fetchMock.get("https://test.com/api0/account?scalar_token=brokentoken&v=1.1", {
-            body: { message: "Invalid token" },
-        });
-
-        fetchMock.get("https://test.com/api0/account?scalar_token=wokentoken&v=1.1", {
-            body: { user_id: client.getUserId() },
-        });
-
         client.getOpenIdToken = vi.fn().mockResolvedValue(tokenObject);
+        const exchange = vi.spyOn(sac, "exchangeForScalarToken");
 
-        sac.exchangeForScalarToken = vi.fn((arg) => {
-            return Promise.resolve(arg === tokenObject ? "wokentoken" : "othertoken");
+        await expect(sac.connect()).rejects.toMatchObject({
+            name: "OpenIdTokenRefusedError",
+            requester: OpenIdRequester.IntegrationManager,
         });
 
-        await sac.connect();
-
-        expect(sac.exchangeForScalarToken).toHaveBeenCalledWith(tokenObject);
-        expect(sac.hasCredentials).toBeTruthy();
-        // @ts-ignore private property
-        expect(sac.scalarToken).toEqual("wokentoken");
+        expect(client.getOpenIdToken).not.toHaveBeenCalled();
+        expect(exchange).not.toHaveBeenCalled();
+        expect(fetchMock.callHistory.calls()).toEqual([]);
+        expect(sac.hasCredentials()).toBe(false);
     });
 
     describe("exchangeForScalarToken", () => {
@@ -90,39 +83,34 @@ describe("ScalarAuthClient", function () {
         });
     });
 
-    describe("registerForToken", () => {
-        it("should call `termsInteractionCallback` upon M_TERMS_NOT_SIGNED error", async () => {
+    describe("a scalar token stored before", () => {
+        it("still works, agreeing to new terms through `termsInteractionCallback`", async () => {
+            window.localStorage.setItem("mx_scalar_token_at_https://test.com/api4", "testtoken1");
             const sac = new ScalarAuthClient(apiUrl + 4, uiUrl);
             const termsInteractionCallback = vi.fn();
             sac.setTermsInteractionCallback(termsInteractionCallback);
             fetchMock.get("https://test.com/api4/account?scalar_token=testtoken1&v=1.1", {
                 body: { errcode: "M_TERMS_NOT_SIGNED" },
             });
-            sac.exchangeForScalarToken = vi.fn(() => Promise.resolve("testtoken1"));
             vi.mocked(client.getTerms).mockResolvedValue({ policies: {} });
 
-            await expect(sac.registerForToken()).resolves.toBe("testtoken1");
+            await expect(sac.getScalarToken()).resolves.toBe("testtoken1");
         });
 
-        it("should throw upon non-20x code", async () => {
-            const sac = new ScalarAuthClient(apiUrl + 5, uiUrl);
-            fetchMock.get("https://test.com/api5/account?scalar_token=testtoken2&v=1.1", {
-                body: { errcode: "SERVER_IS_SAD" },
-                status: 500,
-            });
-            sac.exchangeForScalarToken = vi.fn(() => Promise.resolve("testtoken2"));
+        it.each([
+            ["the manager fails", 5, { status: 500, body: { errcode: "SERVER_IS_SAD" } }],
+            ["the manager names nobody", 6, { body: {} }],
+        ])("is not replaced when %s: registering is refused", async (_case, n, answer) => {
+            window.localStorage.setItem(`mx_scalar_token_at_https://test.com/api${n}`, "testtoken");
+            const sac = new ScalarAuthClient(apiUrl + n, uiUrl);
+            fetchMock.get(`https://test.com/api${n}/account?scalar_token=testtoken&v=1.1`, answer);
+            client.getOpenIdToken = vi.fn().mockResolvedValue(tokenObject);
 
-            await expect(sac.registerForToken()).rejects.toBeTruthy();
-        });
-
-        it("should throw if user_id is missing from response", async () => {
-            const sac = new ScalarAuthClient(apiUrl + 6, uiUrl);
-            fetchMock.get("https://test.com/api6/account?scalar_token=testtoken3&v=1.1", {
-                body: {},
-            });
-            sac.exchangeForScalarToken = vi.fn(() => Promise.resolve("testtoken3"));
-
-            await expect(sac.registerForToken()).rejects.toThrow("Missing user_id in response");
+            await expect(sac.getScalarToken()).rejects.toMatchObject({ name: "OpenIdTokenRefusedError" });
+            expect(client.getOpenIdToken).not.toHaveBeenCalled();
+            expect(fetchMock.callHistory.calls().map((call) => new URL(call.url).pathname)).toEqual([
+                `/api${n}/account`,
+            ]);
         });
     });
 

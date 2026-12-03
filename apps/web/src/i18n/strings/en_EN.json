@@ -458,6 +458,11 @@
         "create": "Create agent",
         "retry_error": "We could not open the conversation. Try again to continue creating the same agent."
     },
+    "clawdia_openid": {
+        "refused": "%(brand)s shares your Matrix identity only with its agents service, so this does not work here.",
+        "widget_description": "This widget asked to verify your identity. %(brand)s shares your Matrix identity only with its agents service, so the widget will not get it and may not work:",
+        "widget_title": "Identity not shared"
+    },
     "common": {
         "access_token": "Access Token",
         "accessibility": "Accessibility",
@@ -4143,11 +4148,6 @@
         "modal_data_warning": "The data below is shared with %(widgetDomain)s",
         "modal_title_default": "Modal Widget",
         "no_name": "Unknown App",
-        "open_id_permissions_dialog": {
-            "remember_selection": "Remember this",
-            "starting_text": "The widget will verify your user ID, but won't be able to perform actions for you:",
-            "title": "Allow this widget to verify your identity"
-        },
         "popout": "Popout widget",
         "set_room_layout": "Set layout for everyone",
         "shared_data_avatar": "Your profile picture URL",

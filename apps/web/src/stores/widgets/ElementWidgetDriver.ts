@@ -9,7 +9,6 @@
 import {
     type Capability,
     EventDirection,
-    type IOpenIDCredentials,
     type IOpenIDUpdate,
     type ISendDelayedEventDetails,
     type ISendEventDetails,
@@ -54,7 +53,6 @@ import { MatrixClientPeg } from "../../MatrixClientPeg";
 import Modal from "../../Modal";
 import WidgetOpenIDPermissionsDialog from "../../components/views/dialogs/WidgetOpenIDPermissionsDialog";
 import WidgetCapabilitiesPromptDialog from "../../components/views/dialogs/WidgetCapabilitiesPromptDialog";
-import { OIDCState } from "./WidgetPermissionStore";
 import { WidgetType } from "../../widgets/WidgetType";
 import { CHAT_EFFECTS } from "../../effects";
 import { containsEmoji } from "../../effects/utils";
@@ -67,6 +65,7 @@ import { toWidgetDescriptor } from "../../modules/WidgetLifecycleApi";
 import SettingsStore from "../../settings/SettingsStore";
 import { mediaFromMxc } from "../../customisations/Media";
 import SdkConfig from "../../SdkConfig.ts";
+import { OpenIdRequester, refuseOpenIdToken } from "../../OpenIdGate";
 
 function getRememberedCapabilitiesForWidget(widget: Widget): Capability[] {
     return JSON.parse(localStorage.getItem(`widget_${widget.id}_approved_caps`) || "[]");
@@ -75,6 +74,9 @@ function getRememberedCapabilitiesForWidget(widget: Widget): Capability[] {
 function setRememberedCapabilitiesForWidget(widget: Widget, caps: Capability[]): void {
     localStorage.setItem(`widget_${widget.id}_approved_caps`, JSON.stringify(caps));
 }
+
+/** Widgets (by room and ID) whose request for the person's identity was already explained in this page load. */
+const explainedIdentityRefusals = new Set<string>();
 
 const normalizeTurnServer = ({ urls, username, credential }: IClientTurnServer): ITurnServer => ({
     uris: urls,
@@ -240,13 +242,7 @@ export class ElementWidgetDriver extends WidgetDriver {
                 );
             }
 
-            // To always allow OIDC requests for element call, the widgetPermissionStore is used:
-            SDKContextClass.instance.widgetPermissionStore.setOIDCState(
-                forWidget,
-                forWidgetKind,
-                inRoomId,
-                OIDCState.Allowed,
-            );
+            // Unlike upstream, Element Call is not trusted with the person's identity: see askOpenID.
         }
     }
 
@@ -661,48 +657,15 @@ export class ElementWidgetDriver extends WidgetDriver {
     }
 
     public async askOpenID(observer: SimpleObservable<IOpenIDUpdate>): Promise<void> {
-        // Try the new module API first, then fall back to legacy path
-        const approved = await ModuleApi.instance.widgetLifecycle.preapproveIdentity(
-            toWidgetDescriptor(this.forWidget, this.inRoomId),
-        );
-
-        if (approved) {
-            return observer.update({
-                state: OpenIDRequestState.Allowed,
-                token: await MatrixClientPeg.safeGet().getOpenIdToken(),
-            });
-        }
-
-        const oidcState = SDKContextClass.instance.widgetPermissionStore.getOIDCState(
-            this.forWidget,
-            this.forWidgetKind,
-            this.inRoomId,
-        );
-
-        const getToken = (): Promise<IOpenIDCredentials> => {
-            return MatrixClientPeg.safeGet().getOpenIdToken();
-        };
-
-        if (oidcState === OIDCState.Denied) {
-            return observer.update({ state: OpenIDRequestState.Blocked });
-        }
-        if (oidcState === OIDCState.Allowed) {
-            return observer.update({ state: OpenIDRequestState.Allowed, token: await getToken() });
-        }
-
-        observer.update({ state: OpenIDRequestState.PendingUserConfirmation });
-
-        const { finished } = Modal.createDialog(WidgetOpenIDPermissionsDialog, {
-            widget: this.forWidget,
-            widgetKind: this.forWidgetKind,
-            inRoomId: this.inRoomId,
-        });
-        const [confirm] = await finished;
-        if (!confirm) {
-            observer.update({ state: OpenIDRequestState.Blocked });
-        } else {
-            observer.update({ state: OpenIDRequestState.Allowed, token: await getToken() });
-        }
+        // A Matrix OpenID token proves the account to whoever holds it, and this Element gives one only to its agents API
+        // (see OpenIdGate). Every widget is refused, Element Call and Jitsi included, whatever a module or a remembered
+        // choice would say, and gets the protocol's "blocked" answer, as when someone declines. The person is told once.
+        refuseOpenIdToken(OpenIdRequester.Widget);
+        observer.update({ state: OpenIDRequestState.Blocked });
+        const widget = `${this.inRoomId ?? ""} ${this.forWidget.id}`;
+        if (explainedIdentityRefusals.has(widget)) return;
+        explainedIdentityRefusals.add(widget);
+        Modal.createDialog(WidgetOpenIDPermissionsDialog, { widget: this.forWidget });
     }
 
     public async navigate(uri: string): Promise<void> {

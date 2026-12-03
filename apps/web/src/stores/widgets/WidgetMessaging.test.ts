@@ -43,6 +43,7 @@ import {
     WidgetApiFromWidgetAction,
 } from "matrix-widget-api";
 import type * as MatrixWidgetApi from "matrix-widget-api";
+import fetchMock from "@fetch-mock/vitest";
 import { waitFor } from "test-utils-rtl";
 import { stubClient, mkRoom, mkEvent } from "test-utils";
 
@@ -60,7 +61,7 @@ import { ElementWidgetActions, type IViewRoomApiRequest } from "./ElementWidgetA
 import { ElementWidgetCapabilities } from "./ElementWidgetCapabilities";
 import { WidgetType } from "../../widgets/WidgetType";
 import { IntegrationManagers } from "../../integrations/IntegrationManagers";
-import { type IntegrationManagerInstance } from "../../integrations/IntegrationManagerInstance";
+import { IntegrationManagerInstance, Kind } from "../../integrations/IntegrationManagerInstance";
 
 vi.mock("matrix-widget-api", async () => {
     const actual = await vi.importActual<typeof MatrixWidgetApi>("matrix-widget-api");
@@ -756,5 +757,48 @@ describe("WidgetMessaging action handling for stickerpicker", () => {
             expect(messaging.transport.reply).toHaveBeenCalledWith(ev.detail, {});
             expect(openIntegrationManager).toHaveBeenCalledWith(room, `type_my_integ_type`, "my_integ_id");
         });
+    });
+});
+
+describe("WidgetMessaging for a widget of the integration manager", () => {
+    let client: MockedObject<MatrixClient>;
+    let widget: WidgetMessaging;
+
+    beforeEach(() => {
+        window.localStorage.clear();
+        stubClient();
+        client = vi.mocked(MatrixClientPeg.safeGet());
+        const manager = new IntegrationManagerInstance(Kind.Config, "https://scalar.test/api", "https://scalar.test");
+        vi.spyOn(IntegrationManagers.sharedInstance(), "hasManager").mockReturnValue(true);
+        vi.spyOn(IntegrationManagers.sharedInstance(), "getPrimaryManager").mockReturnValue(manager);
+        const app: IApp = {
+            id: "scalar-widget",
+            creatorUserId: "@alice:example.org",
+            type: "m.custom",
+            url: "https://scalar.test/api/widgets/generic.html",
+            roomId: "!1:example.org",
+        };
+        widget = new WidgetMessaging(new ElementWidget(app), {
+            app,
+            room: mkRoom(client, "!1:example.org"),
+            userId: "@alice:example.org",
+            creatorUserId: "@alice:example.org",
+            waitForIframeLoad: true,
+            userWidget: false,
+        });
+    });
+
+    afterEach(() => {
+        vi.restoreAllMocks();
+    });
+
+    // This Element gives Matrix OpenID tokens only to its agents API (see OpenIdGate), so it cannot register with the
+    // integration manager for the scalar_token its widgets used to get.
+    it("loads the widget without a scalar token, without asking for an OpenID token", async () => {
+        await expect(widget.prepare()).resolves.toBeUndefined();
+
+        expect(new URL(widget.embedUrl).searchParams.has("scalar_token")).toBe(false);
+        expect(client.getOpenIdToken).not.toHaveBeenCalled();
+        expect(fetchMock.callHistory.calls()).toEqual([]);
     });
 });

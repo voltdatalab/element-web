@@ -17,6 +17,7 @@ import SettingsStore from "../settings/SettingsStore";
 import AskInviteAnywayDialog from "../components/views/dialogs/AskInviteAnywayDialog";
 import ConfirmUserActionDialog from "../components/views/dialogs/ConfirmUserActionDialog";
 import { openInviteProgressDialog } from "../components/views/dialogs/InviteProgressDialog.tsx";
+import { OpenIdTokenRefusedError } from "../OpenIdGate";
 
 export enum InviteState {
     Invited = "invited",
@@ -374,6 +375,10 @@ export default class MultiInviter {
                             }
                     }
 
+                    if (!errorText && err instanceof OpenIdTokenRefusedError) {
+                        // An invite by e-mail needs an identity server, which this Element cannot use (see OpenIdGate).
+                        errorText = err.message;
+                    }
                     if (!errorText) {
                         errorText = _t("invite|error_unknown");
                     }

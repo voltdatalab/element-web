@@ -254,7 +254,7 @@ get_open_id_token
 Get an openID token for the current user session.
 Request: No parameters
 Response:
- - The openId token object as described in https://spec.matrix.org/v1.2/client-server-api/#post_matrixclientv3useruseridopenidrequest_token
+ - Always an error: this Element gives OpenID tokens only to its agents API (see OpenIdGate).
 
 send_event
 ----------
@@ -295,6 +295,7 @@ import { WidgetType } from "./widgets/WidgetType";
 import { objectClone } from "./utils/objects";
 import { EffectiveMembership, getEffectiveMembership } from "./utils/membership";
 import { SDKContextClass } from "./contexts/SDKContextClass";
+import { OpenIdRequester, refuseOpenIdToken } from "./OpenIdGate";
 
 enum Action {
     CloseScalar = "close_scalar",
@@ -696,14 +697,9 @@ function returnStateEvent(event: MessageEvent, roomId: string, eventType: string
     sendResponse(event, stateEvent.getContent());
 }
 
-async function getOpenIdToken(event: MessageEvent): Promise<void> {
-    try {
-        const tokenObject = await MatrixClientPeg.safeGet().getOpenIdToken();
-        sendResponse(event, tokenObject);
-    } catch (ex) {
-        logger.warn("Unable to fetch openId token.", ex);
-        sendError(event, "Unable to fetch openId token.");
-    }
+function refuseOpenIdTokenRequest(event: MessageEvent): void {
+    // The integration manager's page gets the protocol's error answer, never a token.
+    sendError(event, refuseOpenIdToken(OpenIdRequester.IntegrationManagerPage).message);
 }
 
 async function sendEvent(
@@ -895,7 +891,7 @@ const onMessage = function (event: MessageEvent): void {
             setWidget(event, null);
             return;
         } else if (event.data.action === Action.GetOpenIdToken) {
-            void getOpenIdToken(event);
+            refuseOpenIdTokenRequest(event);
             return;
         } else {
             sendError(event, _t("scalar|error_missing_room_id_request"));

@@ -27,6 +27,7 @@ import IdentityAuthClient from "../IdentityAuthClient";
 import { _t } from "../languageHandler";
 import { formatList } from "./FormattingUtils";
 import { persistTokens } from "./tokens/tokens.ts";
+import { guardOpenIdFetch } from "../OpenIdGate";
 
 const localStorage = window.localStorage;
 
@@ -190,5 +191,7 @@ export function createMatrixClient(opts: ICreateClientOpts): MatrixClient {
     return createClient({
         ...storeOpts,
         ...opts,
+        // Only the agents API client may ask this session for a Matrix OpenID token: see OpenIdGate.
+        fetchFn: guardOpenIdFetch(opts.fetchFn),
     });
 }

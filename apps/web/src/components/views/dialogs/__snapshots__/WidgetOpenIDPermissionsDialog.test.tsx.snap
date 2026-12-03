@@ -1,6 +1,6 @@
 // Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
 
-exports[`WidgetOpenIDPermissionsDialog > should render 1`] = `
+exports[`WidgetOpenIDPermissionsDialog > tells the person the widget was refused their identity, with nothing to allow or remember 1`] = `
 <DocumentFragment>
   <div
     aria-labelledby="mx_BaseDialog_title"
@@ -15,14 +15,14 @@ exports[`WidgetOpenIDPermissionsDialog > should render 1`] = `
         class="mx_Heading_h3 mx_Dialog_title"
         id="mx_BaseDialog_title"
       >
-        Allow this widget to verify your identity
+        Identity not shared
       </h1>
     </div>
     <div
       class="mx_WidgetOpenIDPermissionsDialog_content"
     >
       <p>
-        The widget will verify your user ID, but won't be able to perform actions for you:
+        This widget asked to verify your identity. Element shares your Matrix identity only with its agents service, so the widget will not get it and may not work:
       </p>
       <p
         class="text-muted"
@@ -33,61 +33,15 @@ exports[`WidgetOpenIDPermissionsDialog > should render 1`] = `
     <div
       class="mx_Dialog_buttons"
     >
-      <div
-        class="mx_Dialog_buttons_additive"
-      >
-        <form
-          class="_root"
-        >
-          <div
-            class="_inline-field"
-          >
-            <div
-              class="_inline-field-control"
-            >
-              <div
-                class="_container"
-              >
-                <input
-                  class="_input"
-                  id="react-use-id-1"
-                  role="switch"
-                  type="checkbox"
-                />
-                <div
-                  class="_ui"
-                />
-              </div>
-            </div>
-            <div
-              class="_inline-field-body"
-            >
-              <label
-                class="_label"
-                for="react-use-id-1"
-              >
-                Remember this
-              </label>
-            </div>
-          </div>
-        </form>
-      </div>
       <span
         class="mx_Dialog_buttons_row"
       >
-        <button
-          class="mx_LegacyDialogButton cancel"
-          data-testid="dialog-cancel-button"
-          type="button"
-        >
-          Cancel
-        </button>
         <button
           class="mx_LegacyDialogButton mx_Dialog_primary"
           data-testid="dialog-primary-button"
           type="button"
         >
-          Continue
+          OK
         </button>
       </span>
     </div>

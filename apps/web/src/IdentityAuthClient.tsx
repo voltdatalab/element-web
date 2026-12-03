@@ -21,6 +21,7 @@ import {
 } from "./utils/IdentityServerUtils";
 import QuestionDialog from "./components/views/dialogs/QuestionDialog";
 import { abbreviateUrl } from "./utils/UrlUtils";
+import { OpenIdRequester, refuseOpenIdToken } from "./OpenIdGate";
 
 export class AbortedIdentityActionError extends Error {}
 
@@ -85,7 +86,7 @@ export default class IdentityAuthClient {
         }
 
         if (!token) {
-            token = await this.registerForToken(check);
+            token = await this.registerForToken();
             if (token) {
                 this.accessToken = token;
                 this.writeToken();
@@ -165,13 +166,9 @@ export default class IdentityAuthClient {
         // See also https://github.com/vector-im/element-web/issues/10455.
     }
 
-    public async registerForToken(check = true): Promise<string> {
-        const hsOpenIdToken = await MatrixClientPeg.safeGet().getOpenIdToken();
-        // XXX: The spec is `token`, but we used `access_token` for a Sydent release.
-        const { access_token: accessToken, token } =
-            await this.identityClient.registerWithIdentityServer(hsOpenIdToken);
-        const identityAccessToken = token || accessToken;
-        if (check) await this.checkToken(identityAccessToken);
-        return identityAccessToken;
+    public registerForToken(): Promise<string> {
+        // Registering would hand the identity server a Matrix OpenID token, which this Element gives only to its agents
+        // API (see OpenIdGate). An identity server token stored before keeps working until the server rejects it.
+        return Promise.reject(refuseOpenIdToken(OpenIdRequester.IdentityServer));
     }
 }

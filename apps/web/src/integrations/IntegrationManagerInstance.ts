@@ -17,6 +17,7 @@ import SettingsStore from "../settings/SettingsStore";
 import IntegrationManager from "../components/views/settings/IntegrationManager";
 import { IntegrationManagers } from "./IntegrationManagers";
 import { parseUrl } from "../utils/UrlUtils";
+import { OpenIdTokenRefusedError } from "../OpenIdGate";
 
 export enum Kind {
     Account = "account",
@@ -74,6 +75,12 @@ export class IntegrationManagerInstance {
         } catch (e) {
             if (e instanceof TermsNotSignedError) {
                 dialog.close();
+                return;
+            }
+            if (e instanceof OpenIdTokenRefusedError) {
+                // Not a manager that is down: this Element cannot register with any (see OpenIdGate).
+                dialog.close();
+                IntegrationManagers.sharedInstance().openNoManagerDialog();
                 return;
             }
 

@@ -9,7 +9,6 @@ Please see LICENSE files in the repository root for full details.
 
 import React from "react";
 import { render } from "test-utils-rtl";
-import { WidgetKind } from "matrix-widget-api";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
 import { stubClient } from "test-utils";
@@ -31,12 +30,17 @@ describe("WidgetOpenIDPermissionsDialog", () => {
         onFinished.mockClear();
     });
 
-    it("should render", () => {
-        const dialog = render(
-            <WidgetOpenIDPermissionsDialog widget={mockWidget} widgetKind={WidgetKind.Room} onFinished={onFinished} />,
-        );
+    it("tells the person the widget was refused their identity, with nothing to allow or remember", () => {
+        const dialog = render(<WidgetOpenIDPermissionsDialog widget={mockWidget} onFinished={onFinished} />);
 
-        expect(dialog.getByText("Allow this widget to verify your identity")).toBeInTheDocument();
+        expect(dialog.getByText("Identity not shared")).toBeInTheDocument();
+        expect(dialog.getByText(/shares your Matrix identity only with its agents service/)).toBeInTheDocument();
+        expect(dialog.getByText("https://imawidget")).toBeInTheDocument();
+        expect(dialog.queryByText("Allow this widget to verify your identity")).toBeNull();
+        expect(dialog.queryByRole("switch")).toBeNull();
+        expect(dialog.queryByRole("checkbox")).toBeNull();
+        dialog.getByRole("button", { name: "OK" }).click();
+        expect(onFinished).toHaveBeenCalledOnce();
         expect(dialog.asFragment()).toMatchSnapshot();
     });
 });

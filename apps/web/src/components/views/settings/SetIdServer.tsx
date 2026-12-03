@@ -17,6 +17,7 @@ import Modal from "../../../Modal";
 import dis from "../../../dispatcher/dispatcher";
 import { getThreepidsWithBindStatus } from "../../../boundThreepids";
 import IdentityAuthClient from "../../../IdentityAuthClient";
+import { OpenIdTokenRefusedError } from "../../../OpenIdGate";
 import { abbreviateUrl, parseUrl, unabbreviateUrl } from "../../../utils/UrlUtils";
 import { getDefaultIdentityServerUrl, doesIdentityServerHaveTerms } from "../../../utils/IdentityServerUtils";
 import { timeout } from "../../../utils/promise";
@@ -185,7 +186,9 @@ export default class SetIdServer extends React.Component<IProps, IState> {
                 }
             } catch (e) {
                 logger.error(e);
-                errStr = _t("identity_server|error_invalid_or_terms");
+                // This Element cannot register with any identity server (see OpenIdGate): say so, not that it is invalid.
+                errStr =
+                    e instanceof OpenIdTokenRefusedError ? e.message : _t("identity_server|error_invalid_or_terms");
             }
         }
         this.setState({

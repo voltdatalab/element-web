@@ -93,10 +93,11 @@ describe("WidgetPermissionStore", () => {
         const store2 = context.widgetPermissionStore;
         expect(store2).toStrictEqual(store);
     });
-    it("auto-approves OIDC requests for element-call", async () => {
+    it("does not record Element Call as allowed to verify the person's identity", async () => {
+        // This Element gives Matrix OpenID tokens only to its agents API (see OpenIdGate).
         new ElementWidgetDriver(elementCallWidget, WidgetKind.Room, true, roomId);
         expect(widgetPermissionStore.getOIDCState(elementCallWidget, WidgetKind.Room, roomId)).toEqual(
-            OIDCState.Allowed,
+            OIDCState.Unknown,
         );
     });
 });

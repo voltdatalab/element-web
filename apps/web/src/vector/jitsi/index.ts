@@ -32,6 +32,7 @@ import { type IConfigOptions } from "../../IConfigOptions";
 import { SnakedObject } from "../../utils/SnakedObject";
 import { ElementWidgetCapabilities } from "../../stores/widgets/ElementWidgetCapabilities";
 import { getVectorConfig } from "../getconfig";
+import { IDENTITY_NOT_SHARED, requestIdentity } from "./identity";
 
 // We have to trick webpack into loading our CSS for us.
 import "./index.pcss";
@@ -388,15 +389,19 @@ async function joinConference(audioInput?: string | null, videoInput?: string | 
     let jwt: string | undefined;
     if (jitsiAuth === JITSI_OPENIDTOKEN_JWT_AUTH) {
         // See https://github.com/matrix-org/prosody-mod-auth-matrix-user-verification
-        const openIdToken = await widgetApi?.requestOpenIDConnectToken();
-        logger.log("Got OpenID Connect token");
+        const openIdToken = await requestIdentity(widgetApi);
 
         if (!openIdToken?.access_token) {
             // We've failing to get a token, don't try to init conference
             logger.warn("Expected to have an OpenID credential, cannot initialize widget.");
-            document.getElementById("widgetActionContainer")!.innerText = "Failed to load Jitsi widget";
+            // Say why in place of the join button, also when the page skipped its welcome screen.
+            toggleConferenceVisibility(false);
+            document.getElementById("widgetActionContainer")!.innerText = widgetApi
+                ? IDENTITY_NOT_SHARED
+                : "Failed to load Jitsi widget";
             return;
         }
+        logger.log("Got OpenID Connect token");
         jwt = createJWTToken(openIdToken);
     }
 

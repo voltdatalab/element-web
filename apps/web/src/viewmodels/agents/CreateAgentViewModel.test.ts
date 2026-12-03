@@ -21,11 +21,13 @@ describe("CreateAgentViewModel", () => {
     const joinRoom = vi.fn().mockResolvedValue({});
     const onFinished = vi.fn();
     const getAccessToken = vi.fn(() => "test-only-session-token");
-    const getOpenIdToken = vi.fn();
+    // The homeserver's side of the OpenID gate: it asks the session's HTTP client for each token.
+    const authedRequest = vi.fn();
     const matrixClient = {
         getUserId: () => "@owner:example.org",
+        getSafeUserId: () => "@owner:example.org",
         getAccessToken,
-        getOpenIdToken,
+        http: { authedRequest },
         joinRoom,
     } as unknown as MatrixClient;
     let vm: CreateAgentViewModel;
@@ -35,8 +37,8 @@ describe("CreateAgentViewModel", () => {
         sessionStorage.clear();
         vi.clearAllMocks();
         issued = 0;
-        getOpenIdToken.mockReset();
-        getOpenIdToken.mockImplementation(async () => ({
+        authedRequest.mockReset();
+        authedRequest.mockImplementation(async () => ({
             access_token: `test-only-openid-${++issued}`,
             token_type: "Bearer",
             matrix_server_name: "example.org",
@@ -58,10 +60,17 @@ describe("CreateAgentViewModel", () => {
         vm.setName("Analista");
         vm.setDescription("Pesquisa empresas");
         await vm.submit();
-        expect(getOpenIdToken).toHaveBeenCalledOnce();
+        expect(authedRequest).toHaveBeenCalledOnce();
+        expect(authedRequest.mock.calls[0].slice(0, 4)).toEqual([
+            "POST",
+            "/user/%40owner%3Aexample.org/openid/request_token",
+            undefined,
+            {},
+        ]);
         expect(fetch).toHaveBeenCalledWith(
             "/clawdia/agents",
             expect.objectContaining({
+                method: "POST",
                 headers: expect.objectContaining({ Authorization: "MatrixOpenID test-only-openid-1" }),
                 body: JSON.stringify({ name: "Analista", description: "Pesquisa empresas" }),
             }),
@@ -98,11 +107,12 @@ describe("CreateAgentViewModel", () => {
         const fetch = vi.fn();
         vi.stubGlobal("fetch", fetch);
         vm.setName("Analista");
-        getOpenIdToken.mockRejectedValueOnce(new Error("offline"));
+        authedRequest.mockRejectedValueOnce(new Error("offline"));
         await vm.submit();
         expect(vm.getSnapshot()).toMatchObject({ busy: false, submitted: true, error: "clawdia_agent|retry_error" });
-        for (const answer of [{}, { access_token: "" }, { access_token: 42 }]) {
-            getOpenIdToken.mockResolvedValueOnce(answer);
+        // Nothing but a well-formed token reaches a header.
+        for (const answer of [{}, { access_token: "" }, { access_token: 42 }, { access_token: "x\r\nX-Injected: 1" }]) {
+            authedRequest.mockResolvedValueOnce(answer);
             await vm.submit();
             expect(vm.getSnapshot()).toMatchObject({ busy: false, error: "clawdia_agent|retry_error" });
         }
@@ -115,7 +125,7 @@ describe("CreateAgentViewModel", () => {
         const fetch = vi.fn();
         vi.stubGlobal("fetch", fetch);
         let grant!: (token: object) => void;
-        getOpenIdToken.mockImplementationOnce(
+        authedRequest.mockImplementationOnce(
             () =>
                 new Promise((resolve) => {
                     grant = resolve;
@@ -123,7 +133,7 @@ describe("CreateAgentViewModel", () => {
         );
         vm.setName("Analista");
         const pending = vm.submit();
-        await vi.waitFor(() => expect(getOpenIdToken).toHaveBeenCalledOnce());
+        await vi.waitFor(() => expect(authedRequest).toHaveBeenCalledOnce());
         vm.dispose();
         grant({ access_token: "test-only-openid-late", token_type: "Bearer", matrix_server_name: "example.org" });
         await pending;
@@ -136,7 +146,7 @@ describe("CreateAgentViewModel", () => {
         try {
             const fetch = vi.fn();
             vi.stubGlobal("fetch", fetch);
-            getOpenIdToken.mockImplementationOnce(() => new Promise(() => undefined));
+            authedRequest.mockImplementationOnce(() => new Promise(() => undefined));
             vm.setName("Analista");
             const pending = vm.submit();
             await vi.advanceTimersByTimeAsync(29_999);
@@ -153,7 +163,7 @@ describe("CreateAgentViewModel", () => {
             // The next attempt asks for a new token.
             fetch.mockResolvedValue({ ok: false });
             await vm.submit();
-            expect(getOpenIdToken).toHaveBeenCalledTimes(2);
+            expect(authedRequest).toHaveBeenCalledTimes(2);
             expect(fetch.mock.calls[0][1].headers.Authorization).toBe("MatrixOpenID test-only-openid-1");
         } finally {
             vi.useRealTimers();
@@ -167,7 +177,7 @@ describe("CreateAgentViewModel", () => {
         void vm.submit();
         await vm.submit();
         await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce());
-        expect(getOpenIdToken).toHaveBeenCalledOnce();
+        expect(authedRequest).toHaveBeenCalledOnce();
     });
 
     it("keeps the request recoverable when joining the room fails", async () => {

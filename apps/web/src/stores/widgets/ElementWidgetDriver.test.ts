@@ -8,7 +8,7 @@ Please see LICENSE files in the repository root for full details.
 
 // @vitest-environment happy-dom
 
-import { vi, describe, it, expect, beforeEach, type Mock, type MockedObject } from "vitest";
+import { vi, describe, it, expect, beforeEach, afterEach, type Mock, type MockedObject } from "vitest";
 import fetchMock from "@fetch-mock/vitest";
 import {
     type MatrixClient,
@@ -42,6 +42,8 @@ import Modal from "../../Modal";
 import SettingsStore from "../../settings/SettingsStore";
 import { WidgetType } from "../../widgets/WidgetType";
 import SdkConfig from "../../SdkConfig";
+import WidgetOpenIDPermissionsDialog from "../../components/views/dialogs/WidgetOpenIDPermissionsDialog";
+import { OIDCState } from "./WidgetPermissionStore";
 
 describe("ElementWidgetDriver", () => {
     let client: MockedObject<MatrixClient>;
@@ -167,21 +169,99 @@ describe("ElementWidgetDriver", () => {
         expect(approvedCapabilities).toEqual(requestedCapabilities);
     });
 
-    it("approves identity via new widget lifecycle API", async () => {
-        const driver = mkDefaultDriver();
+    // This Element gives Matrix OpenID tokens only to its agents API (see OpenIdGate): every widget is refused.
+    describe("askOpenID", () => {
+        const mkDriver = (id: string, type: string, virtual = false): WidgetDriver =>
+            new ElementWidgetDriver(
+                new Widget({ id, creatorUserId: "@alice:example.org", type, url: `https://${id}.example.org/w?x=1` }),
+                WidgetKind.Room,
+                virtual,
+                "!1:example.org",
+            );
 
-        vi.spyOn(ModuleApi.instance.widgetLifecycle, "preapproveIdentity").mockResolvedValue(true);
-
-        const listener = vi.fn();
-        const observer = new SimpleObservable<IOpenIDUpdate>();
-        observer.onUpdate(listener);
-        await driver.askOpenID(observer);
-
-        const openIdUpdate: IOpenIDUpdate = {
-            state: OpenIDRequestState.Allowed,
-            token: await client.getOpenIdToken(),
+        /** The answers the widget gets to one request for the person's identity. */
+        const ask = async (driver: WidgetDriver): Promise<IOpenIDUpdate[]> => {
+            const updates: IOpenIDUpdate[] = [];
+            const observer = new SimpleObservable<IOpenIDUpdate>();
+            observer.onUpdate((update) => updates.push(update));
+            await driver.askOpenID(observer);
+            return updates;
         };
-        expect(listener).toHaveBeenCalledWith(openIdUpdate);
+        const blocked = [{ state: OpenIDRequestState.Blocked }];
+
+        beforeEach(() => {
+            vi.mocked(Modal.createDialog)
+                .mockClear()
+                .mockImplementation(() => ({ finished: new Promise(() => {}), close: vi.fn() }) as any);
+        });
+        afterEach(() => {
+            vi.mocked(Modal.createDialog).mockImplementation(() => {
+                throw new Error("Should not have to create a dialog");
+            });
+        });
+
+        it("blocks a widget without asking the homeserver, and tells the person once", async () => {
+            const driver = mkDriver("openid-any", "example");
+            expect(await ask(driver)).toEqual(blocked);
+            expect(await ask(driver)).toEqual(blocked);
+            // Reloading the widget (a new driver) does not tell the person again in this page load.
+            expect(await ask(mkDriver("openid-any", "example"))).toEqual(blocked);
+            expect(Modal.createDialog).toHaveBeenCalledTimes(1);
+            expect(Modal.createDialog).toHaveBeenCalledWith(WidgetOpenIDPermissionsDialog, {
+                widget: expect.objectContaining({ id: "openid-any" }),
+            });
+            expect(client.getOpenIdToken).not.toHaveBeenCalled();
+            expect(fetchMock.callHistory.calls()).toEqual([]);
+        });
+
+        it("blocks Element Call, which upstream trusts without asking", async () => {
+            const driver = mkDriver("openid-call", WidgetType.CALL.preferred, true);
+            expect(await ask(driver)).toEqual(blocked);
+            expect(
+                SDKContextClass.instance.widgetPermissionStore.getOIDCState(
+                    new Widget({
+                        id: "openid-call",
+                        creatorUserId: "@alice:example.org",
+                        type: WidgetType.CALL.preferred,
+                        url: "https://openid-call.example.org/w?x=1",
+                    }),
+                    WidgetKind.Room,
+                    "!1:example.org",
+                ),
+            ).not.toBe(OIDCState.Allowed);
+            expect(Modal.createDialog).toHaveBeenCalledOnce();
+            expect(client.getOpenIdToken).not.toHaveBeenCalled();
+        });
+
+        it("blocks Jitsi", async () => {
+            expect(await ask(mkDriver("openid-jitsi", WidgetType.JITSI.preferred))).toEqual(blocked);
+            expect(client.getOpenIdToken).not.toHaveBeenCalled();
+        });
+
+        it("blocks a widget that a module pre-approves, without consulting the module", async () => {
+            const preapprove = vi
+                .spyOn(ModuleApi.instance.widgetLifecycle, "preapproveIdentity")
+                .mockResolvedValue(true);
+            try {
+                expect(await ask(mkDriver("openid-module", "example"))).toEqual(blocked);
+                expect(preapprove).not.toHaveBeenCalled();
+                expect(client.getOpenIdToken).not.toHaveBeenCalled();
+            } finally {
+                preapprove.mockRestore();
+            }
+        });
+
+        it("blocks a widget the person allowed before", async () => {
+            const remembered = vi
+                .spyOn(SDKContextClass.instance.widgetPermissionStore, "getOIDCState")
+                .mockReturnValue(OIDCState.Allowed);
+            try {
+                expect(await ask(mkDriver("openid-remembered", "example"))).toEqual(blocked);
+                expect(client.getOpenIdToken).not.toHaveBeenCalled();
+            } finally {
+                remembered.mockRestore();
+            }
+        });
     });
 
     describe("sendToDevice", () => {
