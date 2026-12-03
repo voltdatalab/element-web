@@ -7,11 +7,12 @@ Please see LICENSE in the repository root for full details.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { readFileSync } from "node:fs";
-import { request as httpRequest } from "node:http";
+import { createServer, request as httpRequest, type IncomingHttpHeaders } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { AgentStore } from "./store.ts";
@@ -31,6 +32,13 @@ void test("element-agents deployment settings override legacy settings without w
         agentEnvironment({ ELEMENT_AGENTS_ALLOWED_USERS: "", CLAWDIA_ALLOWED_USERS: "@legacy:test" }).allowed.size,
         0,
     );
+});
+
+void test("OpenID tokens are on only with ELEMENT_AGENTS_OPENID exactly 1", () => {
+    assert.equal(agentEnvironment({}).openid, false);
+    for (const value of ["0", "true", "yes", " 1", ""])
+        assert.equal(agentEnvironment({ ELEMENT_AGENTS_OPENID: value }).openid, false, value);
+    assert.equal(agentEnvironment({ ELEMENT_AGENTS_OPENID: "1" }).openid, true);
 });
 
 void test("legacy deployment settings retain the existing agent state and identities", () => {
@@ -162,6 +170,429 @@ void test("validates the creation body and bounds request size", async () => {
             assert.equal((await request(f.socketPath, "owner", body)).status, 400);
         }
         assert.equal(f.store.all().length, 0);
+    } finally {
+        await f.close();
+    }
+});
+
+/** A homeserver stand-in that issues OpenID tokens and answers userinfo as Synapse does. */
+async function openIdHomeserver(now: () => number) {
+    const issued = new Map<string, { userId: string; expiresAt: number }>();
+    const seen: string[] = [];
+    let missing = false;
+    const server = createServer((request, response) => {
+        seen.push(request.url!);
+        const url = new URL(request.url!, "http://homeserver.test");
+        const answer = (status: number, body: unknown): void => {
+            response.writeHead(status, { "Content-Type": "application/json" });
+            response.end(JSON.stringify(body));
+        };
+        if (missing || url.pathname !== "/_matrix/federation/v1/openid/userinfo")
+            return answer(404, { errcode: "M_UNRECOGNIZED", error: "Unrecognized request" });
+        const token = issued.get(url.searchParams.get("access_token") ?? "");
+        if (!token || token.expiresAt <= now())
+            return answer(401, { errcode: "M_UNKNOWN_TOKEN", error: "Access Token unknown or expired" });
+        answer(200, { sub: token.userId });
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    return {
+        url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+        seen,
+        /** A new OpenID token of `userId`, valid for `ttl` (Synapse: one hour). */
+        mint(userId: string, ttl = 3_600_000): string {
+            const token = randomBytes(18).toString("base64url");
+            issued.set(token, { userId, expiresAt: now() + ttl });
+            return token;
+        },
+        /** Answer 404 to everything, like a listener without the `federation` or `openid` resource. */
+        removeEndpoint(): void {
+            missing = true;
+        },
+        close: () => new Promise<void>((done) => server.close(() => done())),
+    };
+}
+
+interface Answer {
+    status: number;
+    headers: IncomingHttpHeaders;
+    text: string;
+}
+
+function call(
+    socketPath: string,
+    method: string,
+    route: string,
+    authorization?: string,
+    body?: unknown,
+    key: string = randomUUID(),
+): Promise<Answer> {
+    return new Promise((resolve, reject) => {
+        const req = httpRequest(
+            {
+                socketPath,
+                path: route,
+                method,
+                headers: {
+                    "Content-Type": "application/json",
+                    "Idempotency-Key": key,
+                    ...(authorization ? { Authorization: authorization } : {}),
+                },
+            },
+            (res) => {
+                const chunks: Buffer[] = [];
+                res.on("data", (chunk: Buffer) => chunks.push(chunk));
+                res.once("error", reject);
+                res.once("end", () =>
+                    resolve({ status: res.statusCode!, headers: res.headers, text: Buffer.concat(chunks).toString() }),
+                );
+            },
+        );
+        req.once("error", reject);
+        req.end(body === undefined ? undefined : JSON.stringify(body));
+    });
+}
+
+/**
+ * The HTTP API with OpenID on (unless `openid: false`), a homeserver stand-in, a movable clock and every console line
+ * captured. `close()` fails if any token or session handed out appears in a log line.
+ */
+async function openIdFixture(options: { allowed?: string[]; openid?: boolean } = {}) {
+    let clock = 1_700_000_000_000;
+    const now = (): number => clock;
+    const hs = await openIdHomeserver(now);
+    const store = new AgentStore(":memory:");
+    const whoami: string[] = [];
+    const manager = {
+        store,
+        matrixRequest: async (_path: string, token: string) => {
+            whoami.push(token);
+            if (token === "legacy-session-of-owner") return { user_id: "@owner:test" };
+            throw new Error("matrix_401");
+        },
+        ensure: async (agent: { id: string }) => {
+            store.token(agent.id, "test-only-bot-secret");
+            store.room(agent.id, "!private:test");
+            store.status(agent.id, "ready");
+        },
+    };
+    const logs: string[] = [];
+    const originals = { error: console.error, log: console.log, warn: console.warn, info: console.info };
+    for (const level of ["error", "log", "warn", "info"] as const)
+        console[level] = (...args: unknown[]) => void logs.push(args.map(String).join(" "));
+    const dir = await mkdtemp(path.join(tmpdir(), "agents-openid-"));
+    const servers: ReturnType<typeof createAgentHttpServer>[] = [];
+    /** Start an API process over the same store: a second call is a restart. */
+    const start = async (): Promise<string> => {
+        const server = createAgentHttpServer(
+            manager as unknown as AgentManager,
+            new Set(options.allowed ?? ["@owner:test", "@second:test"]),
+            "test",
+            options.openid === false ? { now } : { openid: { homeserver: hs.url }, now },
+        );
+        const socketPath = path.join(dir, `api-${servers.length}.sock`);
+        server.listen(socketPath);
+        await once(server, "listening");
+        servers.push(server);
+        return socketPath;
+    };
+    const secrets = new Set<string>(["test-only-bot-secret", "legacy-session-of-owner"]);
+    const socketPath = await start();
+    return {
+        store,
+        hs,
+        whoami,
+        logs,
+        socketPath,
+        start,
+        advance: (ms: number): void => {
+            clock += ms;
+        },
+        mint: (userId: string, ttl?: number): string => {
+            const token = hs.mint(userId, ttl);
+            secrets.add(token);
+            return token;
+        },
+        /** Exchange a fresh OpenID token of `userId` for a session, which is also watched for in the logs. */
+        exchange: async (userId = "@owner:test", at = socketPath): Promise<Answer & { session?: string }> => {
+            const token = hs.mint(userId);
+            secrets.add(token);
+            const answer = await call(at, "POST", "/clawdia/session", `MatrixOpenID ${token}`);
+            const session =
+                answer.status === 200 ? (JSON.parse(answer.text) as { session: string }).session : undefined;
+            if (session) secrets.add(session);
+            return { ...answer, session };
+        },
+        close: async () => {
+            await Promise.all(servers.map((server) => new Promise<void>((done) => server.close(() => done()))));
+            Object.assign(console, originals);
+            store.close();
+            await hs.close();
+            await rm(dir, { recursive: true, force: true });
+            const written = logs.join("\n");
+            for (const secret of secrets) assert.equal(written.includes(secret), false, "a token was logged");
+        },
+    };
+}
+
+const create = (f: { socketPath: string }, authorization?: string, key?: string, name = "Analista") =>
+    call(f.socketPath, "POST", "/clawdia/agents", authorization, { name }, key);
+
+void test("creates an agent for the person an OpenID token names, without the session token or whoami", async () => {
+    const f = await openIdFixture();
+    try {
+        const token = f.mint("@owner:test");
+        const answer = await create(f, `MatrixOpenID ${token}`);
+        assert.equal(answer.status, 200);
+        const result = JSON.parse(answer.text) as { id: string };
+        assert.deepEqual(Object.keys(result).sort(), ["id", "roomId", "status", "userId"]);
+        assert.equal(f.store.get(result.id)?.owner, "@owner:test");
+        assert.equal(answer.text.includes(token), false);
+        assert.deepEqual(f.whoami, []);
+        assert.deepEqual(f.hs.seen, [`/_matrix/federation/v1/openid/userinfo?access_token=${token}`]);
+    } finally {
+        await f.close();
+    }
+});
+
+void test("an OpenID token is exchanged once; a fresh one repeats the same idempotent creation", async () => {
+    const f = await openIdFixture();
+    try {
+        const key = randomUUID();
+        const token = f.mint("@owner:test");
+        const first = await create(f, `MatrixOpenID ${token}`, key);
+        assert.equal(first.status, 200);
+        assert.deepEqual(JSON.parse((await create(f, `MatrixOpenID ${token}`, key)).text), { error: "unauthorized" });
+        assert.equal(f.hs.seen.length, 1, "a spent token is refused before the homeserver is asked");
+        const again = await create(f, `MatrixOpenID ${f.mint("@owner:test")}`, key);
+        assert.equal(again.status, 200);
+        assert.deepEqual(JSON.parse(again.text), JSON.parse(first.text));
+        assert.equal(f.store.all().length, 1);
+    } finally {
+        await f.close();
+    }
+});
+
+void test("refuses invalid, expired and malformed OpenID tokens without creating anything", async () => {
+    const f = await openIdFixture();
+    try {
+        assert.equal((await create(f, "MatrixOpenID notIssuedByTheHomeserver")).status, 401);
+        const expiring = f.mint("@owner:test", 60_000);
+        f.advance(60_000);
+        const expired = await create(f, `MatrixOpenID ${expiring}`);
+        assert.equal(expired.status, 401);
+        assert.deepEqual(JSON.parse(expired.text), { error: "unauthorized" });
+        const asked = f.hs.seen.length;
+        for (const malformed of ["MatrixOpenID ", "MatrixOpenID has space", `MatrixOpenID ${"x".repeat(513)}`])
+            assert.equal((await create(f, malformed)).status, 401, malformed);
+        assert.equal(f.hs.seen.length, asked, "a malformed token never reaches the homeserver");
+        assert.equal((await create(f)).status, 401);
+        assert.equal(f.store.all().length, 0);
+    } finally {
+        await f.close();
+    }
+});
+
+void test("refuses a person of another server even when listed, and a local person not listed", async () => {
+    const f = await openIdFixture({ allowed: ["@owner:test", "@owner:elsewhere.test"] });
+    try {
+        for (const userId of ["@owner:elsewhere.test", "@owner:test.elsewhere", "@intruder:test"]) {
+            const answer = await create(f, `MatrixOpenID ${f.mint(userId)}`);
+            assert.equal(answer.status, 403, userId);
+            assert.deepEqual(JSON.parse(answer.text), { error: "forbidden" });
+        }
+        assert.equal(f.store.all().length, 0);
+    } finally {
+        await f.close();
+    }
+});
+
+void test("a homeserver without the userinfo endpoint is unavailability, logged as a code", async () => {
+    const f = await openIdFixture();
+    try {
+        f.hs.removeEndpoint();
+        const answer = await create(f, `MatrixOpenID ${f.mint("@owner:test")}`);
+        assert.equal(answer.status, 503);
+        assert.deepEqual(JSON.parse(answer.text), { error: "identity_unavailable" });
+        assert.deepEqual(f.logs, ["Agent API identity check failed openid_404"]);
+        assert.equal(f.store.all().length, 0);
+    } finally {
+        await f.close();
+    }
+});
+
+void test("step 1 accepts both tokens, and a session of this service never reaches whoami", async () => {
+    const f = await openIdFixture();
+    try {
+        const legacy = await create(f, "Bearer legacy-session-of-owner");
+        assert.equal(legacy.status, 200);
+        assert.deepEqual(f.whoami, ["legacy-session-of-owner"]);
+        assert.deepEqual(f.logs, ["Agent API creation authenticated by a Matrix session token"]);
+        assert.equal((await create(f, `MatrixOpenID ${f.mint("@owner:test")}`)).status, 200);
+        const { session } = await f.exchange();
+        assert.equal((await create(f, `Bearer ${session}`)).status, 401);
+        assert.deepEqual(f.whoami, ["legacy-session-of-owner"], "a session is never sent to the homeserver");
+        assert.equal((await create(f, "Bearer unknown")).status, 401);
+        assert.equal(f.store.all().length, 2);
+    } finally {
+        await f.close();
+    }
+});
+
+void test("without ELEMENT_AGENTS_OPENID the API answers as the previous image", async () => {
+    const f = await openIdFixture({ openid: false });
+    try {
+        assert.equal((await create(f, `MatrixOpenID ${f.mint("@owner:test")}`)).status, 401);
+        for (const method of ["POST", "GET", "DELETE"])
+            assert.equal((await call(f.socketPath, method, "/clawdia/session")).status, 404, method);
+        assert.deepEqual(f.hs.seen, []);
+        assert.equal((await create(f, "Bearer legacy-session-of-owner")).status, 200);
+        assert.equal(f.store.all().length, 1);
+    } finally {
+        await f.close();
+    }
+});
+
+void test("a session is exchanged for an OpenID token, read with it, and ends at its expiry", async () => {
+    const f = await openIdFixture();
+    try {
+        const token = f.mint("@owner:test");
+        const exchanged = await call(f.socketPath, "POST", "/clawdia/session", `MatrixOpenID ${token}`);
+        assert.equal(exchanged.status, 200);
+        assert.equal(exchanged.headers["cache-control"], "no-store");
+        const body = JSON.parse(exchanged.text) as { session: string; userId: string; expiresIn: number };
+        assert.deepEqual(Object.keys(body).sort(), ["expiresIn", "session", "userId"]);
+        assert.match(body.session, /^eas1_[A-Za-z0-9_-]{43}$/);
+        assert.deepEqual([body.userId, body.expiresIn], ["@owner:test", 900]);
+        assert.equal(exchanged.text.includes(token), false);
+        assert.equal(
+            (await call(f.socketPath, "POST", "/clawdia/session", `MatrixOpenID ${token}`)).status,
+            401,
+            "the OpenID token is spent",
+        );
+        const read = async () => call(f.socketPath, "GET", "/clawdia/session", `Bearer ${body.session}`);
+        assert.deepEqual(JSON.parse((await read()).text), { userId: "@owner:test", expiresIn: 900 });
+        f.advance(900_000 - 1_000);
+        assert.deepEqual(JSON.parse((await read()).text), { userId: "@owner:test", expiresIn: 1 });
+        f.advance(1_000);
+        const expired = await read();
+        assert.equal(expired.status, 401);
+        assert.deepEqual(JSON.parse(expired.text), { error: "unauthorized" });
+        // Only an OpenID token is exchanged, and only a session reads.
+        assert.equal(
+            (await call(f.socketPath, "POST", "/clawdia/session", "Bearer legacy-session-of-owner")).status,
+            401,
+        );
+        const other = f.mint("@owner:test");
+        assert.equal((await call(f.socketPath, "GET", "/clawdia/session", `Bearer ${other}`)).status, 401);
+        assert.equal((await call(f.socketPath, "GET", "/clawdia/session", `MatrixOpenID ${other}`)).status, 401);
+        assert.equal((await call(f.socketPath, "GET", "/clawdia/session")).status, 401);
+        assert.equal((await call(f.socketPath, "PUT", "/clawdia/session", `Bearer ${body.session}`)).status, 404);
+        assert.deepEqual(f.whoami, []);
+        assert.equal(f.store.all().length, 0);
+    } finally {
+        await f.close();
+    }
+});
+
+void test("a revoked session ends, and a restart ends every session", async () => {
+    const f = await openIdFixture();
+    try {
+        const { session } = await f.exchange();
+        const deleted = await call(f.socketPath, "DELETE", "/clawdia/session", `Bearer ${session}`);
+        assert.equal(deleted.status, 204);
+        assert.equal(deleted.text, "");
+        assert.equal((await call(f.socketPath, "GET", "/clawdia/session", `Bearer ${session}`)).status, 401);
+        const kept = (await f.exchange()).session;
+        const restarted = await f.start();
+        assert.equal((await call(restarted, "GET", "/clawdia/session", `Bearer ${kept}`)).status, 401);
+        const fresh = await f.exchange("@owner:test", restarted);
+        assert.equal(fresh.status, 200);
+        assert.equal((await call(restarted, "GET", "/clawdia/session", `Bearer ${fresh.session}`)).status, 200);
+    } finally {
+        await f.close();
+    }
+});
+
+void test("each person has a limit of exchanges, reads and creations, answered with Retry-After", async () => {
+    const f = await openIdFixture();
+    try {
+        for (let i = 0; i < 10; i++) assert.equal((await f.exchange()).status, 200);
+        const limited = await f.exchange();
+        assert.equal(limited.status, 429);
+        assert.deepEqual(JSON.parse(limited.text), { error: "rate_limited" });
+        assert.equal(limited.headers["retry-after"], "60");
+        assert.equal((await f.exchange("@second:test")).status, 200, "another person keeps their own limit");
+        f.advance(60_000);
+        const { session } = await f.exchange();
+        assert.ok(session);
+
+        const read = () => call(f.socketPath, "GET", "/clawdia/session", `Bearer ${session}`);
+        for (let i = 0; i < 60; i++) assert.equal((await read()).status, 200);
+        const tooMany = await read();
+        assert.equal(tooMany.status, 429);
+        assert.equal(tooMany.headers["retry-after"], "1");
+        f.advance(1_000);
+        assert.equal((await read()).status, 200);
+
+        for (let i = 0; i < 5; i++)
+            assert.equal((await create(f, `MatrixOpenID ${f.mint("@owner:test")}`)).status, 200);
+        const kept = f.mint("@owner:test");
+        const refused = await create(f, `MatrixOpenID ${kept}`);
+        assert.equal(refused.status, 429);
+        assert.equal(refused.headers["retry-after"], "600");
+        f.advance(600_000);
+        assert.equal(
+            (await create(f, `MatrixOpenID ${kept}`)).status,
+            200,
+            "a limited request does not spend the token",
+        );
+        assert.equal(f.store.all().length, 6);
+    } finally {
+        await f.close();
+    }
+});
+
+void test("failed verifications have no shared limit, so nobody can lock an allowed person out", async () => {
+    const f = await openIdFixture({ allowed: ["@owner:test", "@owner:elsewhere.test"] });
+    try {
+        for (let i = 0; i < 100; i++) assert.equal((await create(f, `MatrixOpenID unknownToken${i}`)).status, 401);
+        // Valid tokens of an unlisted person and of a listed person of another server are failures too.
+        for (const outsider of ["@intruder:test", "@owner:elsewhere.test"])
+            for (let i = 0; i < 20; i++)
+                assert.equal(
+                    (await call(f.socketPath, "POST", "/clawdia/session", `MatrixOpenID ${f.mint(outsider)}`)).status,
+                    403,
+                );
+        assert.equal(f.hs.seen.length, 140);
+        assert.equal((await f.exchange()).status, 200);
+        assert.equal((await create(f, `MatrixOpenID ${f.mint("@owner:test")}`)).status, 200);
+        assert.equal(f.store.all().length, 1);
+    } finally {
+        await f.close();
+    }
+});
+
+void test("the OpenID identity adds no table or column: the previous image still inserts agents by position", async () => {
+    const f = await openIdFixture();
+    try {
+        const schema = (): unknown =>
+            f.store.database.prepare("SELECT type, name, sql FROM sqlite_master ORDER BY type, name").all();
+        const before = schema();
+        assert.equal((await create(f, `MatrixOpenID ${f.mint("@owner:test")}`)).status, 200);
+        assert.equal((await f.exchange()).status, 200);
+        assert.equal((await create(f, "Bearer legacy-session-of-owner")).status, 200);
+        assert.deepEqual(schema(), before);
+        const columns = f.store.database.prepare("SELECT name FROM pragma_table_info('agents')").all();
+        assert.deepEqual(
+            columns.map((column) => column.name),
+            ["id", "owner", "request_key", "name", "description", "status", "password", "bot_token", "room_id"],
+        );
+        // The statement of the :10 image (store.ts:273 at 4cc627d8c7).
+        f.store.database
+            .prepare("INSERT INTO agents VALUES (?, ?, ?, ?, ?, 'preparing', ?, NULL, NULL)")
+            .run(randomUUID(), "@owner:test", randomUUID(), "Older image", "", randomUUID());
+        assert.equal(f.store.all().length, 3);
     } finally {
         await f.close();
     }

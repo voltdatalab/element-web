@@ -17,6 +17,15 @@ import { createInstallationModels, delegationProviders } from "./pi.ts";
 import { assertTierModels, readModelTiers } from "./modelTiers.ts";
 import { ServiceCodexCredentials } from "./ServiceCodexCredentials.ts";
 import { describeStartupError, loadDelegationFactories, readDelegationConfig } from "./delegationConfig.ts";
+import {
+    isLocalUser,
+    isOpenIdToken,
+    OPENID_SCHEME,
+    OpenIdUnavailable,
+    openIdUser,
+    SpentOpenIdTokens,
+} from "./openid.ts";
+import { CREATIONS, EXCHANGES, type Limit, READS, RequestLimits, ServiceSessions } from "./serviceSessions.ts";
 
 /** Parse a bounded agent creation body without trusting owner identity from the browser. */
 export async function readCreation(
@@ -46,36 +55,146 @@ export async function readCreation(
     return { name: name.trim(), description: description.trim(), key };
 }
 
+/** Settings of {@link createAgentHttpServer} beyond the installation's Matrix identity. */
+export interface AgentHttpOptions {
+    /**
+     * Present only with `ELEMENT_AGENTS_OPENID=1`: the homeserver (`MATRIX_HOMESERVER`) that vouches for Matrix OpenID
+     * tokens. Without it the API answers as the previous image: creation only by the access token of the owner's
+     * session, and no `/clawdia/session`.
+     */
+    openid?: { homeserver: string };
+    /** Clock of sessions, spent tokens and request limits, in milliseconds. */
+    now?: () => number;
+}
+
+/** An HTTP refusal. Bodies are fixed codes: no token, user or homeserver answer is ever echoed. */
+interface Refusal {
+    status: 401 | 403 | 429 | 503;
+    error: "unauthorized" | "forbidden" | "rate_limited" | "identity_unavailable";
+    retryAfter?: number;
+}
+
 /** Serve authenticated, idempotent provisioning through the installation's Matrix identity. */
 export function createAgentHttpServer(
     manager: Pick<AgentManager, "matrixRequest" | "ensure" | "store">,
     allowed: ReadonlySet<string>,
     serverName: string,
+    options: AgentHttpOptions = {},
 ): ReturnType<typeof createServer> {
     const store = manager.store;
-    const send = (response: ServerResponse, status: number, body: unknown): void => {
-        response.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+    const now = options.now ?? Date.now;
+    const limits = new RequestLimits(now);
+    const spent = new SpentOpenIdTokens(now);
+    const sessions = new ServiceSessions(now);
+    const send = (
+        response: ServerResponse,
+        status: number,
+        body: unknown,
+        headers: Record<string, string> = {},
+    ): void => {
+        response.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store", ...headers });
         response.end(JSON.stringify(body));
     };
+    const refuse = (response: ServerResponse, refusal: Refusal): void =>
+        send(
+            response,
+            refusal.status,
+            { error: refusal.error },
+            refusal.retryAfter ? { "Retry-After": String(refusal.retryAfter) } : {},
+        );
+
+    /**
+     * The allowed person an OpenID token names, spending the token. In order: its shape and the spent record (no
+     * homeserver call), the homeserver, the person (this server, then the allowlist), the person's own limit for
+     * `kind`, and the spend, which a racing request with the same token loses. Failures have no limit of their own: a
+     * shared one would let anyone lock the owners out (see {@link RequestLimits}).
+     */
+    const openIdPerson = async (
+        token: string,
+        kind: "create" | "exchange",
+        limit: Limit,
+    ): Promise<string | Refusal> => {
+        if (!isOpenIdToken(token) || spent.has(token)) return { status: 401, error: "unauthorized" };
+        let userId: string | null;
+        try {
+            // The homeserver is installation configuration, never supplied by the caller.
+            userId = await openIdUser(options.openid!.homeserver, token);
+        } catch (error) {
+            const code = error instanceof OpenIdUnavailable ? error.code : "openid_error";
+            console.error("Agent API identity check failed", code);
+            return { status: 503, error: "identity_unavailable" };
+        }
+        if (userId === null) return { status: 401, error: "unauthorized" };
+        if (!isLocalUser(userId, serverName) || !allowed.has(userId)) return { status: 403, error: "forbidden" };
+        const personal = limits.take(`${kind}:${userId}`, limit);
+        if (personal) return { status: 429, error: "rate_limited", retryAfter: personal };
+        const outcome = spent.spend(token);
+        if (outcome === "reused") return { status: 401, error: "unauthorized" };
+        if (outcome === "full") return { status: 429, error: "rate_limited", retryAfter: 60 };
+        return userId;
+    };
+
+    /** Who creates: an OpenID token while `ELEMENT_AGENTS_OPENID=1`, or the access token of the owner's session. */
+    const creator = async (authorization: string | undefined): Promise<string | Refusal> => {
+        if (options.openid && authorization?.startsWith(OPENID_SCHEME))
+            return openIdPerson(authorization.slice(OPENID_SCHEME.length), "create", CREATIONS);
+        if (!authorization?.startsWith("Bearer ")) return { status: 401, error: "unauthorized" };
+        // Transition, step 1 of 3: the access token of the owner's session, checked by whoami as in the previous image.
+        // It goes away once every client sends OpenID tokens. A session of this service never reaches the homeserver.
+        const token = authorization.slice(7);
+        if (options.openid && ServiceSessions.looksLike(token)) return { status: 401, error: "unauthorized" };
+        try {
+            const identity = (await manager.matrixRequest("/_matrix/client/v3/account/whoami", token, "GET")) as {
+                user_id: string;
+                is_guest?: boolean;
+            };
+            if (!allowed.has(identity.user_id) || identity.is_guest) return { status: 403, error: "forbidden" };
+            // No identifier: the count of these lines shows whether any client still sends the session token.
+            console.error("Agent API creation authenticated by a Matrix session token");
+            return identity.user_id;
+        } catch {
+            return { status: 401, error: "unauthorized" };
+        }
+    };
+
+    /** `POST` exchanges an OpenID token for a session of this service; `GET` reads it and `DELETE` ends it. */
+    const session = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
+        const authorization = request.headers.authorization;
+        if (request.method === "POST") {
+            if (!authorization?.startsWith(OPENID_SCHEME)) return send(response, 401, { error: "unauthorized" });
+            const person = await openIdPerson(authorization.slice(OPENID_SCHEME.length), "exchange", EXCHANGES);
+            if (typeof person !== "string") return refuse(response, person);
+            const issued = sessions.issue(person);
+            return send(response, 200, {
+                session: issued.token,
+                userId: person,
+                expiresIn: Math.floor((issued.session.expiresAt - now()) / 1000),
+            });
+        }
+        if (request.method !== "GET" && request.method !== "DELETE") return send(response, 404, { error: "not_found" });
+        const token = authorization?.startsWith("Bearer ") ? authorization.slice(7) : "";
+        const current = sessions.resolve(token);
+        if (!current) return send(response, 401, { error: "unauthorized" });
+        const wait = limits.take(`read:${current.userId}`, READS);
+        if (wait) return refuse(response, { status: 429, error: "rate_limited", retryAfter: wait });
+        if (request.method === "DELETE") {
+            sessions.revoke(token);
+            response.writeHead(204, { "Cache-Control": "no-store" });
+            return void response.end();
+        }
+        return send(response, 200, {
+            userId: current.userId,
+            expiresIn: Math.floor((current.expiresAt - now()) / 1000),
+        });
+    };
+
     return createServer(async (request, response) => {
         if (request.url === "/health" && request.method === "GET") return send(response, 200, { status: "ready" });
+        if (request.url === "/clawdia/session" && options.openid) return session(request, response);
         if (request.url !== "/clawdia/agents" || request.method !== "POST")
             return send(response, 404, { error: "not_found" });
-        const authorization = request.headers.authorization;
-        if (!authorization?.startsWith("Bearer ")) return send(response, 401, { error: "unauthorized" });
-        // The homeserver is installation configuration, never supplied by the caller.
-        let owner: string;
-        try {
-            const identity = (await manager.matrixRequest(
-                "/_matrix/client/v3/account/whoami",
-                authorization.slice(7),
-                "GET",
-            )) as { user_id: string; is_guest?: boolean };
-            owner = identity.user_id;
-            if (!allowed.has(owner) || identity.is_guest) return send(response, 403, { error: "forbidden" });
-        } catch {
-            return send(response, 401, { error: "unauthorized" });
-        }
+        const owner = await creator(request.headers.authorization);
+        if (typeof owner !== "string") return refuse(response, owner);
         try {
             const creation = await readCreation(request);
             const agent = store.create(owner, creation.key, creation.name, creation.description);
@@ -101,10 +220,14 @@ export function createAgentHttpServer(
     });
 }
 
-/** Read deployment names while keeping existing installations compatible. */
+/**
+ * Read deployment names while keeping existing installations compatible. `ELEMENT_AGENTS_OPENID` (exactly `1`) turns
+ * on Matrix OpenID tokens: creation by OpenID and `/clawdia/session`, besides the session's access token.
+ */
 export function agentEnvironment(env: NodeJS.ProcessEnv = process.env): {
     allowed: ReadonlySet<string>;
     stateDir: string;
+    openid: boolean;
 } {
     return {
         allowed: new Set(
@@ -113,6 +236,7 @@ export function agentEnvironment(env: NodeJS.ProcessEnv = process.env): {
         stateDir: path.resolve(
             env.ELEMENT_AGENTS_STATE_DIR ?? env.CLAWDIA_STATE_DIR ?? env.ELEMENT_AGENTS_DEFAULT_STATE_DIR ?? "./state",
         ),
+        openid: env.ELEMENT_AGENTS_OPENID === "1",
     };
 }
 
@@ -131,7 +255,7 @@ export async function main(): Promise<void> {
     const serverName = process.env.MATRIX_SERVER_NAME;
     const adminToken = process.env.MATRIX_ADMIN_TOKEN;
     const model = process.env.PI_MODEL;
-    const { allowed, stateDir } = agentEnvironment();
+    const { allowed, stateDir, openid } = agentEnvironment();
     if (!homeserver || !serverName || !adminToken || !model || !allowed.size) throw new Error("service_not_configured");
     const { models, provider } = createInstallationModels();
     // The service model and each tier's child model are checked against the provider's catalog before anything
@@ -170,7 +294,7 @@ export async function main(): Promise<void> {
         },
         store,
     );
-    const server = createAgentHttpServer(manager, allowed, serverName);
+    const server = createAgentHttpServer(manager, allowed, serverName, openid ? { openid: { homeserver } } : {});
     server.requestTimeout = 30_000;
     server.listen(Number(process.env.PORT ?? 8787), process.env.HOST ?? "127.0.0.1");
     for (const agent of store.all())
