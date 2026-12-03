@@ -656,7 +656,11 @@ void test("recovery that cannot reach the homeserver tries again after 5, 10, 20
     assert.equal(failed.length, 7);
     assert.deepEqual(failed[0], ["Agent start failed", agent.id, "ECONNREFUSED", "attempts=1", "retry_in=5s"]);
     assert.deepEqual(failed[6], ["Agent start failed", agent.id, "ECONNREFUSED", "attempts=7", "retry_in=60s"]);
-    assert.deepEqual(startLines(log.infos), [["Agent started", agent.id, "attempts=8", "duration=0s"]]);
+    // Eight real clients take a moment: the duration is whole seconds since the first attempt.
+    const started = startLines(log.infos);
+    assert.equal(started.length, 1);
+    assert.deepEqual(started[0].slice(0, 3), ["Agent started", agent.id, "attempts=8"]);
+    assert.match(String(started[0][3]), /^duration=\d+s$/);
     // The started client syncs.
     await until(() => server.since.length === 1, "the long-poll is in flight");
 });
