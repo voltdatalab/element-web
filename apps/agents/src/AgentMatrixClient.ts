@@ -102,10 +102,11 @@ export function matrixFailure(error: unknown): MatrixFailure {
     const matrix = typeof errcode === "string" && /^M_[A-Z_]{1,60}$/.test(errcode) ? errcode : undefined;
     const network = typeof code === "string" && networkCodes.has(code) ? code : undefined;
     const own = typeof message === "string" && /^matrix_[a-z0-9_]{1,40}$/.test(message) ? message : undefined;
-    // Without a status, the request library failed (with a code for the network or TLS, none for a bad URL).
+    // The homeserver itself refused the request: a Matrix error in a 4xx other than 429.
     const refused = typeof errcode === "string" && status !== undefined && status < 500 && status !== 429;
     return {
         code: matrix ?? network ?? (status === undefined ? (own ?? "unknown") : `http_${status}`),
+        // Without a status, the request library failed: with a code for the network or TLS, without one for a bad URL.
         transient: isRequestFailure(error) && (status === undefined ? typeof code === "string" : !refused),
         tokenRejected: matrix === "M_UNKNOWN_TOKEN",
         softLogout:
