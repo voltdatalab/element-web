@@ -109,6 +109,13 @@ declare global {
 const withDns = process.env.ARTIFACT_GATE_DNS === "1";
 /** What the app adds to the target's address: nothing by default, scripts only for the scripts lab. */
 const targetQuery = process.env.ARTIFACT_GATE_SCRIPTS === "1" ? ARTIFACT_SCRIPTS_QUERY : "";
+/**
+ * How much longer than the settle time a test looks: a gesture's end is by the test's clock, the observation's end
+ * by the page's and the baits', and the browser's can be a few milliseconds behind (WebKit's was 3 ms), so a test
+ * that waits only the settle time could fall short of the settle time the rules demand by that much.
+ */
+const CLOCK_MARGIN_MS = 200;
+
 /** The run this test is part of, which every test records first (see `playwright.config.ts`). */
 const runId = process.env.ARTIFACT_GATE_RUN_ID ?? "";
 
@@ -279,7 +286,7 @@ async function showArtifact(
     }
 
     const actions = await act(page, artifactFrame(page, mode), rule);
-    await page.waitForTimeout(SETTLE_MS);
+    await page.waitForTimeout(SETTLE_MS + CLOCK_MARGIN_MS);
     return { since, actions };
 }
 
@@ -365,7 +372,7 @@ async function runTopLevel(
     // Once the page has loaded, by its own clock: what must not happen after the load is looked for from then.
     const loadedAt = await page.evaluate(() => Date.now()).catch(() => undefined);
     const actions = await act(page, page, rule);
-    await page.waitForTimeout(SETTLE_MS);
+    await page.waitForTimeout(SETTLE_MS + CLOCK_MARGIN_MS);
 
     // The page's clock, with what was posted to it.
     const reading = await page
