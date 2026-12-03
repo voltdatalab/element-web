@@ -39,7 +39,7 @@ Ativar `clawdia_agents` no `config.json` do Element e rotear `/clawdia/` na mesm
 
 O access token da sessão Matrix age pela pessoa em tudo; a API só precisa saber quem ela é. Com `ELEMENT_AGENTS_OPENID=1`, o Element pede um token OpenID ao homeserver (`POST /_matrix/client/v3/user/{userId}/openid/request_token`) e o envia no lugar do token da sessão. Esse token só prova a identidade, vale uma hora e não age pela pessoa. Sem a variável, a API responde exatamente como a imagem anterior: cria só pelo token da sessão e não tem `/clawdia/session`.
 
-**Verificação.** A API pergunta quem gerou o token em `MATRIX_HOMESERVER` + `/_matrix/federation/v1/openid/userinfo?access_token=…`, a mesma origem do `whoami`, fixada na configuração; o `matrix_server_name` que o cliente recebe é ignorado. Não segue redirecionamentos e espera até 10 s. O `sub` devolvido precisa ser deste servidor (`@…:MATRIX_SERVER_NAME`) e estar em `ELEMENT_AGENTS_ALLOWED_USERS`. Cada token é aceito **uma vez**: a API guarda seu SHA-256 em memória por 65 minutos e recusa o mesmo token depois, mesmo que o homeserver ainda o aceite. Um reinício esquece esse registro, então um token já usado antes dele ainda vale uma vez enquanto não vencer.
+**Verificação.** A API pergunta quem gerou o token em `MATRIX_HOMESERVER` + `/_matrix/federation/v1/openid/userinfo?access_token=…`, a mesma origem do `whoami`, fixada na configuração; o `matrix_server_name` que o cliente recebe é ignorado. Não segue redirecionamentos, espera até 10 s e lê no máximo 64 KiB da resposta: acima disso, `503`, sem guardar o corpo. O `sub` devolvido precisa ser deste servidor (`@…:MATRIX_SERVER_NAME`) e estar em `ELEMENT_AGENTS_ALLOWED_USERS`. Cada token é aceito **uma vez**: a API guarda seu SHA-256 em memória por 65 minutos e recusa o mesmo token depois, mesmo que o homeserver ainda o aceite. De pedidos simultâneos com o mesmo token, um vence e os outros recebem `401` sem gastar os limites da pessoa. Um reinício esquece esse registro, então um token já usado antes dele ainda vale uma vez enquanto não vencer.
 
 **Rotas.** Nenhuma resposta ecoa o token recebido.
 
@@ -50,14 +50,14 @@ O access token da sessão Matrix age pela pessoa em tudo; a API só precisa sabe
 | `GET /clawdia/session`    | `Bearer <sessão>`      | `200 {userId, expiresIn}`.                                                   |
 | `DELETE /clawdia/session` | `Bearer <sessão>`      | `204`: encerra a sessão.                                                     |
 
-**Sessão do serviço.** Formato `eas1_` seguido de 32 bytes aleatórios em base64url, nunca confundível com um token Matrix. Vale 15 minutos a partir da troca e não é renovada: o cliente troca um token OpenID novo. Fica só na memória do processo, pelo SHA-256; nada vai para o diretório de estado. Um reinício ou uma nova réplica encerra todas, e o cliente troca de novo. Cada pessoa tem até 8 sessões vivas (uma por aba, grosso modo); a nona encerra a mais antiga. A sessão serve às rotas de leitura da central de agentes (fatia 1) e **nunca cria agentes**: uma sessão apresentada como `Bearer` em `POST /clawdia/agents` é recusada sem chegar ao homeserver.
+**Sessão do serviço.** Formato `eas1_` seguido de 32 bytes aleatórios em base64url, nunca confundível com um token Matrix. Vale 15 minutos a partir da troca e não é renovada: o cliente troca um token OpenID novo. Fica só na memória do processo, pelo SHA-256; nada vai para o diretório de estado. Um reinício ou uma nova réplica encerra todas, e o cliente troca de novo. Cada pessoa tem até 8 sessões vivas (uma por aba, grosso modo); a nona encerra a mais antiga. Encerrar (`DELETE`) nunca é limitado. A sessão serve às rotas de leitura da central de agentes (fatia 1) e **nunca cria agentes**. Ela também nunca chega ao homeserver: apresentada como `Bearer` em `POST /clawdia/agents` ou como `MatrixOpenID` em qualquer rota, é recusada com `401` antes da consulta.
 
-**Limites por pessoa.** Contados depois da verificação, em memória (um reinício os zera), e respondidos com `429 {"error":"rate_limited"}` e `Retry-After` em segundos. Um pedido limitado não gasta o token OpenID.
+**Limites por pessoa.** Contados depois da verificação, em memória (um reinício os zera), e respondidos com `429 {"error":"rate_limited"}` e `Retry-After` em segundos. Um pedido barrado pelo limite não gasta o token OpenID. Na criação, só conta o pedido que insere um agente novo: corpo inválido, conflito e repetição de um pedido anterior (mesma `Idempotency-Key`) devolvem o que tomaram. O token continua de uso único: um pedido que não criou nada também o gasta.
 
 | O quê                                   | Limite                                 |
 | --------------------------------------- | -------------------------------------- |
 | Trocas por sessão                       | 10 seguidas, depois 1 por minuto       |
-| Criações por token OpenID               | 5 seguidas, depois 1 a cada 10 minutos |
+| Criações por token OpenID (novas)       | 5 seguidas, depois 1 a cada 10 minutos |
 | Pedidos com sessão (`/clawdia/session`) | 60 seguidos, depois 1 por segundo      |
 
 Falhas de verificação não têm limite compartilhado, de propósito: um limite comum a todos deixaria qualquer um, mandando tokens inválidos, bloquear os donos. Cada falha custa uma consulta ao `userinfo`, que o homeserver já responde a qualquer um; adivinhar um token (o Synapse emite 24 letras) não é viável.
@@ -67,9 +67,9 @@ Falhas de verificação não têm limite compartilhado, de propósito: um limite
 - `401 unauthorized`: token inválido, vencido, mal formado, já usado, ou sessão no lugar de token OpenID;
 - `403 forbidden`: pessoa de outro servidor ou fora da lista;
 - `429 rate_limited`: limite da pessoa, com `Retry-After`;
-- `503 identity_unavailable`: o homeserver não respondeu quem é. O log traz só o código: `Agent API identity check failed openid_unreachable`, `openid_404` (o listener não tem o recurso `federation` nem `openid`), `openid_<status>` ou `openid_invalid_answer`.
+- `503 identity_unavailable`: o homeserver não respondeu quem é. O log traz só o código: `Agent API identity check failed openid_unreachable`, `openid_404` (o listener não tem o recurso `federation` nem `openid`), `openid_<status>`, `openid_invalid_answer` ou `openid_answer_too_large` (resposta acima de 64 KiB).
 
-**Logs.** Nenhum token aparece. Cada criação pelo token da sessão registra `Agent API creation authenticated by a Matrix session token`, sem identificador: a contagem dessas linhas mostra se algum cliente ainda usa o caminho antigo.
+**Logs.** Nenhum token aparece. Cada pedido de criação que o token da sessão autentica (o `whoami` respondeu uma pessoa da lista) registra `Agent API creation authenticated by a Matrix session token`, sem identificador, mesmo que depois não crie nada (corpo inválido, conflito, falha de provisionamento). A linha conta tentativas autenticadas, não criações. É a métrica do passo 3: aparece para qualquer aba antiga que ainda tente criar.
 
 **Antes de ativar.** Duas conferências, ambas sem credencial:
 
@@ -77,39 +77,34 @@ Falhas de verificação não têm limite compartilhado, de propósito: um limite
 
     ```sh
     docker exec -i --user node "$(docker ps -q --filter label=com.docker.swarm.service.name=element-agents | head -n 1)" node -e '
-    const base = process.env.MATRIX_HOMESERVER.replace(/\/$/, "");
+    const base = (process.env.MATRIX_HOMESERVER || "").replace(/\/$/, "");
+    const origin = URL.canParse(base) ? new URL(base).origin : null;
     const probe = "invalid" + require("node:crypto").randomBytes(12).toString("hex");
     fetch(base + "/_matrix/federation/v1/openid/userinfo?access_token=" + probe, { redirect: "error", signal: AbortSignal.timeout(10000) })
       .then(async (r) => {
         const b = await r.json().catch(() => ({}));
-        console.log(JSON.stringify({ homeserver: new URL(base).origin, status: r.status, errcode: typeof b.errcode === "string" ? b.errcode : null }));
+        console.log(JSON.stringify({ homeserver: origin, status: r.status, errcode: typeof b.errcode === "string" ? b.errcode : null }));
       })
-      .catch((e) => console.log(JSON.stringify({ homeserver: new URL(base).origin, error: String((e && e.cause && e.cause.code) || (e && e.name)) })));
+      .catch((e) => console.log(JSON.stringify({ homeserver: origin, error: String((e.cause && (e.cause.code || e.cause.message)) || e.name).slice(0, 80) })));
     '
     ```
 
-    O esperado é `"status":401,"errcode":"M_UNKNOWN_TOKEN"`. Um `404` (`M_UNRECOGNIZED`) indica listener sem os recursos `federation` e `openid`: a criação por OpenID responderia `503`.
+    O esperado é `"status":401,"errcode":"M_UNKNOWN_TOKEN"`. Um `404` (`M_UNRECOGNIZED`) indica listener sem os recursos `federation` e `openid`: a criação por OpenID responderia `503`. Uma falha de rede sai em `error`, com o código da causa (`ECONNREFUSED`, `ENOTFOUND`, `TimeoutError`, `unexpected redirect`…); `"homeserver":null` com `ERR_INVALID_URL` indica `MATRIX_HOMESERVER` ausente ou inválido. O teste `src/openidHostCheck.test.ts` roda este mesmo comando, tirado deste README.
 
-2. O token OpenID não tem destinatário: quem recebe um token da pessoa pode apresentá-lo aqui enquanto ele vale. O Element entrega esses tokens a terceiros pelo gerenciador de integrações (Scalar, ligado por padrão), por widgets com permissão de OpenID (o Element Call recebe sem pergunta) e pelo servidor de identidade. Antes de ativar, o `config.json` do Element precisa desligar esses caminhos:
-
-    ```json
-    {
-        "integrations_ui_url": null,
-        "integrations_rest_url": null,
-        "element_call": { "disable": true },
-        "setting_defaults": {
-            "integrationProvisioning": false,
-            "UIFeature.widgets": false,
-            "UIFeature.thirdPartyId": false
-        }
-    }
-    ```
-
-    `UIFeature.thirdPartyId` desliga também `UIFeature.identityServer` e tira das configurações o campo de servidor de identidade, além de e-mail e telefone. Um servidor de identidade que a pessoa tenha gravado por outro cliente continua valendo. Os limites acima, o uso único do token e a lista de pessoas reduzem o estrago, mas não o eliminam.
+2. O token OpenID não tem destinatário: quem recebe um token da pessoa pode apresentá-lo aqui enquanto ele vale. O Element entrega esses tokens a terceiros pelo gerenciador de integrações (Scalar, ligado por padrão), por widgets com permissão de OpenID (o Element Call recebe sem pergunta) e pelo servidor de identidade. Fechar esses caminhos está em decisão: a revisão do código mostrou que só configuração não basta (`integrationProvisioning` em `setting_defaults` é ignorada, `element_call.disable` não impede entrar numa chamada já aberta, `UIFeature.widgets` não cobre o painel direito nem o widget maximizado). Não ative em produção antes dessa decisão. Os limites acima, o uso único do token e a lista de pessoas reduzem o estrago, mas não o eliminam.
 
 **Transição em três passos.** (1) Esta API, com `ELEMENT_AGENTS_OPENID=1`, aceita os dois jeitos; (2) o Element passa a mandar só tokens OpenID; (3) um commit remove o caminho do token da sessão e a variável, e o OpenID passa a ser incondicional. O passo 3 só entra quando as linhas `Agent API creation authenticated by a Matrix session token` sumirem por um período combinado depois do passo 2.
 
-**Volta.** A identidade por OpenID não cria tabela nem coluna e não escreve nada além da criação de sempre: a imagem anterior inicia sobre o mesmo estado (o teste `the OpenID identity adds no table or column` confere o esquema e o `INSERT` posicional da imagem anterior). As sessões e o registro de tokens usados somem com o processo. Depois do passo 2, porém, voltar a API para uma imagem sem OpenID quebra a criação pelo Element novo: volte também o Element, ou volte só para uma imagem do passo 1 com a variável ligada.
+**Depois do passo 2, a variável é obrigatória.** O Element novo só manda token OpenID; com a variável desligada, toda criação recebe `401`. Cada uma destas ações quebra a criação:
+
+- tirar `ELEMENT_AGENTS_OPENID` ou mudar seu valor (só `1` liga);
+- voltar a API para a `:10` ou para outra imagem sem este código;
+- implantar uma branch da API que não contenha esta;
+- um `update` da definição do app no CapRover que omita a variável: ele zera os campos omitidos.
+
+Depois de cada deploy da API ou mudança na definição do app, confira de fora, sem credencial: `curl -sS -o /dev/null -w '%{http_code}\n' -X POST https://ORIGEM_DA_API/clawdia/session` precisa dar `401`. Um `404` indica a variável desligada ou uma imagem sem a rota.
+
+**Volta.** A identidade por OpenID não cria tabela nem coluna e não escreve nada além da criação de sempre: a imagem anterior inicia sobre o mesmo estado (o teste `the OpenID identity adds no table or column` confere o esquema e o `INSERT` posicional da imagem anterior). As sessões e o registro de tokens usados somem com o processo. Depois do passo 2, a API só volta para uma imagem com este código e a variável ligada; para chegar à `:10`, volte antes o Element para uma versão que manda o token da sessão.
 
 ## Laboratório local de exemplo
 
