@@ -10,7 +10,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
-import MatrixBotSdk from "matrix-bot-sdk";
+import MatrixBotSdk, { CryptoClient, RustSdkCryptoStorageProvider, SimpleFsStorageProvider } from "matrix-bot-sdk";
 import { AgentMatrixClient, logMatrixError, matrixFailure } from "./AgentMatrixClient.ts";
 import { AgentManager } from "./matrix.ts";
 import { AgentStore } from "./store.ts";
@@ -22,8 +22,8 @@ MatrixBotSdk.LogService.setLogger({ trace: quiet, debug: quiet, info: quiet, war
 
 const AGENT = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
 
-/** A homeserver answer: a JSON body with its status, or a network error of the request library. */
-type Answer = { status?: number; body?: unknown } | { network: string };
+/** A homeserver answer: a JSON body with its status, a network error of the request library, or none at all. */
+type Answer = { status?: number; body?: unknown } | { network: string } | "hold";
 type Route = (method: string, path: string, query: Record<string, unknown> | undefined, body: unknown) => Answer;
 
 /** Answer every request of the SDK clients in this process; restored after the test. */
@@ -44,6 +44,7 @@ function homeserver(t: TestContext, route: Route): string[] {
                 params.qs ?? undefined,
                 typeof params.body === "string" ? JSON.parse(params.body) : undefined,
             );
+            if (answer === "hold") return;
             if ("network" in answer) {
                 callback(Object.assign(new Error("request failed"), { code: answer.network }));
                 return;
@@ -96,6 +97,90 @@ const timeline = (roomId: string, ...events: SharedMessage[]): SharingSync => ({
     next_batch: "after",
     rooms: { join: { [roomId]: { timeline: { events } } } },
 });
+
+const DM = "!dm:test";
+const BOT = "@bot:test";
+const OWNER = "@owner:test";
+
+const text = (eventId: string): SharedMessage => ({
+    event_id: eventId,
+    sender: OWNER,
+    type: "m.room.message",
+    content: { msgtype: "m.text", body: eventId },
+});
+
+interface Script {
+    /** Answer the n-th `/sync` (counted from 0). */
+    sync(n: number): Answer;
+    /** Answer a request differently from the defaults below. */
+    special?(method: string, route: string): Answer | undefined;
+}
+
+/**
+ * A homeserver for one encrypted bot: whoami with a device, joined rooms, the encryption state of each room, room
+ * members, `keys/*` and a scripted `/sync`. Records the `since` of each long-poll and the body of each key upload.
+ */
+function botHomeserver(t: TestContext, script: Script): { calls: string[]; since: unknown[]; uploads: unknown[] } {
+    const since: unknown[] = [];
+    const uploads: unknown[] = [];
+    let polls = 0;
+    const calls = homeserver(t, (method, route, query, body) => {
+        if (route.endsWith("/keys/upload")) uploads.push(body);
+        const special = script.special?.(method, route);
+        if (special) return special;
+        if (route.endsWith("/sync")) {
+            since.push(query?.since);
+            return script.sync(polls++);
+        }
+        if (route.endsWith("/account/whoami")) return { body: { user_id: BOT, device_id: "DEVBOT" } };
+        if (route.endsWith("/account_data/m.direct")) return { status: 404, body: { errcode: "M_NOT_FOUND" } };
+        if (route.endsWith("/joined_rooms")) return { body: { joined_rooms: [DM] } };
+        if (route.endsWith("/keys/upload")) {
+            const keys = Object.keys((body as { one_time_keys?: object }).one_time_keys ?? {}).length;
+            return { body: { one_time_key_counts: { signed_curve25519: keys } } };
+        }
+        if (route.endsWith("/keys/query")) return { body: { device_keys: {}, failures: {} } };
+        if (route.endsWith("/keys/claim")) return { body: { one_time_keys: {}, failures: {} } };
+        if (route.includes("/state/m.room.encryption")) return { body: { algorithm: "m.megolm.v1.aes-sha2" } };
+        if (route.includes("/state/m.room.history_visibility")) return { body: { history_visibility: "shared" } };
+        if (route.endsWith("/members"))
+            return {
+                body: {
+                    chunk: [BOT, OWNER].map((user) => ({
+                        event_id: `$member-${user}`,
+                        type: "m.room.member",
+                        state_key: user,
+                        sender: user,
+                        content: { membership: "join" },
+                    })),
+                },
+            };
+        return { body: {} };
+    });
+    return { calls, since, uploads };
+}
+
+/** An agent client with its own sync and crypto stores in a temporary folder. */
+function encryptedClient(t: TestContext): TestClient {
+    const dir = mkdtempSync(path.join(tmpdir(), "sync-resilience-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const client = new TestClient(
+        "https://private.invalid",
+        "private-token",
+        new SimpleFsStorageProvider(path.join(dir, "matrix.json")),
+        new RustSdkCryptoStorageProvider(path.join(dir, "crypto"), 0 /* StoreType.Sqlite */),
+    );
+    client.agentId = AGENT;
+    t.after(() => {
+        client.stop();
+        // A crypto machine left open makes the native binding abort the test process at exit.
+        (client.crypto as unknown as { engine?: { machine: { close(): void } } }).engine?.machine.close();
+    });
+    return client;
+}
+
+const oneTimeKeys = (upload: unknown): string[] =>
+    Object.keys((upload as { one_time_keys?: object } | undefined)?.one_time_keys ?? {});
 
 void test("matrixFailure prints only codes and tells which failures may pass", () => {
     const network = Object.assign(new Error("connect ECONNREFUSED 10.0.0.1:8008"), { code: "ECONNREFUSED" });
@@ -269,4 +354,92 @@ void test("an interrupted turn names its agent", async (t) => {
     );
     await manager.drain(agent, bot);
     assert.deepEqual(log.errors, [["Agent turn interrupted", agent.id]]);
+});
+
+for (const decisions of [false, true])
+    void test(`a failed encryption request after a batch does not stop the sync and is sent again after the next batch (decisions ${decisions ? "on" : "off"})`, async (t) => {
+        const log = lines(t);
+        // The server holds no one-time key of the bot: the crypto machine uploads new ones after each batch.
+        const batch = (n: number, eventId: string): object => ({
+            next_batch: `s${n}`,
+            device_one_time_keys_count: { signed_curve25519: 0 },
+            rooms: { join: { [DM]: { timeline: { events: [text(eventId)] } } } },
+        });
+        const server = botHomeserver(t, {
+            sync: (n) => (n === 0 ? { body: batch(1, "$one") } : n === 1 ? { body: batch(2, "$two") } : "hold"),
+            // The first upload (at start) passes; the one after the first batch finds the homeserver gone.
+            special: (_method, route) =>
+                route.endsWith("/keys/upload") && server.uploads.length === 2 ? { network: "ECONNREFUSED" } : undefined,
+        });
+        const client = encryptedClient(t);
+        client.decisionsEnabled = decisions;
+        const admitted: string[] = [];
+        const acknowledged: string[] = [];
+        client.on("room.message", (_roomId: string, event: SharedMessage) => admitted.push(event.event_id));
+        client.afterSync = (synced) => acknowledged.push(synced.next_batch);
+        await client.start();
+        await until(() => server.since.length === 3, "the third long-poll is in flight");
+        client.stop();
+        // No event skipped or repeated, both batches acknowledged, and the cursor saved after each.
+        assert.deepEqual(admitted, ["$one", "$two"]);
+        assert.deepEqual(acknowledged, ["s1", "s2"]);
+        assert.deepEqual(server.since, [undefined, "s1", "s2"]);
+        assert.equal(await client.storageProvider.getSyncToken(), "s2");
+        // The machine handed the failed upload out again after the next batch, with the same one-time keys.
+        assert.equal(server.uploads.length, 3);
+        const failed = oneTimeKeys(server.uploads[1]);
+        assert.ok(failed.length > 0);
+        assert.ok(failed.every((id) => oneTimeKeys(server.uploads[2]).includes(id)));
+        assert.deepEqual(log.errors, [
+            ["Matrix client operation failed", "direct_map", "M_NOT_FOUND", AGENT],
+            ["Matrix client operation failed", "http", "ECONNREFUSED", AGENT],
+            ["Agent crypto requests failing", AGENT, "ECONNREFUSED", "attempts=1", "duration=0s"],
+        ]);
+        assert.deepEqual(log.infos, [["Agent crypto requests resumed", AGENT, "attempts=1", "duration=0s"]]);
+    });
+
+void test("any failed encryption request leaves the batch acknowledged; a local crypto error still stops the sync", async (t) => {
+    const log = lines(t);
+    let failure: unknown;
+    // Bound by each client below when it is created, in place of the SDK's method.
+    t.mock.method(CryptoClient.prototype, "updateSyncData", async () => {
+        throw failure;
+    });
+    let answer: Answer = "hold";
+    homeserver(t, () => answer);
+    for (const [served, code] of [
+        [{ network: "ETIMEDOUT" }, "ETIMEDOUT"],
+        [{ status: 502, body: "<html></html>" }, "http_502"],
+        [{ status: 400, body: { errcode: "M_INVALID_PARAM", error: "private" } }, "M_INVALID_PARAM"],
+        [{ status: 401, body: { errcode: "M_UNKNOWN_TOKEN", error: "private" } }, "M_UNKNOWN_TOKEN"],
+    ] as const) {
+        const client = encryptedClient(t);
+        answer = served;
+        failure = await client.doRequest("POST", "/_matrix/client/v3/keys/upload", null, {}).catch((e: unknown) => e);
+        let acknowledged = 0;
+        client.afterSync = () => {
+            acknowledged++;
+        };
+        await client.run(timeline(DM, text("$x")));
+        assert.equal(acknowledged, 1, code);
+        assert.deepEqual(log.errors.at(-1), [
+            "Agent crypto requests failing",
+            AGENT,
+            code,
+            "attempts=1",
+            "duration=0s",
+        ]);
+    }
+    // The crypto machine or its store failing locally: the batch is not acknowledged and the sync stops, as before.
+    const client = encryptedClient(t);
+    const stop = t.mock.method(client, "stop");
+    failure = new Error("local crypto store failure");
+    let acknowledged = 0;
+    client.afterSync = () => {
+        acknowledged++;
+    };
+    await assert.rejects(client.run(timeline(DM, text("$y"))), /local crypto store failure/);
+    assert.equal(acknowledged, 0);
+    assert.equal(stop.mock.callCount(), 1);
+    assert.deepEqual(log.errors.at(-1), ["Agent sync stopped", AGENT, "unknown"]);
 });

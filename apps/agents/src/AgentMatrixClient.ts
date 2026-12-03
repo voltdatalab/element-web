@@ -6,12 +6,16 @@ Please see LICENSE in the repository root for full details.
 */
 
 import { AsyncLocalStorage } from "node:async_hooks";
-import { MatrixClient } from "matrix-bot-sdk";
+import { type CryptoClient, MatrixClient } from "matrix-bot-sdk";
 import type { SharingSync } from "./roomSharingTypes.ts";
 
 const operation = new AsyncLocalStorage<string>();
 /** The agent whose client does the work: its requests and its sync loop, with the SDK's log lines inside them. */
 const agentScope = new AsyncLocalStorage<string>();
+/** Errors that came out of a homeserver request of an agent client: network, timeout or any HTTP status. */
+const requestFailures = new WeakSet<object>();
+const isRequestFailure = (error: unknown): boolean =>
+    typeof error === "object" && error !== null && requestFailures.has(error);
 /** Network failures of the SDK's request library: the homeserver may answer the same request later. */
 const networkCodes = new Set([
     "ECONNRESET",
@@ -134,6 +138,11 @@ class Outage {
 
 /** Commit admissions and initial-room boundaries before persisting the SDK sync cursor. */
 export class AgentMatrixClient extends MatrixClient {
+    public constructor(...args: ConstructorParameters<typeof MatrixClient>) {
+        super(...args);
+        if (this.crypto) this.keepSyncThroughCryptoRequests(this.crypto);
+    }
+
     public override doRequest(...args: Parameters<MatrixClient["doRequest"]>): ReturnType<MatrixClient["doRequest"]> {
         const [method, endpoint] = args;
         let label = "http";
@@ -145,7 +154,10 @@ export class AgentMatrixClient extends MatrixClient {
             else if (endpoint.includes("/state/m.room.encryption")) label = "room_encryption";
             else if (endpoint.includes("/state/m.room.history_visibility")) label = "history_visibility";
         }
-        return this.scoped(() => operation.run(label, () => super.doRequest(...args)));
+        return this.scoped(() => operation.run(label, () => super.doRequest(...args))).catch((error: unknown) => {
+            if (typeof error === "object" && error !== null) requestFailures.add(error);
+            throw error;
+        });
     }
 
     protected override persistTokenAfterSync = true;
@@ -161,6 +173,7 @@ export class AgentMatrixClient extends MatrixClient {
     public admissionClosed?: () => boolean;
     private stopRequested = false;
     private readonly syncOutage = new Outage("sync");
+    private readonly cryptoOutage = new Outage("crypto requests");
 
     /** The sync loop begins inside `start` and keeps its scope, so the SDK's sync and decryption lines name the agent. */
     public override start(...args: Parameters<MatrixClient["start"]>): ReturnType<MatrixClient["start"]> {
@@ -217,6 +230,28 @@ export class AgentMatrixClient extends MatrixClient {
             if (!requested) console.error("Agent sync stopped", this.who, matrixFailure(error).code);
             throw error;
         }
+    }
+
+    /**
+     * Before any event of a batch, the SDK's `processSync` hands the batch's to-device messages, key counts and device
+     * lists to the crypto machine (local), and then sends the machine's outgoing requests (`keys/*`, to-device)
+     * without handling their errors (`CryptoClient.ts:179-189`, `RustEngine.ts:39-66`). A failed request would fail
+     * the batch and stop this agent's sync for good. The machine keeps a request it was not told was sent and hands
+     * it out again on its next run, after the next batch, so a request that failed (network, timeout or any HTTP
+     * status) is only reported here; a local error still fails the batch.
+     */
+    private keepSyncThroughCryptoRequests(crypto: CryptoClient): void {
+        const updateSyncData = crypto.updateSyncData.bind(crypto);
+        crypto.updateSyncData = async (...args) => {
+            try {
+                await updateSyncData(...args);
+            } catch (error) {
+                if (!isRequestFailure(error)) throw error;
+                this.cryptoOutage.failed(this.who, matrixFailure(error).code, this.clock());
+                return;
+            }
+            this.cryptoOutage.resumed(this.who, this.clock());
+        };
     }
 
     /** The batch was acknowledged: an outage ends here, once events flow again, not when `/sync` first answers. */
