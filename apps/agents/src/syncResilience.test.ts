@@ -7,6 +7,7 @@ Please see LICENSE in the repository root for full details.
 
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
@@ -128,7 +129,9 @@ interface Script {
     /** Answer the n-th `/sync` (counted from 0). */
     sync(n: number): Answer;
     /** Answer a request differently from the defaults below. */
-    special?(method: string, route: string): Answer | undefined;
+    special?(method: string, route: string, body: unknown): Answer | undefined;
+    /** Other users' devices, by user, for `keys/query`; the bot's own device is the one it uploaded. */
+    devices?: Record<string, object>;
 }
 
 /**
@@ -147,7 +150,7 @@ function botHomeserver(
     const calls = homeserver(t, (method, route, query, body) => {
         if (route.endsWith("/keys/upload")) uploads.push(body);
         if (route.endsWith("/keys/query")) queries.push(body);
-        const special = script.special?.(method, route);
+        const special = script.special?.(method, route, body);
         if (special) return special;
         if (route.endsWith("/sync")) {
             since.push(query?.since);
@@ -160,7 +163,17 @@ function botHomeserver(
             const keys = Object.keys((body as { one_time_keys?: object }).one_time_keys ?? {}).length;
             return { body: { one_time_key_counts: { signed_curve25519: keys } } };
         }
-        if (route.endsWith("/keys/query")) return { body: { device_keys: {}, failures: {} } };
+        if (route.endsWith("/keys/query")) {
+            // As Synapse does, every requested user is in the answer, even without devices: a user left out stays
+            // pending in the crypto machine, which then waits 5 s for it before claiming keys.
+            const own = uploads.map((upload) => (upload as { device_keys?: object }).device_keys).find(Boolean);
+            const users = Object.keys((body as { device_keys?: object }).device_keys ?? {});
+            const devices = (user: string): object =>
+                user === BOT ? (own ? { DEVBOT: own } : {}) : (script.devices?.[user] ?? {});
+            return {
+                body: { device_keys: Object.fromEntries(users.map((user) => [user, devices(user)])), failures: {} },
+            };
+        }
         if (route.endsWith("/keys/claim")) return { body: { one_time_keys: {}, failures: {} } };
         if (route.includes("/state/m.room.encryption")) return { body: { algorithm: "m.megolm.v1.aes-sha2" } };
         if (route.includes("/state/m.room.history_visibility")) return { body: { history_visibility: "shared" } };
@@ -473,6 +486,123 @@ const queried = (queries: unknown[], user: string): boolean =>
     queries.some((query) => Object.hasOwn((query as { device_keys?: object }).device_keys ?? {}, user));
 const agentLines = (logged: unknown[][]): unknown[][] =>
     logged.filter((line) => typeof line[0] === "string" && line[0].startsWith("Agent "));
+
+/** The part of the SDK's crypto binding that plays the owner's device. */
+interface OwnerDevice {
+    outgoingRequests(): Promise<{ type: number; body: string }[]>;
+    receiveSyncChanges(toDevice: string, lists: unknown, counts: object, fallbackKeys: string[]): Promise<string>;
+    decryptRoomEvent(event: string, roomId: unknown): Promise<{ event: string }>;
+    close(): void;
+}
+const olm = createRequire(createRequire(import.meta.url).resolve("matrix-bot-sdk"))(
+    "@matrix-org/matrix-sdk-crypto-nodejs",
+) as {
+    OlmMachine: { initialize(...args: unknown[]): Promise<OwnerDevice> };
+    UserId: new (id: string) => unknown;
+    DeviceId: new (id: string) => unknown;
+    RoomId: new (id: string) => unknown;
+    DeviceLists: new (changed: unknown[], left: unknown[]) => unknown;
+};
+
+void test("a reply fails while its room key cannot be shared, also after a batch with failed crypto requests, and the key goes out before it", async (t) => {
+    const log = lines(t);
+    // A real device of the owner, with a one-time key, to share the room key with.
+    const dir = mkdtempSync(path.join(tmpdir(), "sync-resilience-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const owner = await olm.OlmMachine.initialize(
+        new olm.UserId(OWNER),
+        new olm.DeviceId("OWNERDEV"),
+        path.join(dir, "owner"),
+        "",
+        0 /* StoreType.Sqlite */,
+    );
+    t.after(() => owner.close());
+    const keys = JSON.parse(
+        (await owner.outgoingRequests()).find((request) => request.type === 0 /* RequestType.KeysUpload */)!.body,
+    ) as { device_keys: object; one_time_keys: Record<string, object> };
+    const [keyId, oneTimeKey] = Object.entries(keys.one_time_keys)[0];
+    const down = new Set<string>();
+    const shared: { messages: Record<string, Record<string, object>> }[] = [];
+    const server = botHomeserver(t, {
+        sync: () => "hold",
+        devices: { [OWNER]: { OWNERDEV: keys.device_keys } },
+        special: (_method, route, body) => {
+            if ([...down].some((part) => route.includes(part))) return { network: "ECONNREFUSED" };
+            if (route.endsWith("/joined_members")) return { body: { joined: { [BOT]: {}, [OWNER]: {} } } };
+            if (route.endsWith("/keys/claim"))
+                return { body: { one_time_keys: { [OWNER]: { OWNERDEV: { [keyId]: oneTimeKey } } }, failures: {} } };
+            if (route.includes("/sendToDevice/")) shared.push(body as (typeof shared)[number]);
+            return undefined;
+        },
+    });
+    const client = encryptedClient(t);
+    await client.start();
+    // As the service sends a reply: encrypt it for the room, then put the event in the room.
+    const reply = async (): Promise<object> => {
+        const encrypted = await client.crypto.encryptRoomEvent(DM, "m.room.message", {
+            msgtype: "m.text",
+            body: "olá",
+        });
+        await client.doRequest(
+            "PUT",
+            `/_matrix/client/v3/rooms/${encodeURIComponent(DM)}/send/m.room.encrypted/reply`,
+            null,
+            encrypted,
+        );
+        return encrypted;
+    };
+    const refused = (error: unknown): boolean => matrixFailure(error).code === "ECONNREFUSED";
+    // The owner's device keys, a one-time key of that device, and the room key sent to it: while any of these
+    // requests fails, the reply fails with it.
+    for (const part of ["/keys/query", "/keys/claim", "/sendToDevice/"]) {
+        down.add(part);
+        await assert.rejects(reply(), refused, part);
+        down.delete(part);
+    }
+    // A batch whose crypto requests fail is acknowledged (A), and the reply still fails while they do.
+    down.add("/keys/").add("/sendToDevice/");
+    let acknowledged = 0;
+    client.afterSync = () => {
+        acknowledged++;
+    };
+    // The server holds no one-time key of the bot: the machine uploads new ones after the batch.
+    await client.run({ next_batch: "s1", device_one_time_keys_count: { signed_curve25519: 0 } } as SharingSync);
+    assert.equal(acknowledged, 1);
+    await assert.rejects(reply(), refused);
+    down.clear();
+    assert.ok(!server.calls.some((call) => call.includes("/send/m.room.encrypted/")), "no reply went out");
+    assert.equal(shared.length, 0, "no room key reached the owner's device");
+    // Back: the room key goes to the owner's device first, then the reply, which that device can read.
+    const back = server.calls.length;
+    const encrypted = await reply();
+    const after = server.calls.slice(back);
+    const key = after.findIndex((call) => call.includes("/sendToDevice/"));
+    assert.ok(key !== -1 && key < after.findIndex((call) => call.includes("/send/m.room.encrypted/")));
+    await owner.receiveSyncChanges(
+        JSON.stringify(
+            shared.map(({ messages }) => ({
+                type: "m.room.encrypted",
+                sender: BOT,
+                content: messages[OWNER].OWNERDEV,
+            })),
+        ),
+        new olm.DeviceLists([], []),
+        {},
+        [],
+    );
+    const event = {
+        type: "m.room.encrypted",
+        event_id: "$reply",
+        sender: BOT,
+        origin_server_ts: 1,
+        content: encrypted,
+    };
+    const read = await owner.decryptRoomEvent(JSON.stringify(event), new olm.RoomId(DM));
+    assert.equal((JSON.parse(read.event) as { content: { body: string } }).content.body, "olá");
+    assert.deepEqual(agentLines(log.errors), [
+        ["Agent crypto requests failing", AGENT, "ECONNREFUSED", "attempts=1", "duration=0s"],
+    ]);
+});
 
 void test("a failed request of the SDK's crypto tracking does not end the process and is redone after the next batch", async (t) => {
     const log = lines(t);
