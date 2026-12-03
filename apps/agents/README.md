@@ -202,9 +202,37 @@ A etapa corre à parte: não atrasa o agente e uma falha não o interrompe. Cada
 
 **Reparo manual.** `manual_repair_required` significa que, depois de um envio aceito, o servidor continua sem uma assinatura válida do dispositivo (ou a identidade publicada deixou de conferir). Como o Synapse ignora novos envios sobre uma assinatura existente com o mesmo ID, repetir não resolve: o reparo é manual, no servidor, e a identidade local é preservada.
 
+## Falhas do Synapse: sync, partida e token
+
+Quando o Synapse reinicia, cai ou fica inalcançável (virada 7.10, troca do appservice 1.10, uma barreira de tráfego), cada agente continua tentando sozinho e o processo não cai (`src/AgentMatrixClient.ts`, `src/matrix.ts`). O `/health` continua respondendo 200 fixo e não reflete o sync: o estado de cada agente aparece só no log, nas linhas abaixo.
+
+**Sync.** Um `/sync` que falha (rede, prazo esgotado, HTTP 5xx ou 429) é repetido pelo SDK depois de 5 a 15 s, sem limite, a partir do cursor salvo. Os pedidos de criptografia que o SDK envia depois de cada lote (`keys/upload`, `keys/query`, `keys/claim`, to-device) não param mais o sync quando falham: o lote é processado e reconhecido, e a máquina de criptografia entrega de novo o pedido não confirmado depois do lote seguinte, com as mesmas chaves. Um erro local da máquina ou do banco de criptografia, ou uma admissão que falha, ainda para o sync daquele agente, como antes, e só um reinício da API o traz de volta (`Agent sync stopped`). A regra da 7.13 continua: um lote que termina depois de começado o desligamento nunca é reconhecido.
+
+**Rastreamento de criptografia.** O SDK acompanha os membros das salas cifradas (entrada do agente numa sala, eventos de membro, ativação da cifragem) sem esperar o resultado. Uma falha de rede ali virava rejeição sem tratamento, que encerrava o processo com todos os agentes. Agora ela é registrada, e a sala é rastreada de novo depois do próximo lote reconhecido: no máximo 100 salas, 10 novas tentativas cada, uma de cada vez. Cada uma segura a criptografia do agente por até 5 s enquanto a máquina espera as chaves de membros novos. Uma falha ao gravar o mapa `m.direct` (cache do SDK, que o serviço não lê) só é registrada.
+
+**Partida.** Na partida da API, a recuperação de um agente cujo cliente Matrix não alcança o homeserver, esgota o prazo ou recebe 5xx ou 429 tenta de novo depois de 5, 10, 20 e 40 s e depois a cada minuto, até o agente subir ou o encerramento começar. Enquanto isso, o agente fica `preparing`. `M_UNKNOWN_TOKEN`, `M_FORBIDDEN`, uma falha de provisionamento ou da microVM e um erro local deixam o agente `failed` na hora, como antes. A criação de agente pelo HTTP não espera: responde 503, e a próxima partida da API recupera o agente. Um encerramento durante a espera termina a recuperação com o último erro (`Agent recovery failed <agente>`).
+
+**Token rejeitado.** Se o homeserver recusar o token de um agente (`M_UNKNOWN_TOKEN`, com ou sem `soft_logout`), a API registra isso uma vez e passa a tentar o `/sync` a cada 5 minutos (mais o recuo do SDK), sem relogin: a senha do bot é apagada depois do login. Se o homeserver voltar a aceitar o token (banco restaurado, fim de uma migração), o sync retoma sozinho. Senão, o agente precisa de um token novo, por ação manual, para a qual ainda não há comando.
+
+**Linhas.** Todas trazem o ID do agente (o mesmo das pastas em `/data`; o usuário Matrix é `clawdia_<ID sem hífens>`), e nenhuma traz token, texto do servidor, URL, usuário ou sala. Os códigos são do Matrix (`M_*`), de rede (`ECONNREFUSED`, `ETIMEDOUT` etc.), `http_<status>`, do serviço (`matrix_*`) ou `unknown`.
+
+- `Matrix client operation failed <operação> <código> <agente>`: cada pedido que falha. O agente vem no fim, e as outras posições não mudaram.
+- `Agent sync failing <agente> <código> attempts=N duration=Ns`: primeira falha do `/sync` e, enquanto durar, no máximo uma vez por minuto. `Agent sync resumed <agente> attempts=N duration=Ns`: primeiro lote reconhecido depois da falha.
+- `Agent sync stopped <agente> <código>`: o sync daquele agente parou; reiniciar a API.
+- `Agent crypto requests failing <agente> <código> attempts=N duration=Ns` e `Agent crypto requests resumed <agente> …`: pedidos de criptografia depois de um lote.
+- `Agent crypto tracking failed <agente> room_event|room_join <código> retrying_after_next_sync|dropped` e `Agent crypto tracking recovered <agente> <tipo>`: rastreamento dos membros de uma sala.
+- `Agent direct map update failed <agente> <código>`: gravação do `m.direct` depois de um convite direto.
+- `Agent start failed <agente> <código> attempts=N [retry_in=Ns]`: recuperação na partida; `retry_in` só quando vai tentar de novo. `Agent started <agente> attempts=N duration=Ns` só aparece depois de novas tentativas.
+- `Agent Matrix token rejected <agente> M_UNKNOWN_TOKEN soft_logout=true|false retry_every=300s`: uma vez por sequência de rejeições.
+- `Agent turn interrupted <agente> [código]`: turno que não terminou. Antes da 7.15, a linha não trazia o agente, e o código vinha logo depois do texto.
+
+**Numa janela do Synapse.** Espere `Agent sync failing` de cada agente logo depois da parada e, na volta, `Agent sync resumed` (ou `Agent started … attempts=N`, se a API reiniciou no meio). Um agente sem `Agent sync resumed` depois da volta, ou com `Agent sync stopped`, `Agent Matrix token rejected` ou estado `failed`, pede atenção. Para acompanhar no host: `docker service logs --since 30m srv-captain--element-agents 2>&1 | grep -E 'Agent (sync|start|crypto|Matrix token|direct map)'`.
+
+**Compatibilidade.** Nenhuma variável de ambiente nova e nenhuma mudança no formato de `/data`; voltar para a `:10` é só trocar a imagem.
+
 ## Verificação
 
-No startup, `direct_map M_NOT_FOUND` pode ser um GET de `m.direct` que retornou 404: esse mapa é opcional. O SDK usa um mapa vazio e continua; não refaz a consulta imediatamente. Três GETs desse tipo, seguidos de `joined_rooms` e `/sync` com sucesso e de uma aprovação respondida, indicam ausência do mapa, não falha da ativação ou da delegação. Uma linha antiga `Matrix client operation failed` sozinha não identifica a operação: confira as contagens e os códigos do homeserver sem expor URLs, usuários ou salas.
+No startup, `direct_map M_NOT_FOUND` pode ser um GET de `m.direct` que retornou 404: esse mapa é opcional. O SDK usa um mapa vazio e continua; não refaz a consulta imediatamente. Três GETs desse tipo, seguidos de `joined_rooms` e `/sync` com sucesso e de uma aprovação respondida, indicam ausência do mapa, não falha da ativação ou da delegação. Uma linha antiga `Matrix client operation failed` sozinha não identifica a operação: confira as contagens e os códigos do homeserver sem expor URLs, usuários ou salas. Desde a 7.15, a linha termina com o ID do agente cujo cliente falhou (veja **Falhas do Synapse**).
 
 A CI `Element Agents and Firecracker Lab` roda em todo push para `codex/firecracker-agent-workspace`. O check `element-agents` instala as dependências fixadas no lockfile com Node 26.7.0 e verifica tipos e testes do serviço, incluindo salas compartilhadas e ferramentas de máquina. O check `firecracker-lab` executa os testes Python de worker/guest, confere a sintaxe dos scripts e valida o Compose com `python3 apps/agents/test_compose.py -v`.
 
