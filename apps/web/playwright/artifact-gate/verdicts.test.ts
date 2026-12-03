@@ -403,6 +403,77 @@ void test("review 7, P2 4: the loop check with its beats bunched, or all at one 
 });
 
 // ---------------------------------------------------------------------------------------------------------------
+// Round 10: review 8's scenarios, each named; each was green at 561a097008.
+
+void test("review 8, P2 1: the WebSocket control with a plain GET to its host is not proven", () => {
+    for (const browser of ["chromium", "firefox"] as const) {
+        const report = real();
+        editJson<ControlEvidence>(testOf(report, "controls", "websocket", browser), EVIDENCE, (evidence) => {
+            Object.assign(evidence.record!, { method: "GET", upgrade: "" });
+        });
+        const judgement = run(report);
+        assertNotProven(judgement, "websocket", browser);
+        assert.match(judgement.cells.get("websocket")!.get(browser)!.detail, /not the case's own signal/);
+    }
+    // Nor is a beacon, a ping or a form that came as a GET.
+    for (const id of ["beacon", "aping", "formsubmit"]) {
+        const report = real();
+        editJson<ControlEvidence>(testOf(report, "controls", id, "chromium"), EVIDENCE, (evidence) => {
+            Object.assign(evidence.record!, { method: "GET" });
+        });
+        assertNotProven(run(report), id, "chromium");
+    }
+});
+
+void test("review 8, P2 2: <a ping> observed less than the settle time after its click is not proven", () => {
+    for (const browser of BROWSERS) {
+        const report = real();
+        const target = testOf(report, "protected", "aping", browser);
+        // As long an observation as before, but the click ended 2783 ms before its end.
+        const { endAt } = JSON.parse(target.annotations.find((entry) => entry.type === "outcome")!.description) as {
+            endAt: number;
+        };
+        editJson<{ at: number; endAt: number }[]>(target, "gestures", (gestures) => {
+            gestures[0].endAt = endAt - 2783;
+            gestures[0].at = Math.min(gestures[0].at, gestures[0].endAt);
+        });
+        const judgement = run(report);
+        assertNotProven(judgement, "aping", browser);
+        assert.match(judgement.cells.get("aping")!.get(browser)!.detail, /after its last gesture/);
+    }
+});
+
+void test("review 8, P2 4: a run's start that is not a date is refused, and so is any attempt's", () => {
+    for (const startTime of ["2026-13-02T21:00:00.000Z", "2026-02-30T21:00:00.000Z"]) {
+        const report = real();
+        report.stats.startTime = startTime;
+        assertRefused(run(report), /not a valid date/);
+
+        const attempt = real();
+        testOf(attempt, "protected", "fetch", "chromium").results[0].startTime = startTime;
+        assertRefused(run(attempt), /not a valid date/);
+    }
+});
+
+void test("review 8, class: numbers that are not finite are refused wherever the verdict compares them", () => {
+    for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+        const duration = real();
+        testOf(duration, "protected", "fetch", "chromium").results[0].duration = bad;
+        assertRefused(run(duration), /is not a number/);
+
+        const stats = real();
+        stats.stats.duration = bad;
+        assertRefused(run(stats), /is not a number/);
+    }
+    // In an annotation's JSON, such a number is written as null, which the schema refuses too.
+    const beat = real();
+    editJson<{ beatsAt: number[] }>(testOf(beat, "protected", "loop", "chromium"), "heartbeats", (beats) => {
+        beats.beatsAt[3] = Number.NaN;
+    });
+    assertRefused(run(beat), /^malformed report/);
+});
+
+// ---------------------------------------------------------------------------------------------------------------
 // Binding to the run: times, workers and locations.
 
 void test("a time outside the test's own run is refused", () => {
@@ -476,7 +547,14 @@ void test("an absence counts only if the control ran: loaded, parsed, its gestur
         [
             "a gesture the case does not make",
             (evidence) =>
-                evidence.actions.push({ selector: "#a", kind: "press", count: 1, done: true, registered: true }),
+                evidence.actions.push({
+                    selector: "#a",
+                    kind: "press",
+                    count: 1,
+                    endAt: evidence.startAt,
+                    done: true,
+                    registered: true,
+                }),
         ],
         ["no diagnosis", (evidence) => delete evidence.diagnosis],
         ["another kind of diagnosis", (evidence) => (evidence.diagnosis!.kind = "probe")],
