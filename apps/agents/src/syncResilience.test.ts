@@ -751,3 +751,91 @@ void test("shutdown ends the wait between recovery attempts at once, and the age
     assert.equal(manager.clients.length, 1);
     assert.equal(store.get(agent.id)!.status, "failed");
 });
+
+/** A client whose wait after a rejected token is recorded, not waited. */
+class TokenClient extends TestClient {
+    public readonly pauses: number[] = [];
+    protected override tokenPause(ms: number): Promise<unknown> {
+        this.pauses.push(ms);
+        return Promise.resolve();
+    }
+}
+
+void test("a rejected token is said once per streak, and each /sync after it waits 5 minutes", async (t) => {
+    const log = lines(t);
+    const rejected = { status: 401, body: { errcode: "M_UNKNOWN_TOKEN", error: "private", soft_logout: true } };
+    let answer: Answer = rejected;
+    homeserver(t, () => answer);
+    const client = new TokenClient("https://private.invalid", "private-token");
+    client.agentId = AGENT;
+    await assert.rejects(client.poll("cursor"));
+    assert.deepEqual(agentLines(log.errors), [
+        ["Agent sync failing", AGENT, "M_UNKNOWN_TOKEN", "attempts=1", "duration=0s"],
+        ["Agent Matrix token rejected", AGENT, "M_UNKNOWN_TOKEN", "soft_logout=true", "retry_every=300s"],
+    ]);
+    assert.deepEqual(client.pauses, [300_000]);
+    // The next attempt, 5 minutes later, adds a progress line but does not repeat the rejection.
+    client.now = 300_000;
+    await assert.rejects(client.poll("cursor"));
+    assert.deepEqual(agentLines(log.errors).at(-1), [
+        "Agent sync failing",
+        AGENT,
+        "M_UNKNOWN_TOKEN",
+        "attempts=2",
+        "duration=300s",
+    ]);
+    assert.equal(agentLines(log.errors).length, 3);
+    assert.deepEqual(client.pauses, [300_000, 300_000]);
+    // Other failures in the meantime do not wait 5 minutes.
+    answer = { network: "ECONNRESET" };
+    await assert.rejects(client.poll("cursor"));
+    assert.deepEqual(client.pauses, [300_000, 300_000]);
+    // The homeserver accepts the token again (a restore, a migration): the sync resumes, and a later rejection is
+    // said again.
+    answer = { body: { next_batch: "after" } };
+    client.now = 600_000;
+    await client.poll("cursor");
+    await client.run({ next_batch: "after" });
+    assert.deepEqual(log.infos, [["Agent sync resumed", AGENT, "attempts=3", "duration=600s"]]);
+    answer = { status: 401, body: { errcode: "M_UNKNOWN_TOKEN", error: "private" } };
+    client.now = 700_000;
+    await assert.rejects(client.poll("cursor"));
+    assert.deepEqual(agentLines(log.errors).at(-1), [
+        "Agent Matrix token rejected",
+        AGENT,
+        "M_UNKNOWN_TOKEN",
+        "soft_logout=false",
+        "retry_every=300s",
+    ]);
+    // Neither the token nor the homeserver's text is printed.
+    const printed = JSON.stringify([...log.errors, ...log.infos]);
+    for (const secret of ["private-token", "private.invalid", '"private"']) assert.ok(!printed.includes(secret));
+});
+
+void test("stop() ends the wait after a rejected token at once, and the sync loop ends", async (t) => {
+    const log = lines(t);
+    const calls = homeserver(t, (_method, route) =>
+        route.endsWith("/whoami")
+            ? { body: { user_id: BOT } }
+            : route.endsWith("/m.direct")
+              ? { status: 404, body: { errcode: "M_NOT_FOUND" } }
+              : route.endsWith("/joined_rooms")
+                ? { body: { joined_rooms: [] } }
+                : { status: 401, body: { errcode: "M_UNKNOWN_TOKEN", error: "private" } },
+    );
+    const client = new AgentMatrixClient("https://private.invalid", "private-token");
+    client.agentId = AGENT;
+    t.after(() => client.stop());
+    await client.start();
+    await until(
+        () => agentLines(log.errors).some((line) => line[0] === "Agent Matrix token rejected"),
+        "the rejection was logged",
+    );
+    const began = performance.now();
+    client.stop();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.ok(performance.now() - began < 1_000);
+    // One /sync, no SDK backoff and no second attempt.
+    assert.equal(calls.filter((call) => call.endsWith("/sync")).length, 1);
+    assert.ok(!log.errors.some((line) => line[1] === "sync_loop"));
+});

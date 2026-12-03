@@ -6,6 +6,7 @@ Please see LICENSE in the repository root for full details.
 */
 
 import { AsyncLocalStorage } from "node:async_hooks";
+import { setTimeout as sleep } from "node:timers/promises";
 import { type CryptoClient, MatrixClient } from "matrix-bot-sdk";
 import type { SharingSync } from "./roomSharingTypes.ts";
 
@@ -98,6 +99,8 @@ export function matrixFailure(error: unknown): MatrixFailure {
 }
 
 const seconds = (ms: number): number => Math.round(ms / 1000);
+/** Between `/sync` attempts while the homeserver rejects the access token. */
+const tokenRetryMs = 300_000;
 
 /** Log an outage at its first failure, then at most once a minute while it lasts, and once when it ends. */
 class Outage {
@@ -174,7 +177,10 @@ export class AgentMatrixClient extends MatrixClient {
      */
     public admissionClosed?: () => boolean;
     private stopRequested = false;
+    private readonly stopped = new AbortController();
     private readonly syncOutage = new Outage("sync");
+    /** The homeserver rejected the access token on the last `/sync`. */
+    private tokenRejected = false;
     private readonly cryptoOutage = new Outage("crypto requests");
     /** Rooms whose crypto tracking failed on a request, by room ID, until a retry after a batch succeeds. */
     private readonly tracking = new Map<string, { kind: string; retries: number }>();
@@ -201,17 +207,45 @@ export class AgentMatrixClient extends MatrixClient {
 
     public override stop(): void {
         this.stopRequested = true;
+        this.stopped.abort();
         super.stop();
     }
 
-    /** Count the failed long-polls of an outage; the SDK retries them after 5 to 15 s. */
+    /**
+     * Count the failed long-polls of an outage; the SDK retries them after 5 to 15 s. A rejected access token
+     * (`M_UNKNOWN_TOKEN`, soft logout or not) is said once, clearly, and the next `/sync` waits 5 minutes: the service
+     * cannot log the agent in again (its password is not kept), and the homeserver may accept the token again after a
+     * restore or migration, so the agent keeps trying without filling the logs. `stop()` ends the wait.
+     */
     protected override async doSync(token: string): Promise<unknown> {
         try {
-            return await super.doSync(token);
+            const response = await super.doSync(token);
+            this.tokenRejected = false;
+            return response;
         } catch (error) {
-            if (!this.stopRequested) this.syncOutage.failed(this.who, matrixFailure(error).code, this.clock());
+            if (!this.stopRequested) {
+                const failure = matrixFailure(error);
+                this.syncOutage.failed(this.who, failure.code, this.clock());
+                if (failure.tokenRejected) {
+                    if (!this.tokenRejected)
+                        console.error(
+                            "Agent Matrix token rejected",
+                            this.who,
+                            failure.code,
+                            `soft_logout=${failure.softLogout}`,
+                            `retry_every=${seconds(tokenRetryMs)}s`,
+                        );
+                    this.tokenRejected = true;
+                    await this.tokenPause(tokenRetryMs, this.stopped.signal).catch(() => undefined);
+                }
+            }
             throw error;
         }
+    }
+
+    /** The wait before the next `/sync` with a rejected token; tests replace it. */
+    protected tokenPause(ms: number, signal: AbortSignal): Promise<unknown> {
+        return sleep(ms, undefined, { signal, ref: false });
     }
 
     protected override async processSync(
