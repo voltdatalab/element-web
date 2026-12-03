@@ -165,13 +165,13 @@ export class AgentManager {
         for (let attempt = 1; ; attempt++) {
             try {
                 const bot = await this.start(this.store.get(agent.id) ?? agent, recoveryOnly);
-                if (attempt > 1)
-                    console.log(
-                        "Agent started",
-                        agent.id,
-                        `attempts=${attempt}`,
-                        `duration=${Math.round((performance.now() - began) / 1000)}s`,
-                    );
+                // Also at the first attempt: after a restart, each agent that came back says so.
+                console.log(
+                    "Agent started",
+                    agent.id,
+                    `attempts=${attempt}`,
+                    `duration=${Math.round((performance.now() - began) / 1000)}s`,
+                );
                 return bot;
             } catch (error) {
                 const { code, transient } = matrixFailure(error);

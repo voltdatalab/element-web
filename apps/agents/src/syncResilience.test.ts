@@ -824,6 +824,18 @@ function recovery(t: TestContext): { manager: RecoveringManager; store: AgentSto
 const startLines = (logged: unknown[][]): unknown[][] =>
     logged.filter((line) => line[0] === "Agent start failed" || line[0] === "Agent started");
 
+void test("a recovery that starts at the first attempt says so too, so a restart shows every agent that came back", async (t) => {
+    const log = lines(t);
+    const { manager, agent } = recovery(t);
+    botHomeserver(t, { sync: () => "hold" });
+    await manager.recover(agent);
+    assert.deepEqual(startLines(log.errors), []);
+    const started = startLines(log.infos);
+    assert.equal(started.length, 1);
+    assert.deepEqual(started[0].slice(0, 3), ["Agent started", agent.id, "attempts=1"]);
+    assert.match(String(started[0][3]), /^duration=\d+s$/);
+});
+
 void test("recovery that cannot reach the homeserver tries again after 5, 10, 20, 40 and then 60 s, and starts once it answers", async (t) => {
     const log = lines(t);
     const { manager, store, agent } = recovery(t);
@@ -872,6 +884,10 @@ void test("recovery also tries again on a status from a proxy in front of the ho
     assert.deepEqual(
         startLines(log.errors).map((line) => line[2]),
         ["http_403", "http_404", "ECONNABORTED", "CERT_HAS_EXPIRED", "unknown"],
+    );
+    assert.deepEqual(
+        startLines(log.infos).map((line) => line.slice(0, 3)),
+        [["Agent started", agent.id, "attempts=6"]],
     );
 });
 
