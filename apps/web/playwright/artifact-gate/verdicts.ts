@@ -30,6 +30,7 @@ import {
     type Message,
     type ProtectedOutcome,
     protectedProblems,
+    allFinite,
     RUN_ANNOTATION,
     WEBKIT_CONTROL_SKIP,
 } from "./rules.ts";
@@ -360,9 +361,10 @@ function timesIn(value: unknown, found: number[] = []): number[] {
         for (const item of value) timesIn(item, found);
     } else if (value !== null && typeof value === "object") {
         for (const [key, item] of Object.entries(value)) {
+            // A time that is not a number is kept, so that the check against the run refuses it.
             const time = key === "at" || key.endsWith("At");
-            if (time && typeof item === "number") found.push(item);
-            else if (time && Array.isArray(item)) found.push(...item.filter((entry) => typeof entry === "number"));
+            if (time && Array.isArray(item)) found.push(...item.map(Number));
+            else if (time && item !== "stalled") found.push(Number(item));
             else timesIn(item, found);
         }
     }
@@ -382,8 +384,11 @@ const parsedAnnotation = (annotation: ReportAnnotation): unknown =>
  */
 function timelineProblems(stats: ReportStats, tests: readonly Placed[], wanted: readonly Slot[]): string[] {
     const problems: string[] = [];
+    // Every comparison below is written to fail closed, and every time it compares is checked to be a valid one
+    // first: a date that does not parse, or a number that is not finite, is a refusal, never a pass.
     const runStart = Date.parse(stats.startTime);
     const runEnd = runStart + stats.duration;
+    if (!allFinite([runStart, runEnd])) return ["the run's start or duration is not a valid time"];
     const bySlot = new Map(
         tests.map((entry) => [
             slotKey({ group: entry.group.title, browser: entry.test.projectName, title: entry.spec.title }),
@@ -411,8 +416,12 @@ function timelineProblems(stats: ReportStats, tests: readonly Placed[], wanted: 
         // the run, is.
         const next = run[index + 1]?.placed.test.results[0];
         const until = next ? Date.parse(next.startTime) : runEnd;
+        if (!allFinite([start, end, until])) {
+            problems.push(`${key} has a start or a duration that is not a valid time`);
+            continue;
+        }
         if (!(attempt.duration > 0)) problems.push(`${key} lasted ${attempt.duration} ms`);
-        if (start < runStart - TOLERANCE_MS || end > runEnd + TOLERANCE_MS) {
+        if (!(start >= runStart - TOLERANCE_MS && end <= runEnd + TOLERANCE_MS)) {
             problems.push(`${key} ran outside the run's own window`);
         }
         if (previous && !(start > previous.start && start >= previous.end - TOLERANCE_MS)) {
@@ -427,7 +436,7 @@ function timelineProblems(stats: ReportStats, tests: readonly Placed[], wanted: 
         lastWorker = Math.max(lastWorker, attempt.workerIndex);
 
         const times = entry.test.annotations.flatMap((annotation) => timesIn(parsedAnnotation(annotation)));
-        if (times.some((time) => time < start - TOLERANCE_MS || time > until + TOLERANCE_MS)) {
+        if (!times.every((time) => time >= start - TOLERANCE_MS && time <= until + TOLERANCE_MS)) {
             problems.push(`${key} gives a time outside its own run`);
         }
     }

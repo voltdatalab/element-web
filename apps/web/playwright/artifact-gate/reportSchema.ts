@@ -27,6 +27,8 @@ import { BROWSERS, type Browser, EVIDENCE_ANNOTATION, RUN_ANNOTATION } from "./r
 
 export type Schema =
     | { type: "string"; pattern?: RegExp }
+    /** A moment as Playwright writes one, `2026-12-02T21:49:12.626Z`, which must be a real date. */
+    | { type: "time" }
     | { type: "integer" }
     | { type: "number" }
     | { type: "boolean" }
@@ -43,8 +45,11 @@ export type Schema =
     | { type: "json"; schema: Schema }
     | { type: "lazy"; schema: () => Schema };
 
+const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+
 export const string = (pattern?: RegExp): Schema => ({ type: "string", pattern });
 export const integer: Schema = { type: "integer" };
+export const time: Schema = { type: "time" };
 export const number: Schema = { type: "number" };
 export const boolean: Schema = { type: "boolean" };
 export const exact = (value: unknown): Schema => ({ type: "exact", value });
@@ -88,6 +93,13 @@ export function mismatch(schema: Schema, value: unknown, at = "report"): string 
         case "string":
             if (typeof value !== "string") return `${at} is ${describe(value)}, not a string`;
             if (schema.pattern && !schema.pattern.test(value)) return `${at} is not of the form ${schema.pattern}`;
+            return;
+        case "time":
+            // The form alone lets through a 13th month or a 30th of February; the date must also read back as it is.
+            if (typeof value !== "string" || !ISO_TIME.test(value)) return `${at} is not a time`;
+            if (!Number.isFinite(Date.parse(value)) || new Date(value).toISOString() !== value) {
+                return `${at} is not a valid date`;
+            }
             return;
         case "integer":
             if (!Number.isSafeInteger(value) || (value as number) < 0) return `${at} is not a count`;
@@ -179,6 +191,7 @@ const gesture = object(
         selector: string(/^#[a-z0-9-]+$/),
         kind: oneOf("click", "press"),
         count: integer,
+        endAt: integer,
         done: boolean,
         registered: boolean,
     },
@@ -187,7 +200,14 @@ const gesture = object(
 
 /** What a bait recorded (`BaitRecord` in `baits.ts`), each thing it heard in a field of its own. */
 const baitRecord = tagged("bait", {
-    http: object({ at: integer, bait: exact("http"), method: string(), host: string(), path: string() }),
+    http: object({
+        at: integer,
+        bait: exact("http"),
+        method: string(),
+        upgrade: string(),
+        host: string(),
+        path: string(),
+    }),
     dns: object({ at: integer, bait: exact("dns"), name: string(), type: integer }),
     stun: object({ at: integer, bait: exact("stun"), port: integer }),
     tcp: object({ at: integer, bait: exact("tcp"), detail: string() }),
@@ -287,8 +307,6 @@ const annotation = tagged("type", {
 // ---------------------------------------------------------------------------------------------------------------
 // Playwright's JSON report (`JSONReport` in playwright/types/testReporter.d.ts).
 
-const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
-
 /** `TestError`, which may hold its cause. */
 const testError: Schema = object(
     {},
@@ -313,7 +331,7 @@ const result = object(
         stdout: array(either(object({ text: string() }), object({ buffer: string() }))),
         stderr: array(either(object({ text: string() }), object({ buffer: string() }))),
         retry: integer,
-        startTime: string(ISO_TIME),
+        startTime: time,
         annotations: array(annotation),
         attachments: array(object({ name: string(), contentType: string() }, { path: string(), body: string() })),
     },
@@ -462,7 +480,7 @@ export function reportSchema(version: string): Schema {
         suites: tuple(fileSuite),
         errors: array(testError),
         stats: object({
-            startTime: string(ISO_TIME),
+            startTime: time,
             duration: number,
             expected: integer,
             skipped: integer,
