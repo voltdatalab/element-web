@@ -80,6 +80,17 @@ async function until(condition: () => boolean, what: string): Promise<void> {
     assert.ok(condition(), what);
 }
 
+/** Record unhandled rejections while the test runs: in the service, one ends the process and every agent in it. */
+function unhandled(t: TestContext): unknown[] {
+    const reasons: unknown[] = [];
+    const record = (reason: unknown): void => {
+        reasons.push(reason);
+    };
+    process.on("unhandledRejection", record);
+    t.after(() => process.off("unhandledRejection", record));
+    return reasons;
+}
+
 class TestClient extends AgentMatrixClient {
     public now = 0;
     protected override clock(): number {
@@ -99,6 +110,7 @@ const timeline = (roomId: string, ...events: SharedMessage[]): SharingSync => ({
 });
 
 const DM = "!dm:test";
+const SHARED = "!shared:test";
 const BOT = "@bot:test";
 const OWNER = "@owner:test";
 
@@ -118,14 +130,20 @@ interface Script {
 
 /**
  * A homeserver for one encrypted bot: whoami with a device, joined rooms, the encryption state of each room, room
- * members, `keys/*` and a scripted `/sync`. Records the `since` of each long-poll and the body of each key upload.
+ * members, `keys/*` and a scripted `/sync`. Records the `since` of each long-poll and the body of each key upload
+ * and key query.
  */
-function botHomeserver(t: TestContext, script: Script): { calls: string[]; since: unknown[]; uploads: unknown[] } {
+function botHomeserver(
+    t: TestContext,
+    script: Script,
+): { calls: string[]; since: unknown[]; uploads: unknown[]; queries: unknown[] } {
     const since: unknown[] = [];
     const uploads: unknown[] = [];
+    const queries: unknown[] = [];
     let polls = 0;
     const calls = homeserver(t, (method, route, query, body) => {
         if (route.endsWith("/keys/upload")) uploads.push(body);
+        if (route.endsWith("/keys/query")) queries.push(body);
         const special = script.special?.(method, route);
         if (special) return special;
         if (route.endsWith("/sync")) {
@@ -157,7 +175,7 @@ function botHomeserver(t: TestContext, script: Script): { calls: string[]; since
             };
         return { body: {} };
     });
-    return { calls, since, uploads };
+    return { calls, since, uploads, queries };
 }
 
 /** An agent client with its own sync and crypto stores in a temporary folder. */
@@ -442,4 +460,134 @@ void test("any failed encryption request leaves the batch acknowledged; a local 
     assert.equal(acknowledged, 0);
     assert.equal(stop.mock.callCount(), 1);
     assert.deepEqual(log.errors.at(-1), ["Agent sync stopped", AGENT, "unknown"]);
+});
+
+const queried = (queries: unknown[], user: string): boolean =>
+    queries.some((query) => Object.hasOwn((query as { device_keys?: object }).device_keys ?? {}, user));
+const agentLines = (logged: unknown[][]): unknown[][] =>
+    logged.filter((line) => typeof line[0] === "string" && line[0].startsWith("Agent "));
+
+void test("a failed request of the SDK's crypto tracking does not end the process and is redone after the next batch", async (t) => {
+    const log = lines(t);
+    const rejections = unhandled(t);
+    let membersDown = true;
+    const members = "/rooms/!shared%3Atest/members";
+    const server = botHomeserver(t, {
+        sync: () => "hold",
+        special: (_method, route) => (membersDown && route.includes(members) ? { network: "ECONNREFUSED" } : undefined),
+    });
+    const client = encryptedClient(t);
+    await client.start();
+    // The bot joins an encrypted room while the homeserver drops the requests for the room's members.
+    client.emit("room.join", SHARED, {});
+    await until(() => agentLines(log.errors).length > 0, "the failed tracking was logged");
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(rejections, []);
+    assert.deepEqual(agentLines(log.errors), [
+        ["Agent crypto tracking failed", AGENT, "room_join", "ECONNREFUSED", "retrying_after_next_sync"],
+    ]);
+    // The homeserver is back: the next acknowledged batch tracks the room's members again. The machine then waits up
+    // to 5 s for the new member's keys (matrix-sdk-crypto), and asks for them in the batch after it.
+    membersDown = false;
+    assert.ok(!queried(server.queries, OWNER));
+    await client.run({ next_batch: "s1" });
+    for (let n = 0; n < 300 && log.infos.length === 0; n++) await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.deepEqual(log.infos, [["Agent crypto tracking recovered", AGENT, "room_join"]]);
+    await client.run({ next_batch: "s2" });
+    assert.ok(queried(server.queries, OWNER));
+    // One request per membership (join, invite) in each attempt.
+    assert.equal(server.calls.filter((call) => call.includes(members)).length, 4);
+    assert.equal(agentLines(log.errors).length, 1);
+    assert.deepEqual(rejections, []);
+});
+
+void test("crypto tracking waits once per room, at most 100 rooms and 10 retries, and drops local failures at once", async (t) => {
+    const log = lines(t);
+    const rejections = unhandled(t);
+    let failure: unknown;
+    const events: string[] = [];
+    const joins: string[] = [];
+    // Bound by the client below when it is created, in place of the SDK's methods.
+    t.mock.method(CryptoClient.prototype, "updateSyncData", async () => {});
+    t.mock.method(CryptoClient.prototype, "onRoomEvent", async (roomId: string) => {
+        events.push(roomId);
+        throw failure;
+    });
+    t.mock.method(CryptoClient.prototype, "onRoomJoin", async (roomId: string) => {
+        joins.push(roomId);
+        throw failure;
+    });
+    homeserver(t, () => ({ network: "ECONNRESET" }));
+    const client = encryptedClient(t);
+    failure = await client.doRequest("POST", "/_matrix/client/v3/keys/claim", null, {}).catch((e: unknown) => e);
+    const member = (n: number): object => ({
+        event_id: `$member${n}`,
+        type: "m.room.member",
+        state_key: `@user${n}:test`,
+        sender: `@user${n}:test`,
+        content: { membership: "join" },
+    });
+    const tally = (): Record<string, number> => {
+        const counts: Record<string, number> = {};
+        for (const line of agentLines(log.errors)) counts[String(line.at(-1))] = (counts[String(line.at(-1))] ?? 0) + 1;
+        return counts;
+    };
+    // Two failed events in each of 101 rooms: one line per kept room, and one per failure of the 101st, not kept.
+    for (let n = 0; n < 202; n++) client.emit("room.event", `!room${n % 101}:test`, member(n));
+    await until(() => events.length === 202, "every listener call ran");
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(tally(), { retrying_after_next_sync: 100, dropped: 2 });
+    assert.deepEqual(agentLines(log.errors)[0], [
+        "Agent crypto tracking failed",
+        AGENT,
+        "room_event",
+        "ECONNRESET",
+        "retrying_after_next_sync",
+    ]);
+    // Each acknowledged batch tracks the waiting rooms again; the tenth failed retry gives a room up.
+    for (let batch = 1; batch <= 11; batch++) {
+        await client.run({ next_batch: `s${batch}` });
+        await until(() => joins.length === 100 * Math.min(batch, 10), `retry ${batch} ran`);
+        await new Promise((resolve) => setImmediate(resolve));
+    }
+    assert.equal(joins.length, 1000);
+    assert.equal(new Set(joins).size, 100);
+    assert.deepEqual(tally(), { retrying_after_next_sync: 100, dropped: 102 });
+    // A local failure (the crypto machine or its store) would only repeat: it is dropped at once.
+    failure = new Error("private local failure");
+    client.emit("room.join", SHARED);
+    await until(() => agentLines(log.errors).length === 203, "the local failure was logged");
+    assert.deepEqual(agentLines(log.errors).at(-1), [
+        "Agent crypto tracking failed",
+        AGENT,
+        "room_join",
+        "unknown",
+        "dropped",
+    ]);
+    await client.run({ next_batch: "s12" });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(joins.length, 1001);
+    assert.deepEqual(log.infos, []);
+    assert.deepEqual(rejections, []);
+});
+
+void test("a failed update of the SDK's direct-room map after an invite is logged and does not end the process", async (t) => {
+    const log = lines(t);
+    const rejections = unhandled(t);
+    const calls = homeserver(t, (_method, route) =>
+        route.endsWith("/account/whoami") ? { body: { user_id: BOT } } : { status: 502, body: "<html></html>" },
+    );
+    const client = new AgentMatrixClient("https://private.invalid", "private-token");
+    client.agentId = AGENT;
+    client.emit("room.invite", "!invite:test", {
+        type: "m.room.member",
+        sender: OWNER,
+        state_key: BOT,
+        content: { membership: "invite", is_direct: true },
+    });
+    await until(() => agentLines(log.errors).length > 0, "the failure was logged");
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(rejections, []);
+    assert.ok(calls.some((call) => call.startsWith("PUT ") && call.endsWith("/account_data/m.direct")));
+    assert.deepEqual(agentLines(log.errors), [["Agent direct map update failed", AGENT, "http_502"]]);
 });

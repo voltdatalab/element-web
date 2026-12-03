@@ -141,6 +141,7 @@ export class AgentMatrixClient extends MatrixClient {
     public constructor(...args: ConstructorParameters<typeof MatrixClient>) {
         super(...args);
         if (this.crypto) this.keepSyncThroughCryptoRequests(this.crypto);
+        this.catchListenerFailures();
     }
 
     public override doRequest(...args: Parameters<MatrixClient["doRequest"]>): ReturnType<MatrixClient["doRequest"]> {
@@ -174,6 +175,10 @@ export class AgentMatrixClient extends MatrixClient {
     private stopRequested = false;
     private readonly syncOutage = new Outage("sync");
     private readonly cryptoOutage = new Outage("crypto requests");
+    /** Rooms whose crypto tracking failed on a request, by room ID, until a retry after a batch succeeds. */
+    private readonly tracking = new Map<string, { kind: string; retries: number }>();
+    private retryingTracking = false;
+    private trackRoom?: (roomId: string) => Promise<void>;
 
     /** The sync loop begins inside `start` and keeps its scope, so the SDK's sync and decryption lines name the agent. */
     public override start(...args: Parameters<MatrixClient["start"]>): ReturnType<MatrixClient["start"]> {
@@ -254,9 +259,85 @@ export class AgentMatrixClient extends MatrixClient {
         };
     }
 
+    /**
+     * The SDK starts these calls from its own listeners without waiting for them (`MatrixClient.ts:134-141`,
+     * `DMs.ts:31`), so a failed homeserver request inside one was an unhandled rejection, which ends the process and
+     * every agent in it. Crypto tracking (the members of a joined or newly encrypted room, a new member's devices) that
+     * failed on a request is redone after the next acknowledged batch as the SDK's room join, which tracks every
+     * joined and invited member of the room when it is encrypted. That is one retry per room, not per event: each run
+     * holds the crypto lock while the machine waits up to 5 s for the keys of new members. The `m.direct` map is the
+     * SDK's own cache of direct rooms, which the service does not read, so a failed update is only logged.
+     */
+    private catchListenerFailures(): void {
+        const crypto = this.crypto;
+        if (crypto) {
+            const onRoomEvent = crypto.onRoomEvent.bind(crypto);
+            const onRoomJoin = crypto.onRoomJoin.bind(crypto);
+            this.trackRoom = onRoomJoin;
+            crypto.onRoomEvent = (roomId: string, event: unknown) =>
+                onRoomEvent(roomId, event).catch((error: unknown) => this.trackingFailed("room_event", roomId, error));
+            crypto.onRoomJoin = (roomId: string) =>
+                onRoomJoin(roomId).catch((error: unknown) => this.trackingFailed("room_join", roomId, error));
+        }
+        const dms = this.dms as unknown as { handleInvite(roomId: string, event: unknown): Promise<void> };
+        const handleInvite = dms.handleInvite.bind(dms);
+        dms.handleInvite = (roomId, event) =>
+            handleInvite(roomId, event).catch((error: unknown) => {
+                console.error("Agent direct map update failed", this.who, matrixFailure(error).code);
+            });
+    }
+
+    /** A room waits for the next batch after a failed request (at most 100 rooms); any other failure would repeat. */
+    private trackingFailed(kind: string, roomId: string, error: unknown): void {
+        const request = isRequestFailure(error) && !this.stopRequested;
+        if (request && this.tracking.has(roomId)) return;
+        const retry = request && this.tracking.size < 100;
+        if (retry) this.tracking.set(roomId, { kind, retries: 0 });
+        console.error(
+            "Agent crypto tracking failed",
+            this.who,
+            kind,
+            matrixFailure(error).code,
+            retry ? "retrying_after_next_sync" : "dropped",
+        );
+    }
+
+    /** Track the waiting rooms again, one at a time and up to 10 times each, without holding up the sync loop. */
+    private retryTracking(): void {
+        const trackRoom = this.trackRoom;
+        if (!trackRoom || this.retryingTracking || this.tracking.size === 0) return;
+        this.retryingTracking = true;
+        void (async () => {
+            try {
+                for (const [roomId, waiting] of [...this.tracking]) {
+                    if (this.stopRequested) return;
+                    try {
+                        await trackRoom(roomId);
+                    } catch (error) {
+                        if (isRequestFailure(error) && ++waiting.retries < 10) continue;
+                        this.tracking.delete(roomId);
+                        console.error(
+                            "Agent crypto tracking failed",
+                            this.who,
+                            waiting.kind,
+                            matrixFailure(error).code,
+                            "dropped",
+                        );
+                        continue;
+                    }
+                    this.tracking.delete(roomId);
+                    console.log("Agent crypto tracking recovered", this.who, waiting.kind);
+                }
+            } finally {
+                this.retryingTracking = false;
+            }
+        })();
+    }
+
     /** The batch was acknowledged: an outage ends here, once events flow again, not when `/sync` first answers. */
     private synced(): void {
         this.syncOutage.resumed(this.who, this.clock());
+        this.retryTracking();
     }
 
     /** Monotonic milliseconds for the outage lines; tests replace it. */
