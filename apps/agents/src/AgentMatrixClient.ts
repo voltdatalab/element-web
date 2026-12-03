@@ -372,7 +372,9 @@ export class AgentMatrixClient extends MatrixClient {
         this.retryingTracking = true;
         void (async () => {
             try {
-                for (const [roomId, waiting] of [...this.tracking]) {
+                // The rooms waiting now: one that fails while this pass runs waits for the next batch.
+                const rooms = [...this.tracking];
+                for (const [roomId, waiting] of rooms) {
                     if (this.stopRequested) return;
                     try {
                         await trackRoom(roomId);
