@@ -200,10 +200,9 @@ function botHomeserver(
     return { calls, since, uploads, queries };
 }
 
-/** An agent client with its own sync and crypto stores in a temporary folder. */
+/** An agent client with its own sync and crypto stores in a temporary folder, removed once its machine is closed. */
 function encryptedClient(t: TestContext): TestClient {
     const dir = mkdtempSync(path.join(tmpdir(), "sync-resilience-"));
-    t.after(() => rmSync(dir, { recursive: true, force: true }));
     const client = new TestClient(
         "https://private.invalid",
         "private-token",
@@ -211,16 +210,29 @@ function encryptedClient(t: TestContext): TestClient {
         new RustSdkCryptoStorageProvider(path.join(dir, "crypto"), 0 /* StoreType.Sqlite */),
     );
     client.agentId = AGENT;
-    t.after(() => {
+    t.after(async () => {
         client.stop();
-        closeMachine(client);
+        await closeMachine(client);
+        rmSync(dir, { recursive: true, force: true });
     });
     return client;
 }
 
-/** A crypto machine left open makes the native binding abort the test process at exit; closing twice is harmless. */
-function closeMachine(client: AgentMatrixClient): void {
-    (client.crypto as unknown as { engine?: { machine: { close(): void } } }).engine?.machine.close();
+/** The SDK's private crypto engine: its Rust machine and the lock the SDK holds around the machine's calls. */
+interface CryptoEngine {
+    lock: { acquire(key: string, work: () => void): Promise<void> };
+    machine: { close(): void };
+}
+
+/**
+ * A crypto machine left open makes the native binding abort the test process at exit, and one closed while one of its
+ * calls runs corrupts the native heap, so the close waits for the engine's sync lock, which the SDK holds for each
+ * batch's crypto work and for crypto tracking. Closing twice is harmless.
+ */
+async function closeMachine(client: AgentMatrixClient): Promise<void> {
+    const engine = (client.crypto as unknown as { engine?: CryptoEngine }).engine;
+    if (!engine) return;
+    await engine.lock.acquire("sync", () => engine.machine.close());
 }
 
 const oneTimeKeys = (upload: unknown): string[] =>
@@ -814,7 +826,7 @@ function recovery(t: TestContext): { manager: RecoveringManager; store: AgentSto
     );
     t.after(async () => {
         await manager.close();
-        for (const client of manager.clients) closeMachine(client);
+        await Promise.all(manager.clients.map((client) => closeMachine(client)));
         store.close();
         rmSync(dir, { recursive: true, force: true });
     });
