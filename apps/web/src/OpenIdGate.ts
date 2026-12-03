@@ -10,6 +10,7 @@ import { logger } from "matrix-js-sdk/src/logger";
 
 import { _t } from "./languageHandler";
 import SdkConfig from "./SdkConfig";
+import { canSign, PROOF_HEADER, SESSION_ROUTE, sessionProofHeader, sha256Base64Url } from "./AgentsWriteProof";
 
 /*
  * The only place where this Element asks the homeserver for a Matrix OpenID token.
@@ -19,7 +20,9 @@ import SdkConfig from "./SdkConfig";
  * Call's media server, an identity server, a livestream service) could be replayed there on its owner's behalf. This
  * Element therefore gives OpenID tokens to the agents API only, and no configuration turns that off:
  *  - `fetchAgentsApi` asks for a token for one request to a listed agents API route and puts it in that request's
- *    `Authorization` header. The token never reaches its caller.
+ *    `Authorization` header. The token never reaches its caller. The session exchange also carries this device's
+ *    proof (write proof, extension 7.2, PROTOTYPE): its challenge is the SHA-256 of the token, computed here, and the
+ *    signer (`AgentsWriteProof`) receives that digest only.
  *  - Every other requester calls `refuseOpenIdToken`, which does not contact the homeserver.
  *  - `guardOpenIdFetch` wraps the fetch of the session's Matrix client (see `createMatrixClient`): a request to
  *    `/openid/request_token` that `fetchAgentsApi` did not make (`MatrixClient.getOpenIdToken` called from anywhere,
@@ -58,8 +61,10 @@ export function refuseOpenIdToken(requester: OpenIdRequester): OpenIdTokenRefuse
     return new OpenIdTokenRefusedError(requester);
 }
 
-/** The agents API routes that receive an OpenID token. Fatia 1 adds the session exchange, `/clawdia/session`. */
-const AGENTS_API_ROUTES = ["/clawdia/agents"] as const;
+/** The agents API routes that receive an OpenID token: creation, and the session exchange (with the 7.2 proof). */
+const AGENTS_API_ROUTES = ["/clawdia/agents", SESSION_ROUTE] as const;
+/** Headers only this module sets: the token, and the proof that goes with it. */
+const OWN_HEADERS = new Set(["authorization", PROOF_HEADER.toLowerCase()]);
 export type AgentsApiRoute = (typeof AGENTS_API_ROUTES)[number];
 
 /** How long to wait for the homeserver's OpenID token before giving up on the request. */
@@ -73,8 +78,13 @@ const OPENID_TOKEN = /^[A-Za-z0-9._~+/=-]{1,512}$/;
 /**
  * POSTs `init.body` to `route` of this Element's own origin with a new OpenID token in `Authorization: MatrixOpenID`.
  * Each call asks the homeserver for a new token, because the agents API accepts a token once.
- * @throws when no valid token arrives within {@link OPENID_TIMEOUT_MS}, or `init.signal` aborted while it was awaited;
- * nothing is sent to the agents API then.
+ *
+ * The session exchange (`/clawdia/session`) also carries `X-Element-Agents-Proof` when this device can sign: the
+ * challenge is the SHA-256 of the token, and the signature is asked for from here, so the token goes nowhere but the
+ * `Authorization` header. The API decides what a missing or failed proof means (`ELEMENT_AGENTS_SESSION_PROOF`); an
+ * API without the proof ignores the header.
+ * @throws when no valid token arrives within {@link OPENID_TIMEOUT_MS}, `init.signal` aborted while it was awaited,
+ * or this device failed to sign; nothing is sent to the agents API then.
  */
 export async function fetchAgentsApi(
     client: MatrixClient,
@@ -86,8 +96,12 @@ export async function fetchAgentsApi(
     init.signal.throwIfAborted();
     const headers: Record<string, string> = {};
     for (const [name, value] of Object.entries(init.headers ?? {}))
-        if (name.toLowerCase() !== "authorization") headers[name] = value;
+        if (!OWN_HEADERS.has(name.toLowerCase())) headers[name] = value;
     headers["Authorization"] = `MatrixOpenID ${token}`;
+    if (route === SESSION_ROUTE && canSign(client)) {
+        headers[PROOF_HEADER] = await sessionProofHeader(client, await sha256Base64Url(token), init.body);
+        init.signal.throwIfAborted();
+    }
     return fetch(route, {
         method: "POST",
         headers,

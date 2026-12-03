@@ -14,6 +14,7 @@ import { type MatrixClient } from "matrix-js-sdk/src/matrix";
 
 import { type AgentsApiRoute, fetchAgentsApi, guardOpenIdFetch, OpenIdTokenRefusedError } from "./OpenIdGate";
 import { createClientWithCreds } from "./utils/createMatrixClient";
+import { PROOF_HEADER, sha256Base64Url } from "./AgentsWriteProof";
 
 const HOMESERVER = "https://hs.test";
 const OWNER = "@owner:hs.test";
@@ -43,6 +44,7 @@ function network(): { calls: Call[]; fetch: typeof globalThis.fetch } {
                 expires_in: 3600,
             });
         if (url === "/clawdia/agents") return json(200, { status: "ready" });
+        if (url === "/clawdia/session") return json(200, { session: "eas1_x", userId: OWNER, expiresIn: 900 });
         return json(404, { errcode: "M_UNRECOGNIZED", error: "Unrecognized request" });
     };
     return { calls, fetch };
@@ -101,7 +103,12 @@ describe("OpenIdGate", () => {
         });
 
         it("refuses a route that is not on its list, without asking the homeserver", async () => {
-            for (const route of ["/clawdia/session", "/elsewhere", "//attacker.example/clawdia/agents"]) {
+            for (const route of [
+                "/clawdia/sessions",
+                "/clawdia/proof-challenges",
+                "/elsewhere",
+                "//attacker.example/clawdia/agents",
+            ]) {
                 await expect(
                     fetchAgentsApi(sessionClient(), route as AgentsApiRoute, {
                         body: "{}",
@@ -110,6 +117,107 @@ describe("OpenIdGate", () => {
                 ).rejects.toBeInstanceOf(OpenIdTokenRefusedError);
             }
             expect(net.calls).toEqual([]);
+        });
+    });
+
+    describe("the session exchange, with this device's proof (write proof 7.2, prototype)", () => {
+        const DEVICE = "PROTODEVICE";
+        const DEVICE_SIGNATURE = "S".repeat(86);
+        const MASTER_SIGNATURE = "M".repeat(86);
+
+        /** The session's client, with a stand-in for the SDK's signer that records every text it signs. */
+        const provingClient = (signed: string[], sign?: (message: string) => Promise<unknown>): MatrixClient => {
+            const client = createClientWithCreds({
+                homeserverUrl: HOMESERVER,
+                userId: OWNER,
+                deviceId: DEVICE,
+                accessToken: "test-only-access-token",
+            });
+            const olmMachine = {
+                sign:
+                    sign ??
+                    (async (message: string) => {
+                        signed.push(message);
+                        return {
+                            asJSON: () =>
+                                JSON.stringify({
+                                    [OWNER]: {
+                                        [`ed25519:${DEVICE}`]: DEVICE_SIGNATURE,
+                                        "ed25519:MASTER": MASTER_SIGNATURE,
+                                    },
+                                }),
+                        };
+                    }),
+            };
+            vi.spyOn(client, "getCrypto").mockReturnValue({ olmMachine } as unknown as ReturnType<
+                MatrixClient["getCrypto"]
+            >);
+            return client;
+        };
+        const exchange = (client: MatrixClient, headers?: Record<string, string>): Promise<Response> =>
+            fetchAgentsApi(client, "/clawdia/session", { headers, body: "", signal: new AbortController().signal });
+
+        it("signs over the SHA-256 of its own token, asked from inside the gate; the signer never sees the token", async () => {
+            const signed: string[] = [];
+            const response = await exchange(provingClient(signed));
+            expect(response.ok).toBe(true);
+            expect(net.calls.map((call) => [call.method, call.url])).toEqual([
+                ["POST", HOMESERVER + TOKEN_PATH],
+                ["POST", "/clawdia/session"],
+            ]);
+            const digest = await sha256Base64Url("MintedOpenIdToken1");
+            const api = net.calls[1];
+            expect(api.headers.get("Authorization")).toBe("MatrixOpenID MintedOpenIdToken1");
+            expect(api.headers.get(PROOF_HEADER)).toBe(`v1.${digest}.${DEVICE_SIGNATURE}.${DEVICE}`);
+            expect(signed).toEqual([
+                [
+                    "chat.agentes.session_proof.v1",
+                    "http://localhost",
+                    digest,
+                    "POST",
+                    "/clawdia/session",
+                    await sha256Base64Url(""),
+                    OWNER,
+                    DEVICE,
+                    "",
+                ].join("\n"),
+            ]);
+            expect(signed.join()).not.toContain("MintedOpenIdToken1");
+            // Only the device's signature leaves; the master key's, which the SDK adds, does not.
+            expect(JSON.stringify([...api.headers.entries()])).not.toContain(MASTER_SIGNATURE);
+        });
+
+        it("signs each exchange over its own token", async () => {
+            const signed: string[] = [];
+            const client = provingClient(signed);
+            await exchange(client);
+            await exchange(client);
+            expect(net.calls[1].headers.get(PROOF_HEADER)).not.toBe(net.calls[3].headers.get(PROOF_HEADER));
+            expect(signed.map((text) => text.split("\n")[2])).toEqual([
+                await sha256Base64Url("MintedOpenIdToken1"),
+                await sha256Base64Url("MintedOpenIdToken2"),
+            ]);
+        });
+
+        it("exchanges without a proof when this device cannot sign, and lets the API decide", async () => {
+            expect((await exchange(sessionClient())).ok).toBe(true);
+            expect(net.calls[1].headers.has(PROOF_HEADER)).toBe(false);
+        });
+
+        it("sends nothing to the API when signing fails", async () => {
+            const client = provingClient([], async () => {
+                throw new Error("locked");
+            });
+            await expect(exchange(client)).rejects.toThrow("locked");
+            expect(net.calls.map((call) => call.url)).toEqual([HOMESERVER + TOKEN_PATH]);
+        });
+
+        it("keeps a proof the caller made out of both routes", async () => {
+            const forged = `v1.${"F".repeat(43)}.${"F".repeat(86)}.FORGED`;
+            await exchange(provingClient([]), { [PROOF_HEADER]: forged, "x-element-agents-proof": forged });
+            await create(provingClient([]), { [PROOF_HEADER]: forged });
+            expect(net.calls[1].headers.get(PROOF_HEADER)).not.toContain("FORGED");
+            expect(net.calls[3].headers.has(PROOF_HEADER)).toBe(false);
         });
     });
 
