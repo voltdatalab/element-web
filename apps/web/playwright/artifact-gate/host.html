@@ -79,7 +79,15 @@
                     }
                     port = event.ports[0];
                     window.gate.accepted.push("ready");
-                    port.onmessage = (message) => window.gate.portMessages.push(describe(message.data));
+                    port.onmessage = (message) => {
+                        const text = describe(message.data);
+                        window.gate.portMessages.push(text);
+                        // When the app received the target's word that it loaded the artifact, by this page's clock:
+                        // what must not happen after the load is looked for from then.
+                        if (text === '{"type":"loaded"}' && window.gate.loadedAt === undefined) {
+                            window.gate.loadedAt = Date.now();
+                        }
+                    };
                     port.postMessage({ type: "load", html, theme });
                 });
                 iframe.src = "/usercontent/artifact/" + query;

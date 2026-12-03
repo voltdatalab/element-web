@@ -17,7 +17,7 @@ import { ALL_ATTACKS, stunPortFor } from "./attacks.ts";
 /**
  * The servers for the agent artifact security gate: the built app, served as production serves it, and the
  * baits an artifact would have to reach to get anything out. Every bait records what reaches it, and the
- * spec reads the record back from `/__artifact_gate/log`.
+ * spec reads the record back from `/__artifact_gate/log`, from a cursor it took before showing the artifact.
  */
 
 /**
@@ -149,10 +149,19 @@ export async function startGateServers({
     const app = http.createServer((request, response) => {
         const url = new URL(request.url ?? "/", "http://app");
         if (url.pathname === "/__artifact_gate/log") {
-            // When the log was read, by this server's clock, which is what the records' times are by: the end of
-            // what a test that reads it has observed of the baits.
+            // The log from a cursor on: every record that came after the cursor was taken, whatever its time says,
+            // so that no clock decides what a test collects. `?from` absent gives the cursor alone, to start from.
+            // `now` is when the log was read, by this server's clock, which is what the records' times are by:
+            // the start of what a test observes of the baits when it takes the cursor, and the end when it reads.
+            const from = url.searchParams.get("from");
+            const start = from === null ? records.length : Number(from);
             response.setHeader("Content-Type", "application/json");
-            response.end(JSON.stringify({ now: Date.now(), records }));
+            if (!Number.isSafeInteger(start) || start < 0 || start > records.length) {
+                response.statusCode = 400;
+                response.end(JSON.stringify({ error: `no cursor ${from}` }));
+                return;
+            }
+            response.end(JSON.stringify({ now: Date.now(), from: start, records: records.slice(start) }));
             return;
         }
         if (url.pathname === "/__artifact_gate/host.html") {
