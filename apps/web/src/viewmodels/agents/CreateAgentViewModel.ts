@@ -28,6 +28,18 @@ interface Draft {
     description: string;
 }
 
+/** How long to wait for the homeserver's OpenID token before offering a retry. */
+const OPENID_TIMEOUT_MS = 30_000;
+
+/** `promise`, or a rejection once `ms` pass without it settling: the homeserver may never answer. */
+function within<T>(promise: Promise<T>, ms: number): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error("openid_timeout")), ms);
+    });
+    return Promise.race([promise, deadline]).finally(() => clearTimeout(timer));
+}
+
 /** Owns a recoverable creation request, joining and opening its confirmed Matrix DM. */
 export class CreateAgentViewModel extends BaseViewModel<CreateAgentSnapshot, Props> implements ViewModelContract {
     private readonly storageKey: string;
@@ -87,8 +99,8 @@ export class CreateAgentViewModel extends BaseViewModel<CreateAgentSnapshot, Pro
         try {
             // The API only needs to know who the owner is. A Matrix OpenID token proves that and nothing more: it cannot
             // act for the owner and expires within the hour, so the session's access token never leaves the client.
-            // Each attempt asks for a new one, because the API accepts a token once.
-            const { access_token: openId } = await this.props.matrixClient.getOpenIdToken();
+            // Each attempt asks for a new one, because the API accepts a token once, and waits for it at most 30 s.
+            const { access_token: openId } = await within(this.props.matrixClient.getOpenIdToken(), OPENID_TIMEOUT_MS);
             this.controller.signal.throwIfAborted();
             if (typeof openId !== "string" || !openId) throw new Error("openid_unavailable");
             const response = await fetch("/clawdia/agents", {

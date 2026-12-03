@@ -131,6 +131,35 @@ describe("CreateAgentViewModel", () => {
         expect(sessionStorage.length).toBe(1);
     });
 
+    it("stops waiting for an OpenID token after 30 s and keeps the request recoverable", async () => {
+        vi.useFakeTimers();
+        try {
+            const fetch = vi.fn();
+            vi.stubGlobal("fetch", fetch);
+            getOpenIdToken.mockImplementationOnce(() => new Promise(() => undefined));
+            vm.setName("Analista");
+            const pending = vm.submit();
+            await vi.advanceTimersByTimeAsync(29_999);
+            expect(vm.getSnapshot().busy).toBe(true);
+            await vi.advanceTimersByTimeAsync(1);
+            await pending;
+            expect(vm.getSnapshot()).toMatchObject({
+                busy: false,
+                submitted: true,
+                error: "clawdia_agent|retry_error",
+            });
+            expect(fetch).not.toHaveBeenCalled();
+            expect(sessionStorage.length).toBe(1);
+            // The next attempt asks for a new token.
+            fetch.mockResolvedValue({ ok: false });
+            await vm.submit();
+            expect(getOpenIdToken).toHaveBeenCalledTimes(2);
+            expect(fetch.mock.calls[0][1].headers.Authorization).toBe("MatrixOpenID test-only-openid-1");
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
     it("ignores a repeated submit while provisioning is in flight", async () => {
         const fetch = vi.fn().mockImplementation(() => new Promise(() => undefined));
         vi.stubGlobal("fetch", fetch);
