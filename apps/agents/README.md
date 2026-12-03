@@ -224,7 +224,7 @@ Quando o Synapse reinicia, cai ou fica inalcançável (virada 7.10, troca do app
 - `Agent direct map update failed <agente> <código>`: gravação do `m.direct` depois de um convite direto.
 - `Agent start failed <agente> <código> attempts=N [retry_in=Ns]`: recuperação na partida; `retry_in` só quando vai tentar de novo. `Agent started <agente> attempts=N duration=Ns` só aparece depois de novas tentativas.
 - `Agent Matrix token rejected <agente> M_UNKNOWN_TOKEN soft_logout=true|false retry_every=300s`: uma vez por sequência de rejeições.
-- `Agent turn interrupted <agente> [código]`: turno que não terminou. Antes da 7.15, a linha não trazia o agente, e o código vinha logo depois do texto.
+- `Agent turn interrupted [código] <agente>`: turno ou envio que não terminou; o código só aparece numa falha de configuração ou credencial do modelo. O agente vem no fim, e as outras posições não mudaram.
 
 **Numa janela do Synapse.** Espere `Agent sync failing` de cada agente logo depois da parada e, na volta, `Agent sync resumed` (ou `Agent started … attempts=N`, se a API reiniciou no meio). Um agente sem `Agent sync resumed` depois da volta, ou com `Agent sync stopped`, `Agent Matrix token rejected` ou estado `failed`, pede atenção. Para acompanhar no host: `docker service logs --since 30m srv-captain--element-agents 2>&1 | grep -E 'Agent (sync|start|crypto|Matrix token|direct map)'`.
 

@@ -670,7 +670,7 @@ export class AgentManager {
             // The durable fence decides eligibility; never log the request, event ID or provider error.
             // A fixed configuration or credential code tells the operator to act.
             const code = credentialFailureCode(error);
-            if (code) console.error("Agent turn interrupted", agent.id, code);
+            if (code) console.error("Agent turn interrupted", code, agent.id);
             else console.error("Agent turn interrupted", agent.id);
         }
     }

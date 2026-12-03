@@ -370,7 +370,7 @@ void test("a sync that stops for a failed admission says so; a requested stop do
     assert.equal(log.errors.length, before);
 });
 
-void test("an interrupted turn names its agent", async (t) => {
+void test("an interrupted turn names its agent after its other fields", async (t) => {
     const log = lines(t);
     const dir = mkdtempSync(path.join(tmpdir(), "sync-resilience-"));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -387,11 +387,17 @@ void test("an interrupted turn names its agent", async (t) => {
     );
     t.after(() => manager.close());
     const bot = new AgentMatrixClient("https://invalid.test", "fixture");
-    t.mock.method(bot, "getJoinedRoomMembers", () =>
+    const members = t.mock.method(bot, "getJoinedRoomMembers", () =>
         Promise.reject(Object.assign(new Error(), { code: "ECONNRESET" })),
     );
     await manager.drain(agent, bot);
-    assert.deepEqual(log.errors, [["Agent turn interrupted", agent.id]]);
+    // A configuration or credential failure keeps its code right after the text, as before, and the agent comes last.
+    members.mock.mockImplementation(() => Promise.reject(new Error("turn failed: model_credential_invalid")));
+    await manager.drain(agent, bot);
+    assert.deepEqual(log.errors, [
+        ["Agent turn interrupted", agent.id],
+        ["Agent turn interrupted", "model_credential_invalid", agent.id],
+    ]);
 });
 
 for (const decisions of [false, true])
