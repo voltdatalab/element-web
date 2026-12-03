@@ -23,7 +23,7 @@ import {
     PiConversation,
     recordedConversationFile,
 } from "./pi.ts";
-import { AgentMatrixClient } from "./AgentMatrixClient.ts";
+import { AgentMatrixClient, isRequestFailure, matrixFailure } from "./AgentMatrixClient.ts";
 import { homeserverRequest, keepCrossSigning, retryPause } from "./crossSigning.ts";
 import { tierModel, type ModelTiers } from "./modelTiers.ts";
 import { RoomSharing } from "./RoomSharing.ts";
@@ -135,19 +135,66 @@ export class AgentManager {
 
     /** Resume an existing Matrix device without provisioning a machine to drain its outbox. */
     public recover(agent: Agent): Promise<MatrixClient> {
-        return this.device(agent, !!agent.room_id && this.store.hasDeviceWork(agent.id));
+        return this.device(agent, !!agent.room_id && this.store.hasDeviceWork(agent.id), true);
     }
 
-    private device(agent: Agent, recoveryOnly: boolean): Promise<MatrixClient> {
+    private device(agent: Agent, recoveryOnly: boolean, retry = false): Promise<MatrixClient> {
         const existing = this.running.get(agent.id);
         if (existing) return existing;
-        const work = this.start(agent, recoveryOnly).catch((error: unknown) => {
+        const starting = retry ? this.startUntilReady(agent, recoveryOnly) : this.start(agent, recoveryOnly);
+        const work = starting.catch((error: unknown) => {
             this.running.delete(agent.id);
             this.store.status(agent.id, "failed");
             throw error;
         });
         this.running.set(agent.id, work);
         return work;
+    }
+
+    /**
+     * Recover the agent, and try again while a request of its Matrix client cannot reach the homeserver, times out or
+     * gets a 5xx or 429 (Synapse restarting or being migrated): after 5, 10, 20 and 40 s and then every minute, until
+     * the agent starts or shutdown begins. Any other failure (`M_FORBIDDEN`, `M_UNKNOWN_TOKEN`, provisioning, the
+     * microVM, a local error) fails the agent at once, as before. Each attempt reads the agent again, so a token or
+     * room saved by an earlier one is kept. Creation (`ensure`) does not wait: its caller gets the failure, and the next
+     * recovery starts the agent.
+     */
+    private async startUntilReady(agent: Agent, recoveryOnly: boolean): Promise<MatrixClient> {
+        const began = performance.now();
+        for (let attempt = 1; ; attempt++) {
+            try {
+                const bot = await this.start(this.store.get(agent.id) ?? agent, recoveryOnly);
+                if (attempt > 1)
+                    console.log(
+                        "Agent started",
+                        agent.id,
+                        `attempts=${attempt}`,
+                        `duration=${Math.round((performance.now() - began) / 1000)}s`,
+                    );
+                return bot;
+            } catch (error) {
+                const { code, transient } = matrixFailure(error);
+                const retry = transient && isRequestFailure(error) && !this.closing;
+                const pause = Math.min(5_000 * 2 ** (attempt - 1), 60_000);
+                console.error(
+                    "Agent start failed",
+                    agent.id,
+                    code,
+                    `attempts=${attempt}`,
+                    ...(retry ? [`retry_in=${pause / 1000}s`] : []),
+                );
+                if (!retry) throw error;
+                // Shutdown ends the wait, and the agent fails with this attempt's error, as an unretried one would.
+                await this.startRetryPause(pause, this.shutdown.signal).catch(() => {
+                    throw error;
+                });
+            }
+        }
+    }
+
+    /** Pause between recovery attempts; `close()` aborts it. */
+    protected startRetryPause(ms: number, signal: AbortSignal): Promise<unknown> {
+        return retryPause(ms, signal);
     }
 
     protected machine(agent: Agent): FirecrackerMachine | undefined {

@@ -14,7 +14,8 @@ const operation = new AsyncLocalStorage<string>();
 const agentScope = new AsyncLocalStorage<string>();
 /** Errors that came out of a homeserver request of an agent client: network, timeout or any HTTP status. */
 const requestFailures = new WeakSet<object>();
-const isRequestFailure = (error: unknown): boolean =>
+/** True for an error of a homeserver request made by an agent client, not for a local error with a similar code. */
+export const isRequestFailure = (error: unknown): boolean =>
     typeof error === "object" && error !== null && requestFailures.has(error);
 /** Network failures of the SDK's request library: the homeserver may answer the same request later. */
 const networkCodes = new Set([
@@ -180,9 +181,22 @@ export class AgentMatrixClient extends MatrixClient {
     private retryingTracking = false;
     private trackRoom?: (roomId: string) => Promise<void>;
 
-    /** The sync loop begins inside `start` and keeps its scope, so the SDK's sync and decryption lines name the agent. */
+    /**
+     * The sync loop begins inside `start` and keeps its scope, so the SDK's sync and decryption lines name the agent.
+     * The loop is the last step of the SDK's `start`, so a client whose start failed never synced: its crypto machine
+     * is closed, since a later attempt opens the same crypto store with a new client.
+     */
     public override start(...args: Parameters<MatrixClient["start"]>): ReturnType<MatrixClient["start"]> {
-        return this.scoped(() => super.start(...args));
+        return this.scoped(() => super.start(...args)).catch((error: unknown) => {
+            try {
+                (
+                    this.crypto as unknown as { engine?: { machine: { close(): void } } } | undefined
+                )?.engine?.machine.close();
+            } catch {
+                // The start's own failure is the one to report.
+            }
+            throw error;
+        });
     }
 
     public override stop(): void {

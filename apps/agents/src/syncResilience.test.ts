@@ -12,8 +12,9 @@ import path from "node:path";
 import { test, type TestContext } from "node:test";
 import MatrixBotSdk, { CryptoClient, RustSdkCryptoStorageProvider, SimpleFsStorageProvider } from "matrix-bot-sdk";
 import { AgentMatrixClient, logMatrixError, matrixFailure } from "./AgentMatrixClient.ts";
+import type { FirecrackerMachine } from "./FirecrackerMachine.ts";
 import { AgentManager } from "./matrix.ts";
-import { AgentStore } from "./store.ts";
+import { type Agent, AgentStore } from "./store.ts";
 import type { SharedMessage, SharingSync } from "./roomSharingTypes.ts";
 
 const quiet = (): void => {};
@@ -191,10 +192,14 @@ function encryptedClient(t: TestContext): TestClient {
     client.agentId = AGENT;
     t.after(() => {
         client.stop();
-        // A crypto machine left open makes the native binding abort the test process at exit.
-        (client.crypto as unknown as { engine?: { machine: { close(): void } } }).engine?.machine.close();
+        closeMachine(client);
     });
     return client;
+}
+
+/** A crypto machine left open makes the native binding abort the test process at exit; closing twice is harmless. */
+function closeMachine(client: AgentMatrixClient): void {
+    (client.crypto as unknown as { engine?: { machine: { close(): void } } }).engine?.machine.close();
 }
 
 const oneTimeKeys = (upload: unknown): string[] =>
@@ -590,4 +595,159 @@ void test("a failed update of the SDK's direct-room map after an invite is logge
     assert.deepEqual(rejections, []);
     assert.ok(calls.some((call) => call.startsWith("PUT ") && call.endsWith("/account_data/m.direct")));
     assert.deepEqual(agentLines(log.errors), [["Agent direct map update failed", AGENT, "http_502"]]);
+});
+
+/** The service's manager with real Matrix clients; the pauses between recovery attempts are recorded, not waited. */
+class RecoveringManager extends AgentManager {
+    public readonly clients: AgentMatrixClient[] = [];
+    public readonly pauses: number[] = [];
+    public wait = false;
+    public microVm?: FirecrackerMachine;
+    protected override machine(): FirecrackerMachine | undefined {
+        return this.microVm;
+    }
+    protected override createClient(token: string, folder: string): AgentMatrixClient {
+        const client = super.createClient(token, folder);
+        this.clients.push(client);
+        return client;
+    }
+    protected override startRetryPause(ms: number, signal: AbortSignal): Promise<unknown> {
+        this.pauses.push(ms);
+        return this.wait ? super.startRetryPause(ms, signal) : Promise.resolve();
+    }
+}
+
+/** An agent with a token and a direct room, as recovery finds it when the service starts, and its manager. */
+function recovery(t: TestContext): { manager: RecoveringManager; store: AgentStore; agent: Agent } {
+    const dir = mkdtempSync(path.join(tmpdir(), "sync-resilience-"));
+    const store = new AgentStore(path.join(dir, "agents.sqlite"));
+    const created = store.create(OWNER, "key", "Agent", "");
+    store.token(created.id, "private-token");
+    store.room(created.id, DM);
+    const manager = new RecoveringManager(
+        { homeserver: "https://private.invalid", serverName: "test", adminToken: "", stateDir: dir, model: "faux-1" },
+        store,
+    );
+    t.after(async () => {
+        await manager.close();
+        for (const client of manager.clients) closeMachine(client);
+        store.close();
+        rmSync(dir, { recursive: true, force: true });
+    });
+    return { manager, store, agent: store.get(created.id)! };
+}
+
+const startLines = (logged: unknown[][]): unknown[][] =>
+    logged.filter((line) => line[0] === "Agent start failed" || line[0] === "Agent started");
+
+void test("recovery that cannot reach the homeserver tries again after 5, 10, 20, 40 and then 60 s, and starts once it answers", async (t) => {
+    const log = lines(t);
+    const { manager, store, agent } = recovery(t);
+    // The first seven attempts find the homeserver gone: every request fails, as when Synapse is down.
+    const server = botHomeserver(t, {
+        sync: () => "hold",
+        special: () => (manager.clients.length < 8 ? { network: "ECONNREFUSED" } : undefined),
+    });
+    const bot = await manager.recover(agent);
+    assert.equal(store.get(agent.id)!.status, "ready");
+    assert.equal(bot, manager.clients[7]);
+    assert.deepEqual(manager.pauses, [5_000, 10_000, 20_000, 40_000, 60_000, 60_000, 60_000]);
+    const failed = startLines(log.errors);
+    assert.equal(failed.length, 7);
+    assert.deepEqual(failed[0], ["Agent start failed", agent.id, "ECONNREFUSED", "attempts=1", "retry_in=5s"]);
+    assert.deepEqual(failed[6], ["Agent start failed", agent.id, "ECONNREFUSED", "attempts=7", "retry_in=60s"]);
+    assert.deepEqual(startLines(log.infos), [["Agent started", agent.id, "attempts=8", "duration=0s"]]);
+    // The started client syncs.
+    await until(() => server.since.length === 1, "the long-poll is in flight");
+});
+
+void test("a failed start closes its crypto machine, and the next attempt opens the same crypto store", async (t) => {
+    const log = lines(t);
+    const { manager, agent } = recovery(t);
+    // The homeserver answers until the machine's first key upload, which gets a 502 from a proxy.
+    botHomeserver(t, {
+        sync: () => "hold",
+        special: (_method, route) =>
+            route.endsWith("/keys/upload") && manager.clients.length === 1 ? { status: 502, body: "" } : undefined,
+    });
+    await manager.recover(agent);
+    assert.equal(manager.clients.length, 2);
+    assert.deepEqual(startLines(log.errors), [
+        ["Agent start failed", agent.id, "http_502", "attempts=1", "retry_in=5s"],
+    ]);
+    const machine = (client: AgentMatrixClient): { outgoingRequests(): Promise<unknown[]> } =>
+        (client.crypto as unknown as { engine: { machine: { outgoingRequests(): Promise<unknown[]> } } }).engine
+            .machine;
+    // The native binding prints a panic message for the closed machine and throws.
+    await assert.rejects(machine(manager.clients[0]).outgoingRequests(), /closed/);
+    assert.ok(Array.isArray(await machine(manager.clients[1]).outgoingRequests()));
+});
+
+void test("recovery fails at once, as before, on a rejected token, a refusal, provisioning or a microVM failure", async (t) => {
+    const log = lines(t);
+    let answer: Answer | undefined;
+    botHomeserver(t, {
+        sync: () => "hold",
+        special: (_method, route) => (route.endsWith("/joined_rooms") ? answer : undefined),
+    });
+    for (const [served, code] of [
+        [{ status: 401, body: { errcode: "M_UNKNOWN_TOKEN", error: "private", soft_logout: true } }, "M_UNKNOWN_TOKEN"],
+        [{ status: 403, body: { errcode: "M_FORBIDDEN", error: "private" } }, "M_FORBIDDEN"],
+    ] as const) {
+        answer = served;
+        const { manager, store, agent } = recovery(t);
+        await assert.rejects(manager.recover(agent));
+        assert.equal(store.get(agent.id)!.status, "failed");
+        assert.deepEqual(manager.pauses, []);
+        assert.deepEqual(startLines(log.errors).at(-1), ["Agent start failed", agent.id, code, "attempts=1"]);
+    }
+    answer = undefined;
+    // An agent without a Matrix user yet: the service's provisioning request fails (here with a 502).
+    {
+        const { manager, store } = recovery(t);
+        const fresh = store.get(store.create(OWNER, "other", "Fresh", "").id)!;
+        t.mock.method(manager, "matrixRequest", async () => {
+            throw new Error("matrix_502");
+        });
+        await assert.rejects(manager.recover(fresh), /matrix_502/);
+        assert.equal(store.get(fresh.id)!.status, "failed");
+        assert.deepEqual(manager.pauses, []);
+        assert.deepEqual(startLines(log.errors).at(-1), ["Agent start failed", fresh.id, "matrix_502", "attempts=1"]);
+    }
+    // The microVM socket refusing the connection has a network code, but it is not the homeserver.
+    {
+        const { manager, store, agent } = recovery(t);
+        manager.microVm = {
+            ensure: () => Promise.reject(Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" })),
+        } as unknown as FirecrackerMachine;
+        await assert.rejects(manager.recover(agent));
+        assert.equal(store.get(agent.id)!.status, "failed");
+        assert.deepEqual(manager.pauses, []);
+        assert.deepEqual(startLines(log.errors).at(-1), ["Agent start failed", agent.id, "ECONNREFUSED", "attempts=1"]);
+    }
+    // Creation does not wait either: its caller gets the failure at once.
+    {
+        answer = { network: "ECONNREFUSED" };
+        const { manager, store, agent } = recovery(t);
+        const before = startLines(log.errors).length;
+        await assert.rejects(manager.ensure(agent));
+        assert.equal(store.get(agent.id)!.status, "failed");
+        assert.deepEqual(manager.pauses, []);
+        assert.equal(startLines(log.errors).length, before);
+    }
+});
+
+void test("shutdown ends the wait between recovery attempts at once, and the agent fails with the last error", async (t) => {
+    lines(t);
+    const { manager, store, agent } = recovery(t);
+    botHomeserver(t, { sync: () => "hold", special: () => ({ network: "ECONNREFUSED" }) });
+    manager.wait = true;
+    const recovering = manager.recover(agent);
+    await until(() => manager.pauses.length === 1, "the first pause began");
+    const began = performance.now();
+    await manager.close();
+    await assert.rejects(recovering, (error: unknown) => matrixFailure(error).code === "ECONNREFUSED");
+    assert.ok(performance.now() - began < 1_000);
+    assert.equal(manager.clients.length, 1);
+    assert.equal(store.get(agent.id)!.status, "failed");
 });
