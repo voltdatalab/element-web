@@ -99,6 +99,10 @@ void test("the mutations cover every kind, and leave the report as it was", () =
         "observation",
         "run id",
         "invalid",
+        "load",
+        "clock",
+        "gesture order",
+        "collected",
     ]) {
         assert.ok(kinds.has(kind), kind);
     }
@@ -125,6 +129,13 @@ void test("the mutations cover every kind, and leave the report as it was", () =
         /\.record: http record (no|an) upgrade$/,
         /: observation too short after the last gesture$/,
         /^stats\.startTime: invalid "2026-13-02T21:00:00\.000Z"$/,
+        // Review 9's: a record by the baits' clock before their cursor, a record with no time, a gesture's times
+        // swapped, a load too late to have looked long enough after it.
+        /: clock the baits' ahead of the test's$/,
+        /\.record\.at: collected missing$/,
+        /: gesture order 0: pointer and end swapped$/,
+        /: load too late to look long enough$/,
+        /: load by the page's clock, too late to look long enough$/,
     ]) {
         assert.ok(
             [...structural, ...semantic].some((mutation) => pattern.test(mutation.name)),

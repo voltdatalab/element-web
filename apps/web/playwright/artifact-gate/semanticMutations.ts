@@ -21,7 +21,16 @@ import {
     type Step,
 } from "./mutations.ts";
 import { reportSchema, sameJson, type Schema, mismatch } from "./reportSchema.ts";
-import { BROWSERS, type CaseRule, caseHost, LOOP_WINDOW_MS, RUN_ANNOTATION, SETTLE_MS } from "./rules.ts";
+import {
+    BROWSERS,
+    type CaseRule,
+    caseHost,
+    type Gesture,
+    LOOP_WINDOW_MS,
+    type Observation,
+    RUN_ANNOTATION,
+    SETTLE_MS,
+} from "./rules.ts";
 
 /**
  * Mutations of a real gate report that keep its format and change its meaning, for `mutations.test.ts`: the
@@ -51,6 +60,15 @@ import { BROWSERS, type CaseRule, caseHost, LOOP_WINDOW_MS, RUN_ANNOTATION, SETT
  *   check shorter than it must be.
  * - `observation`: a test's observation cut short, or moved out of its run, with its times; its last gesture
  *   ending too close to its end.
+ * - `load`: the load seen late, by the Node clock or by the page's: after the first gesture, after the end, or too
+ *   late to have looked long enough after it.
+ * - `clock`: one clock's times in an observation moved against the others': the baits' ahead of the test's, the
+ *   test's (its load, gestures and pointer) ahead of the end or behind the baits' cursor; the page's read before
+ *   its load, or started after it.
+ * - `gesture order`: a gesture's pointer and end swapped, its pointer alone after its end, a gesture before the
+ *   load, over the one before it, or ending after the observation.
+ * - `collected`: each field of what the test collected (a bait's record, a message, a gesture, an observation and
+ *   its page's clock) missing, or `null`.
  * - `invalid`: every number and time of a test, of its attempt and of the run made `NaN`, infinite or empty, and
  *   every date one that does not exist (a 13th month, a 30th of February) or none.
  * - `run id`: another run's id in a test, in the report's metadata, or in one project's.
@@ -553,8 +571,10 @@ export function generateSemanticMutations(
                     : undefined;
             const pointer = evidence?.firstPointerAt as number | undefined;
             const signal = (evidence?.record as { at?: number } | undefined)?.at;
-            // The observation's bounds are told against the times they hold, not against the pointer (see `observation`).
-            if (pointer !== undefined && signal !== undefined && key !== "startAt" && key !== "endAt") {
+            // The observation's bounds, and the page's clock, are told against the times they hold, not against the
+            // pointer (see `observation`, `load` and `clock`).
+            const bound = key === "startAt" || key === "loadedAt" || key === "endAt" || slot.concrete.includes("page");
+            if (pointer !== undefined && signal !== undefined && !bound) {
                 // Whatever this time is, move it to the other side of the time it is told against.
                 const against =
                     key === "firstPointerAt" || (slot.concrete.includes("actions") && key === "at") ? signal : pointer;
@@ -744,28 +764,152 @@ export function generateSemanticMutations(
                 }
                 continue;
             }
+            // A page's clock is changed with its observation, below.
+            if (!isObject(value.page)) continue;
+            const { loadedAt, page } = value as unknown as Observation;
+            const fired = value.fired === true;
             for (const [what, changes] of [
                 ["cut short", { startAt: endAt - 10 }],
                 ["moved out of the run", { startAt: startAt - 60_000, endAt: endAt - 60_000 }],
             ] as const) {
                 add(path, "observation", what, () => setAll(report, [[path, { ...value, ...changes }]]));
             }
-            // The last gesture ending too close to the observation's end, though the observation is as long.
-            // A control's gestures are in its evidence; a protected test's, in its `gestures` annotation.
-            // A control that fired needs no time after its gestures: the bait's record is the evidence.
-            if (value.fired === true) continue;
-            const relative = Array.isArray(value.actions)
+
+            // Its gestures: a control's are in its evidence; a protected test's, in its `gestures` annotation.
+            const inEvidence = Array.isArray(value.actions);
+            const relative = inEvidence
                 ? [...slot.concrete, "actions"]
                 : resolve(spec, [...slot.logical.slice(0, -3), { annotation: "gestures" }, "description", JSON_STEP]);
             const gesturesPath = relative && [...place.path, ...relative];
-            const list = gesturesPath && (at(root, gesturesPath) as Record<string, unknown>[]);
-            if (list?.length) {
-                const late = list.map((gesture, index) =>
-                    index === list.length - 1 ? { ...gesture, endAt: endAt - SETTLE_MS + 1 } : gesture,
+            const gestures = ((gesturesPath && at(root, gesturesPath)) ?? []) as Gesture[];
+            /** The changes that give the observation these gestures, and these fields. */
+            const withGestures = (list: Gesture[], fields: Record<string, unknown> = {}): [Step[], unknown][] =>
+                inEvidence || !gesturesPath
+                    ? [[path, { ...value, ...fields, ...(inEvidence ? { actions: list } : {}) }]]
+                    : [
+                          [path, { ...value, ...fields }],
+                          [gesturesPath, list],
+                      ];
+            const change = (kind: string, what: string, changes: [Step[], unknown][]): void =>
+                add(path, kind, what, () => setAll(report, changes));
+
+            // The last gesture ending too close to the observation's end, though the observation is as long. A
+            // control that fired needs no time after its gestures: the bait's record is the evidence.
+            if (!fired && gestures.length) {
+                const late = gestures.map((gesture, index) =>
+                    index === gestures.length - 1 ? { ...gesture, endAt: endAt - SETTLE_MS + 1 } : gesture,
                 );
-                add(gesturesPath!, "observation", "too short after the last gesture", () =>
-                    setAll(report, [[gesturesPath!, late]]),
+                change("observation", "too short after the last gesture", withGestures(late));
+            }
+
+            // The load seen late: after the first gesture, after the end, or too late to look long enough after it.
+            const first = gestures[0];
+            if (first) {
+                change("load", "after the first gesture", [
+                    [path, { ...value, loadedAt: (first.at ?? first.endAt) + 1 }],
+                ]);
+            } else if (fired) {
+                change("load", "after the end", [[path, { ...value, loadedAt: endAt + 1 }]]);
+            } else {
+                change("load", "too late to look long enough", [[path, { ...value, loadedAt: endAt - SETTLE_MS + 1 }]]);
+            }
+            const pageLoad = fired ? page.endAt + 1 : page.endAt - SETTLE_MS + 1;
+            change("load", `by the page's clock, ${fired ? "after the end" : "too late to look long enough"}`, [
+                [path, { ...value, page: { ...page, loadedAt: pageLoad } }],
+            ]);
+
+            // One clock against the others.
+            const records = Array.isArray(value.records) ? (value.records as { at: number }[]) : undefined;
+            const record = isObject(value.record) ? (value.record as { at: number }) : undefined;
+            const ahead = loadedAt + 1 - startAt;
+            change("clock", "the baits' ahead of the test's", [
+                [
+                    path,
+                    {
+                        ...value,
+                        startAt: startAt + ahead,
+                        ...(records ? { records: records.map((entry) => ({ ...entry, at: entry.at + ahead })) } : {}),
+                        ...(record ? { record: { ...record, at: record.at + ahead } } : {}),
+                    },
+                ],
+            ]);
+            const shiftTest = (by: number): [Step[], unknown][] =>
+                withGestures(
+                    gestures.map((gesture) => ({
+                        ...gesture,
+                        ...(gesture.at === undefined ? {} : { at: gesture.at + by }),
+                        endAt: gesture.endAt + by,
+                    })),
+                    {
+                        loadedAt: loadedAt + by,
+                        ...(typeof value.firstPointerAt === "number"
+                            ? { firstPointerAt: value.firstPointerAt + by }
+                            : {}),
+                    },
                 );
+            const lastOfTest = Math.max(loadedAt, ...gestures.map((gesture) => gesture.endAt));
+            change("clock", "the test's ahead of the end", shiftTest(endAt - lastOfTest + 1));
+            change("clock", "the test's behind the baits' cursor", shiftTest(startAt - loadedAt - 1));
+            change("clock", "the page's read before its load", [
+                [path, { ...value, page: { ...page, endAt: page.loadedAt - 1 } }],
+            ]);
+            change("clock", "the page's started after its load", [
+                [path, { ...value, page: { ...page, startAt: page.loadedAt + 1 } }],
+            ]);
+
+            // Each gesture out of order.
+            for (const [index, gesture] of gestures.entries()) {
+                const at0 = gesture.at;
+                const one = (what: string, changed: Partial<Gesture>): void =>
+                    change(
+                        "gesture order",
+                        `${index}: ${what}`,
+                        withGestures(
+                            gestures.map((entry, other) => (other === index ? { ...entry, ...changed } : entry)),
+                        ),
+                    );
+                if (at0 !== undefined) {
+                    if (at0 !== gesture.endAt) one("pointer and end swapped", { at: gesture.endAt, endAt: at0 });
+                    one("pointer after its end", { at: gesture.endAt + 1 });
+                    one("before the load", { at: loadedAt - 1 });
+                } else {
+                    one("before the load", { endAt: loadedAt - 1 });
+                }
+                if (index > 0) {
+                    const before = gestures[index - 1].endAt - 1;
+                    one("over the one before", at0 === undefined ? { endAt: before } : { at: before });
+                }
+                one("ending after the observation", { endAt: endAt + 1 });
+            }
+        }
+    }
+
+    // What the test collected, a field at a time missing or null: a bait's record, a message, a gesture, an
+    // observation and its page's clock.
+    const COLLECTED = [
+        /\.records\[\*\]$/,
+        /\[evidence\]\.description\(json\)\.(record|message|page)$/,
+        /\[stray messages\]\.description\(json\)\[\*\]$/,
+        /\[gestures\]\.description\(json\)\[\*\]$/,
+        /\.actions\[\*\]$/,
+        /\[(outcome|in-page)\]\.description\(json\)(\.page)?$/,
+        /\[evidence\]\.description\(json\)$/,
+    ];
+    const OBSERVED = new Set(["startAt", "loadedAt", "endAt", "page"]);
+    for (const encoded of chosen) {
+        const place = placesBySpec.get(encoded)!;
+        const spec = at(root, place.path) as SpecValue;
+        for (const slot of slotsOf(spec)) {
+            if (!isObject(slot.value) || !COLLECTED.some((role) => role.test(slot.role))) continue;
+            const path = [...place.path, ...slot.concrete];
+            const value = slot.value as Record<string, unknown>;
+            // Of an observation, its times; of anything else, every field.
+            const whole = slot.role.endsWith("description(json)");
+            for (const key of Object.keys(value)) {
+                if (whole && !OBSERVED.has(key)) continue;
+                const { [key]: _, ...without } = value;
+                add([...path, key], "collected", "missing", () => setAll(report, [[path, without]]));
+                add([...path, key], "collected", "null", () => setAll(report, [[path, { ...value, [key]: null }]]));
             }
         }
     }
