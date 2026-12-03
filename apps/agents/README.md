@@ -232,7 +232,7 @@ Quando o Synapse reinicia, cai ou fica inalcançável (virada 7.10, troca do app
 
 **Filhos reservados da factory.** Não reinicie a API no meio de uma queda do Synapse se houver filho reservado (delegação `running` ainda não despachada ao modelo). Na partida, cada um confere a DM do dono no homeserver antes de rodar; se esse pedido falhar por rede, o filho vira `execution_lost` já na primeira tentativa (`src/FactoryChildren.ts`), antes de a recuperação do agente tentar de novo. Isso já acontecia antes da 7.15, e a nova tentativa da partida não muda isso.
 
-**Compatibilidade.** Nenhuma variável de ambiente nova e nenhuma mudança no formato de `/data`; voltar para a `:10` é só trocar a imagem.
+**Compatibilidade.** A 7.15 não traz variável de ambiente nova nem muda o formato de `/data`; voltar para a imagem anterior (`:11`, de `1ba8f60230`, que já tem os artefatos) é só trocar a imagem.
 
 ## Verificação
 
