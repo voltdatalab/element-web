@@ -246,3 +246,80 @@ void test("the loop check's times are the page's own, from the readings that gav
     assert.ok(heartbeatProblems({ ...heartbeats, endAt: 2270 }).length);
     assert.equal(heartbeatsFrom("stalled", after, true, { startAt: 1000, endAt: 2270 }).beatsAt, "stalled");
 });
+
+void test("review 9, P2 3: each gesture runs from its pointer to its end, after the load, one after the other", () => {
+    const click = (at: number, endAt: number): Gesture => ({
+        selector: "#ping",
+        kind: "click",
+        count: 1,
+        at,
+        endAt,
+        done: true,
+        registered: true,
+    });
+    const observation = seen(0, 3500, 100);
+    assert.deepEqual(observationProblems(observation, { gestures: [click(200, 213)], minimum: 3000 }), []);
+    const disorder = /not in order/;
+    // The reviewer's: a 13 ms gesture with its two times swapped, which put its end 13 ms earlier than it was.
+    assert.match(observationProblems(observation, { gestures: [click(213, 200)], minimum: 3000 }).join(), disorder);
+    // And the pointer alone moved past the end: 424 ms after it, and 2783 ms before the observation's end.
+    assert.match(
+        observationProblems(observation, { gestures: [click(3500 - 2783, 3500 - 2783 - 424)], minimum: 3000 }).join(),
+        disorder,
+    );
+    // A gesture before the load, two that overlap, and one that ends after the observation.
+    assert.match(observationProblems(observation, { gestures: [click(50, 213)], minimum: 0 }).join(), disorder);
+    assert.match(
+        observationProblems(observation, { gestures: [click(200, 300), click(250, 400)], minimum: 0 }).join(),
+        disorder,
+    );
+    assert.match(observationProblems(observation, { gestures: [click(200, 3501)], minimum: 0 }).join(), disorder);
+    // A gesture that never reached its element has its end alone, which must still come in order.
+    const { at: _, ...missed } = click(0, 300);
+    assert.deepEqual(observationProblems(observation, { gestures: [missed], minimum: 0 }), []);
+    assert.match(
+        observationProblems(observation, { gestures: [{ ...missed, endAt: 50 }], minimum: 0 }).join(),
+        disorder,
+    );
+});
+
+void test("review 9, P2 4: with no gesture, the test looks from the load, by each clock", () => {
+    // The reviewer's: 350 ms of setting up, then 2700 ms after the load; 3050 ms in all.
+    const slow = seen(0, 3050, 350);
+    assert.match(
+        observationProblems(slow, { minimum: 3000 }).join(),
+        /looked for 2700 ms after the artifact loaded[^]*read 2700 ms after it received the load/,
+    );
+    // Each clock on its own: a late load by the Node clock alone, or by the page's alone.
+    const node = { ...seen(0, 3050), loadedAt: 350 };
+    assert.match(observationProblems(node, { minimum: 3000 }).join(), /2700 ms after the artifact loaded/);
+    const page = { ...seen(0, 3050), page: { startAt: 0, loadedAt: 350, endAt: 3050 } };
+    assert.match(observationProblems(page, { minimum: 3000 }).join(), /read 2700 ms after it received the load/);
+    // The load before the start, or the page's end before its load, is out of order.
+    assert.match(observationProblems({ ...seen(100, 3500), loadedAt: 50 }, { minimum: 0 }).join(), /not in order/);
+    const early = { ...seen(0, 3500), page: { startAt: 0, loadedAt: 200, endAt: 100 } };
+    assert.match(observationProblems(early, { minimum: 0 }).join(), /page's times are not in order/);
+});
+
+void test("a time is only ever compared with another of its own clock", () => {
+    // The page's clock 3 ms ahead of the Node clock: a message at the page's 3 003 is within the page's observation,
+    // though not within the Node clock's, and a record at the Node clock's 0 is within the Node clock's.
+    const observation = {
+        startAt: 0,
+        loadedAt: 100,
+        endAt: 3_100,
+        page: { startAt: 3, loadedAt: 103, endAt: 3_103 },
+    };
+    assert.deepEqual(observationProblems(observation, { times: [0], pageTimes: [3_103], minimum: 3000 }), []);
+    assert.match(observationProblems(observation, { pageTimes: [2], minimum: 3000 }).join(), /outside/);
+    assert.match(observationProblems(observation, { times: [3_101], minimum: 3000 }).join(), /outside/);
+});
+
+void test("a beat that is not a finite number is kept for the loop check to refuse, never dropped", () => {
+    const beats = Array.from({ length: 40 }, (_, index) => 1000 + index * 50);
+    const before = { now: 1010, beatsAt: beats.filter((time) => time <= 1010) };
+    const after = { now: 2020, beatsAt: [...beats.filter((time) => time <= 2020), Number.NaN] };
+    const heartbeats = heartbeatsFrom(before, after, true, { startAt: 1000, endAt: 2020 });
+    assert.ok(Array.isArray(heartbeats.beatsAt) && heartbeats.beatsAt.some(Number.isNaN));
+    assert.match(heartbeatProblems(heartbeats).join(), /not a finite number/);
+});

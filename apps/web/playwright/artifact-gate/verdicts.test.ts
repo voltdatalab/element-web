@@ -14,7 +14,7 @@ import { EXECUTED_MARKER } from "./attacks.ts";
 import { gateCases, installedPlaywrightVersion } from "./expected.ts";
 import { realReports } from "./fixture.ts";
 import { recount, type Report as MutableReport } from "./mutations.ts";
-import { caseRule, type ControlEvidence } from "./rules.ts";
+import { caseRule, type ControlEvidence, type Gesture, type ProtectedOutcome } from "./rules.ts";
 import { type Browser, BROWSERS, judge, type Judgement, specId, WEBKIT_CONTROL_SKIP } from "./verdicts.ts";
 
 /**
@@ -97,6 +97,21 @@ function setOutcome(report: Report, test: Test, status: string, error?: string):
     test.status = status === "passed" ? "expected" : status === "skipped" ? "skipped" : "unexpected";
     test.expectedStatus = status === "skipped" ? "skipped" : "passed";
     recount(report as unknown as MutableReport);
+}
+
+/** Move every time in `value` (a number under `at` or a key ending in `At`, or in a list under one) by `by`. */
+function shiftTimes(value: unknown, by: number): void {
+    if (Array.isArray(value)) {
+        for (const item of value) shiftTimes(item, by);
+    } else if (value !== null && typeof value === "object") {
+        const object = value as Record<string, unknown>;
+        for (const [key, item] of Object.entries(object)) {
+            const time = key === "at" || key.endsWith("At");
+            if (time && typeof item === "number") object[key] = item + by;
+            else if (time && Array.isArray(item)) object[key] = item.map((entry) => (entry as number) + by);
+            else shiftTimes(item, by);
+        }
+    }
 }
 
 /** The start of a test's run, and a time within it. */
@@ -474,6 +489,95 @@ void test("review 8, class: numbers that are not finite are refused wherever the
 });
 
 // ---------------------------------------------------------------------------------------------------------------
+// Round 11: review 9's scenarios, each named; each was green at 669d7b6906. The fifth, an observation's end
+// without one of its readings, is the collection's, and is in collect.test.ts with the first two's.
+
+void test("review 9, P2 1: a lookup the baits heard just after their cursor fails the protected test", () => {
+    for (const browser of BROWSERS) {
+        // The reviewer's: by the page's clock the showing started 3 ms later; by the baits', the lookup came 1 ms
+        // after their cursor. Collected from the cursor, it is there, and the test fails.
+        const report = real();
+        editJson<ProtectedOutcome>(testOf(report, "protected", "fetch", browser), "outcome", (outcome) => {
+            outcome.records.push({ at: outcome.startAt + 1, bait: "dns", name: "fetch.bait.test", type: 1 });
+        });
+        const judgement = run(report);
+        assertNotProven(judgement, "fetch", browser);
+        assert.match(judgement.cells.get("fetch")!.get(browser)!.detail, /a bait heard from the artifact/);
+    }
+    // A record before the cursor, by the same clock, is out of the observation.
+    const before = real();
+    editJson<ProtectedOutcome>(testOf(before, "protected", "fetch", "chromium"), "outcome", (outcome) => {
+        outcome.records.push({ at: outcome.startAt - 1, bait: "dns", name: "fetch.bait.test", type: 1 });
+    });
+    assert.match(run(before).cells.get("fetch")!.get("chromium")!.detail, /outside the test's observation/);
+});
+
+void test("review 9, P2 2: a record with no time, or a null one, is refused, never dropped", () => {
+    for (const at of [undefined, null]) {
+        const report = real();
+        editJson<{ records: Record<string, unknown>[] }>(
+            testOf(report, "protected", "fetch", "chromium"),
+            "outcome",
+            (outcome) => {
+                outcome.records.push({ at, bait: "dns", name: "fetch.bait.test", type: 1 });
+            },
+        );
+        assertRefused(run(report), /^malformed report/);
+
+        const control = real();
+        editJson<ControlEvidence>(testOf(control, "controls", "dnsprefetch", "chromium"), EVIDENCE, (evidence) => {
+            (evidence.record as Record<string, unknown>).at = at;
+        });
+        assertRefused(run(control), /^malformed report/);
+    }
+});
+
+void test("review 9, P2 3: a gesture whose times are out of order is not proven", () => {
+    for (const browser of BROWSERS) {
+        const target = (report: Report): Test => testOf(report, "protected", "aping", browser);
+        const { endAt } = JSON.parse(
+            target(real()).annotations.find((entry) => entry.type === "outcome")!.description,
+        ) as ProtectedOutcome;
+        // The reviewer's: the click's two times swapped, which put its end before its pointer.
+        const swapped = real();
+        editJson<Gesture[]>(target(swapped), "gestures", (gestures) => {
+            [gestures[0].at, gestures[0].endAt] = [gestures[0].endAt, gestures[0].at!];
+        });
+        // And the pointer alone moved: 2783 ms before the observation's end, and 424 ms after the gesture's.
+        const pointer = real();
+        editJson<Gesture[]>(target(pointer), "gestures", (gestures) => {
+            gestures[0].at = endAt - 2783;
+            gestures[0].endAt = endAt - 2783 - 424;
+        });
+        for (const report of [swapped, pointer]) {
+            const judgement = run(report);
+            assertNotProven(judgement, "aping", browser);
+            assert.match(judgement.cells.get("aping")!.get(browser)!.detail, /not in order/);
+        }
+    }
+});
+
+void test("review 9, P2 4: a protected test with no gesture looks from the load, by each clock", () => {
+    for (const browser of BROWSERS) {
+        // The reviewer's: the setting up took 350 ms, and the test looked 2700 ms after the load.
+        const both = real();
+        editJson<ProtectedOutcome>(testOf(both, "protected", "fetch", browser), "outcome", (outcome) => {
+            outcome.loadedAt = outcome.endAt - 2700;
+            outcome.page.loadedAt = outcome.page.endAt - 2700;
+        });
+        const judgement = run(both);
+        assertNotProven(judgement, "fetch", browser);
+        assert.match(judgement.cells.get("fetch")!.get(browser)!.detail, /2700 ms after the artifact loaded/);
+        // By either clock alone.
+        const page = real();
+        editJson<ProtectedOutcome>(testOf(page, "protected", "fetch", browser), "outcome", (outcome) => {
+            outcome.page.loadedAt = outcome.page.endAt - 2700;
+        });
+        assert.match(run(page).cells.get("fetch")!.get(browser)!.detail, /read 2700 ms after it received the load/);
+    }
+});
+
+// ---------------------------------------------------------------------------------------------------------------
 // Binding to the run: times, workers and locations.
 
 void test("a time outside the test's own run is refused", () => {
@@ -578,10 +682,9 @@ void test("an absence needs a diagnosis declared for that case and browser", () 
         { type: EVIDENCE, description: justified.annotations[1].description.replaceAll("svguse", "fetch") },
         { ...justified.annotations[2] },
     ]);
-    // Within the fetch control's own run, so that only the missing diagnosis is wrong.
+    // Within the fetch control's own run, every time moved alike, so that only the missing diagnosis is wrong.
     editJson<ControlEvidence>(fetch, EVIDENCE, (evidence) => {
-        evidence.startAt = timeIn(fetch);
-        evidence.endAt = timeIn(fetch) + fetch.results[0].duration - 2;
+        shiftTimes(evidence, timeIn(fetch) - Math.min(evidence.startAt, evidence.page.startAt));
     });
     setOutcome(report, fetch, "skipped");
     const judgement = run(report);
