@@ -199,7 +199,7 @@ const gesture = object(
 );
 
 /** What a bait recorded (`BaitRecord` in `baits.ts`), each thing it heard in a field of its own. */
-const baitRecord = tagged("bait", {
+export const baitRecord = tagged("bait", {
     http: object({
         at: integer,
         bait: exact("http"),
@@ -214,14 +214,19 @@ const baitRecord = tagged("bait", {
     turn: object({ at: integer, bait: exact("turn"), detail: string() }),
 });
 
-/** When a test started and stopped looking (`Observation` in `rules.ts`). */
-const observation = { startAt: integer, endAt: integer };
+/** When a test started, saw the artifact loaded and stopped looking, by two clocks (`Observation` in `rules.ts`). */
+const observation = {
+    startAt: integer,
+    loadedAt: integer,
+    endAt: integer,
+    page: object({ startAt: integer, loadedAt: integer, endAt: integer }),
+};
 
 /** The id of one run, which its report's metadata and every one of its tests carry. */
 const RUN_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 /** A message posted to the app's page or to the artifact's page of its own (`Message` in `rules.ts`). */
-const message = object({ origin: string(), fromTarget: boolean, data: string(), at: integer });
+export const message = object({ origin: string(), fromTarget: boolean, data: string(), at: integer });
 /** The message that made a control, which says what was posted and when, not by which window. */
 const signalMessage = object({ data: string(), at: integer });
 

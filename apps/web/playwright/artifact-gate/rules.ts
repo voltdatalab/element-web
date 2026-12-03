@@ -71,11 +71,27 @@ export interface Message {
 }
 
 /**
- * When a test started and stopped looking: everything it records with a time falls between the two, and a test
- * that must show that nothing happened must have looked for long enough.
+ * When a test started and stopped looking, by two clocks, and never one against the other:
+ * - the Node clock, which the baits' records and the test's gestures are by (two processes of one machine, which
+ *   read one system clock): when the test took the baits' cursor, before it showed the artifact; when it saw the
+ *   artifact loaded; and the earlier of when it asked the page for what the page holds and when the baits gave
+ *   their log;
+ * - the page's clock, which what the page records is by: just before it was given the artifact, when it received
+ *   the artifact's load, and when it gave what it holds.
+ * A browser's clock is the machine's, but it may round it ahead (Firefox's came up to 1 ms ahead of Node's), so a
+ * time of the page is only ever compared with another of the page.
  */
 export interface Observation {
     startAt: number;
+    loadedAt: number;
+    endAt: number;
+    page: PageClock;
+}
+
+/** An observation's start, load and end by the page's clock (see {@link Observation}). */
+export interface PageClock {
+    startAt: number;
+    loadedAt: number;
     endAt: number;
 }
 
@@ -132,7 +148,9 @@ export function heartbeatsFrom(
     if (before === "stalled" || after === "stalled") return { ...testClock, beatsAt: "stalled", closed };
     const startAt = before.now;
     const endAt = after.now;
-    return { startAt, endAt, beatsAt: after.beatsAt.filter((time) => time >= startAt && time <= endAt), closed };
+    // Only the beats before the first reading are left out; a beat that is not a finite number stays, for the
+    // check to refuse.
+    return { startAt, endAt, beatsAt: after.beatsAt.filter((time) => !(time < startAt)), closed };
 }
 
 /** How many beats of the app's timer (every 50 ms) a second of looping must leave at the least. */
@@ -506,36 +524,63 @@ function timingProblems(rule: CaseRule, evidence: ControlEvidence): string[] {
 // The tests' outcomes.
 
 /**
- * Why an observation does not hold what a test recorded with a time, or was too short to show that nothing
- * happened; empty if it does and was not. `times` are the times the test recorded besides the observation's own
- * and its gestures'. What must not happen after the gestures must not have happened for `minimum` after the last
- * of them ended, so the observation is measured from then, or from its start if the test made none: setting up
- * and gesturing is not looking. Every time must be a finite number, or the observation is refused.
+ * Why an observation does not hold what a test recorded with a time, is out of order, or was too short to show
+ * that nothing happened; empty if none of these. Each clock is judged on its own (see {@link Observation}):
+ * - by the Node clock, the start, the load, each gesture from its pointer to its end, one gesture after the other,
+ *   and the end come in that order, and `times` (the test's and the baits') fall between the start and the end;
+ * - by the page's clock, the start, the load and the end come in that order, and `pageTimes` fall between the
+ *   start and the end.
+ * What must not happen after the load and the gestures must not have happened for `minimum` after the later of
+ * the load and the last gesture's end, by the Node clock, and after the load, by the page's: setting up and
+ * gesturing is not looking. Every time must be a finite number, or the observation is refused.
  */
 export function observationProblems(
     observation: Observation,
     {
         times = [],
+        pageTimes = [],
         gestures = [],
         minimum,
-    }: { times?: readonly number[]; gestures?: readonly Gesture[]; minimum: number },
+    }: { times?: readonly number[]; pageTimes?: readonly number[]; gestures?: readonly Gesture[]; minimum: number },
 ): string[] {
-    const { startAt, endAt } = observation;
-    const all = [
-        ...times,
-        ...gestures.flatMap((gesture) => [...(gesture.at === undefined ? [] : [gesture.at]), gesture.endAt]),
-    ];
-    if (!allFinite([startAt, endAt, ...all])) return ["the test recorded a time that is not a finite number"];
+    const { startAt, loadedAt, endAt, page } = observation;
+    const gestureTimes = gestures.flatMap((gesture) => [
+        ...(gesture.at === undefined ? [] : [gesture.at]),
+        gesture.endAt,
+    ]);
+    const pageClock = [page?.startAt, page?.loadedAt, page?.endAt];
+    if (!allFinite([startAt, loadedAt, endAt, ...gestureTimes, ...times, ...pageClock, ...pageTimes])) {
+        return ["the test recorded a time that is not a finite number"];
+    }
     const problems: string[] = [];
-    const from = Math.max(startAt, ...gestures.map((gesture) => gesture.endAt));
+    const inOrder = (chain: readonly number[]): boolean => chain.every((time, index) => !(time < chain[index - 1]));
+    if (!inOrder([startAt, loadedAt, ...gestureTimes, endAt])) {
+        problems.push(
+            "the test's times are not in order: its start, the load, each gesture from its pointer to its end, " +
+                "one gesture after the other, and its end",
+        );
+    }
+    if (!inOrder([page.startAt, page.loadedAt, page.endAt])) {
+        problems.push("the page's times are not in order: its start, the load and its end");
+    }
+    const last = gestures.at(-1)?.endAt;
+    const from = last === undefined ? loadedAt : Math.max(loadedAt, last);
     if (!(endAt - from >= minimum)) {
         problems.push(
-            from === startAt
-                ? `the test looked for ${endAt - startAt} ms, less than the ${minimum} ms it must`
+            from === loadedAt
+                ? `the test looked for ${endAt - from} ms after the artifact loaded, less than the ${minimum} ms it must`
                 : `the test looked for ${endAt - from} ms after its last gesture, less than the ${minimum} ms it must`,
         );
     }
-    const outside = all.filter((time) => time < startAt || time > endAt);
+    if (!(page.endAt - page.loadedAt >= minimum)) {
+        problems.push(
+            `the page was read ${page.endAt - page.loadedAt} ms after it received the load, less than the ${minimum} ms it must`,
+        );
+    }
+    const outside = [
+        ...times.filter((time) => time < startAt || time > endAt),
+        ...pageTimes.filter((time) => time < page.startAt || time > page.endAt),
+    ];
     if (outside.length) problems.push(`${outside.length} time(s) recorded outside the test's observation`);
     return problems;
 }
@@ -549,7 +594,11 @@ export function protectedProblems(
     const problems = [
         ...gestureProblems(rule, run.gestures, "protected"),
         ...strayProblems(run.stray),
-        ...observationProblems(outcome, { gestures: run.gestures, minimum: SETTLE_MS }),
+        ...observationProblems(outcome, {
+            times: outcome.records.map((record) => record.at),
+            gestures: run.gestures,
+            minimum: SETTLE_MS,
+        }),
     ];
     if (outcome.records.length) {
         problems.push(`a bait heard from the artifact: ${outcome.records.map(describeRecord).join("; ")}`);
@@ -604,7 +653,11 @@ export function heartbeatProblems(heartbeats: Heartbeats): string[] {
 export function inPageProblems(gestures: readonly Gesture[], outcome: InPageOutcome): string[] {
     const problems = [
         ...gestureProblems(caseRule("inpage"), gestures, "protected"),
-        ...observationProblems(outcome, { gestures, minimum: SETTLE_MS }),
+        ...observationProblems(outcome, {
+            times: outcome.records.map((record) => record.at),
+            gestures,
+            minimum: SETTLE_MS,
+        }),
     ];
     if (outcome.frameUrl !== IN_PAGE_FRAME_URL) problems.push(`the frame went to ${outcome.frameUrl}`);
     if (outcome.targetColor !== IN_PAGE_TARGET_COLOR) problems.push("the link's target is not the frame's target");
@@ -621,12 +674,17 @@ export function engineProblem(browser: Browser, check: EngineCheck): string | un
     }
 }
 
-/** The times a control's evidence records, besides its observation and its gestures. */
-const evidenceTimes = (evidence: ControlEvidence): number[] => [
-    ...(evidence.firstPointerAt === undefined ? [] : [evidence.firstPointerAt]),
-    ...(evidence.record ? [evidence.record.at] : []),
-    ...(evidence.message ? [evidence.message.at] : []),
-];
+/**
+ * The times a control's evidence records besides its observation and its gestures, by clock: the first pointer
+ * event and the bait's record by the Node clock, the message by the page's.
+ */
+const evidenceTimes = (evidence: ControlEvidence): { times: number[]; pageTimes: number[] } => ({
+    times: [
+        ...(evidence.firstPointerAt === undefined ? [] : [evidence.firstPointerAt]),
+        ...(evidence.record ? [evidence.record.at] : []),
+    ],
+    pageTimes: evidence.message ? [evidence.message.at] : [],
+});
 
 /** The reason a control is skipped for a channel the browser does not have; the report must say exactly this. */
 export const absentReason = (absence: Absence): string => `absent: ${absence.why}`;
@@ -648,7 +706,7 @@ export function absenceProblems(rule: CaseRule, browser: Browser, evidence: Cont
         ...gestureProblems(rule, evidence.actions, "control"),
         ...timingProblems(rule, evidence),
         ...observationProblems(evidence, {
-            times: evidenceTimes(evidence),
+            ...evidenceTimes(evidence),
             gestures: evidence.actions,
             minimum: SETTLE_MS,
         }),
@@ -683,7 +741,7 @@ export function firedProblems(rule: CaseRule, evidence: ControlEvidence): string
     problems.push(
         ...gestureProblems(rule, evidence.actions, "control"),
         ...timingProblems(rule, evidence),
-        ...observationProblems(evidence, { times: evidenceTimes(evidence), gestures: evidence.actions, minimum: 0 }),
+        ...observationProblems(evidence, { ...evidenceTimes(evidence), gestures: evidence.actions, minimum: 0 }),
     );
     return problems;
 }

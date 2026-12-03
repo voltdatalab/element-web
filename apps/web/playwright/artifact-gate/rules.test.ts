@@ -22,6 +22,7 @@ import {
     heartbeatsFrom,
     isCaseMessage,
     isCaseSignal,
+    type Observation,
     observationProblems,
     strayProblems,
 } from "./rules.ts";
@@ -33,6 +34,13 @@ const http = (at: number, host: string, path = "/", method = "GET", upgrade = ""
     upgrade,
     host,
     path,
+});
+/** An observation by the Node clock, loaded at `loadedAt`, and the same moments by the page's. */
+const seen = (startAt: number, endAt: number, loadedAt = startAt): Observation => ({
+    startAt,
+    loadedAt,
+    endAt,
+    page: { startAt, loadedAt, endAt },
 });
 const signal = (id: string, record: BaitRecord): boolean => isCaseSignal(caseRule(id), record);
 /** The case's rule, on the channel given: a case's host is what is asked, whatever its own channel is. */
@@ -148,10 +156,11 @@ void test("a target only a script makes must match no element in a protected tes
 });
 
 void test("an observation must hold the test's times, and last as long as the test must look", () => {
-    assert.deepEqual(observationProblems({ startAt: 0, endAt: 3000 }, { times: [0, 1500, 3000], minimum: 3000 }), []);
-    assert.equal(observationProblems({ startAt: 0, endAt: 2999 }, { minimum: 3000 }).length, 1);
-    assert.equal(observationProblems({ startAt: 0, endAt: 3000 }, { times: [3001], minimum: 3000 }).length, 1);
-    assert.equal(observationProblems({ startAt: 10, endAt: 0 }, { minimum: 0 }).length, 1);
+    assert.deepEqual(observationProblems(seen(0, 3000), { times: [0, 1500, 3000], minimum: 3000 }), []);
+    assert.equal(observationProblems(seen(0, 2999), { minimum: 3000 }).length, 2);
+    assert.equal(observationProblems(seen(0, 3000), { times: [3001], minimum: 3000 }).length, 1);
+    assert.equal(observationProblems(seen(0, 3000), { pageTimes: [-1], minimum: 3000 }).length, 1);
+    assert.ok(observationProblems(seen(10, 0), { minimum: 0 }).length);
 });
 
 void test("the loop check needs a second of beats, spread across it", () => {
@@ -191,7 +200,7 @@ void test("what must not happen after the gestures is looked for from the last o
         done: true,
         registered: true,
     };
-    const observation = { startAt: 0, endAt: 3300 };
+    const observation = seen(0, 3300);
     assert.deepEqual(observationProblems(observation, { gestures: [pressed], minimum: 3000 }), []);
     // The reviewer's: as long an observation, but only 2783 ms after the gesture.
     const late = { ...pressed, endAt: 3300 - 2783 };
@@ -203,8 +212,11 @@ void test("what must not happen after the gestures is looked for from the last o
 
 void test("a time or a count that is not a finite number is refused, never compared", () => {
     for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
-        assert.equal(observationProblems({ startAt: bad, endAt: 5000 }, { minimum: 0 }).length, 1);
-        assert.equal(observationProblems({ startAt: 0, endAt: 5000 }, { times: [bad], minimum: 0 }).length, 1);
+        assert.equal(observationProblems(seen(bad, 5000), { minimum: 0 }).length, 1);
+        assert.equal(observationProblems(seen(0, 5000), { times: [bad], minimum: 0 }).length, 1);
+        assert.equal(observationProblems(seen(0, 5000), { pageTimes: [bad], minimum: 0 }).length, 1);
+        const page = { ...seen(0, 5000).page, loadedAt: bad };
+        assert.equal(observationProblems({ ...seen(0, 5000), page }, { minimum: 0 }).length, 1);
         const beats = Array.from({ length: 20 }, (_, index) => 25 + index * 50);
         assert.ok(heartbeatProblems({ startAt: 0, endAt: 1000, beatsAt: [...beats, bad], closed: true }).length);
         assert.ok(heartbeatProblems({ startAt: 0, endAt: bad, beatsAt: beats, closed: true }).length);
