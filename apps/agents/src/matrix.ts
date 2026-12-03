@@ -195,6 +195,7 @@ export class AgentManager {
             agent = this.store.get(agent.id)!;
         }
         const bot = this.createClient(agent.bot_token!, folder);
+        bot.agentId = agent.id;
         try {
             if (!agent.room_id) {
                 const alias = `#${localpart}:${this.config.serverName}`;
@@ -622,8 +623,8 @@ export class AgentManager {
             // The durable fence decides eligibility; never log the request, event ID or provider error.
             // A fixed configuration or credential code tells the operator to act.
             const code = credentialFailureCode(error);
-            if (code) console.error("Agent turn interrupted", code);
-            else console.error("Agent turn interrupted");
+            if (code) console.error("Agent turn interrupted", agent.id, code);
+            else console.error("Agent turn interrupted", agent.id);
         }
     }
 

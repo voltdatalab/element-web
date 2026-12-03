@@ -1,0 +1,272 @@
+/*
+Copyright 2026 Volt Data Lab
+
+SPDX-License-Identifier: AGPL-3.0-only
+Please see LICENSE in the repository root for full details.
+*/
+
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { test, type TestContext } from "node:test";
+import MatrixBotSdk from "matrix-bot-sdk";
+import { AgentMatrixClient, logMatrixError, matrixFailure } from "./AgentMatrixClient.ts";
+import { AgentManager } from "./matrix.ts";
+import { AgentStore } from "./store.ts";
+import type { SharedMessage, SharingSync } from "./roomSharingTypes.ts";
+
+const quiet = (): void => {};
+// The service's logger, as `main()` installs it.
+MatrixBotSdk.LogService.setLogger({ trace: quiet, debug: quiet, info: quiet, warn: quiet, error: logMatrixError });
+
+const AGENT = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
+
+/** A homeserver answer: a JSON body with its status, or a network error of the request library. */
+type Answer = { status?: number; body?: unknown } | { network: string };
+type Route = (method: string, path: string, query: Record<string, unknown> | undefined, body: unknown) => Answer;
+
+/** Answer every request of the SDK clients in this process; restored after the test. */
+function homeserver(t: TestContext, route: Route): string[] {
+    const calls: string[] = [];
+    const original = MatrixBotSdk.getRequestFn();
+    t.after(() => MatrixBotSdk.setRequestFn(original));
+    MatrixBotSdk.setRequestFn(
+        (
+            params: { uri: string; method: string; qs?: Record<string, unknown>; body?: string },
+            callback: (error: unknown, response?: object, body?: unknown) => void,
+        ) => {
+            const pathname = new URL(params.uri).pathname;
+            calls.push(`${params.method} ${pathname}`);
+            const answer = route(
+                params.method,
+                pathname,
+                params.qs ?? undefined,
+                typeof params.body === "string" ? JSON.parse(params.body) : undefined,
+            );
+            if ("network" in answer) {
+                callback(Object.assign(new Error("request failed"), { code: answer.network }));
+                return;
+            }
+            const response = { statusCode: answer.status ?? 200, body: answer.body ?? {} };
+            callback(null, response, response.body);
+        },
+    );
+    return calls;
+}
+
+/** Collect console lines as argument lists, without Node's own warnings (a dependency uses a deprecated API). */
+function lines(t: TestContext): { errors: unknown[][]; infos: unknown[][] } {
+    const errors = t.mock.method(console, "error", () => {});
+    const infos = t.mock.method(console, "log", () => {});
+    const service = (calls: { arguments: unknown[] }[]): unknown[][] =>
+        calls
+            .map((call) => call.arguments)
+            .filter((line) => !(typeof line[0] === "string" && line[0].startsWith("(node:")));
+    return {
+        get errors() {
+            return service(errors.mock.calls);
+        },
+        get infos() {
+            return service(infos.mock.calls);
+        },
+    };
+}
+
+/** Give pending callbacks a chance to run without relying on (possibly mocked) timers. */
+async function until(condition: () => boolean, what: string): Promise<void> {
+    for (let n = 0; n < 2000 && !condition(); n++) await new Promise((resolve) => setImmediate(resolve));
+    assert.ok(condition(), what);
+}
+
+class TestClient extends AgentMatrixClient {
+    public now = 0;
+    protected override clock(): number {
+        return this.now;
+    }
+    public poll(token: string): Promise<unknown> {
+        return this.doSync(token);
+    }
+    public run(batch: SharingSync): Promise<void> {
+        return this.processSync(batch);
+    }
+}
+
+const timeline = (roomId: string, ...events: SharedMessage[]): SharingSync => ({
+    next_batch: "after",
+    rooms: { join: { [roomId]: { timeline: { events } } } },
+});
+
+void test("matrixFailure prints only codes and tells which failures may pass", () => {
+    const network = Object.assign(new Error("connect ECONNREFUSED 10.0.0.1:8008"), { code: "ECONNREFUSED" });
+    assert.deepEqual(matrixFailure(network), {
+        code: "ECONNREFUSED",
+        transient: true,
+        tokenRejected: false,
+        softLogout: false,
+    });
+    // A non-2xx answer without a Matrix error body is thrown as the response itself.
+    assert.deepEqual(matrixFailure({ statusCode: 502, body: "<html>secret</html>" }), {
+        code: "http_502",
+        transient: true,
+        tokenRejected: false,
+        softLogout: false,
+    });
+    assert.equal(matrixFailure({ statusCode: 429, errcode: "M_LIMIT_EXCEEDED" }).transient, true);
+    assert.deepEqual(
+        matrixFailure({ statusCode: 401, errcode: "M_UNKNOWN_TOKEN", body: { soft_logout: true, error: "x" } }),
+        { code: "M_UNKNOWN_TOKEN", transient: false, tokenRejected: true, softLogout: true },
+    );
+    assert.equal(matrixFailure({ statusCode: 403, errcode: "M_FORBIDDEN" }).transient, false);
+    // Server text that does not look like a Matrix code is never printed.
+    assert.equal(matrixFailure({ statusCode: 400, errcode: "private text" }).code, "http_400");
+    // The service's own homeserver calls carry no status or network code: never transient.
+    assert.deepEqual(matrixFailure(new Error("matrix_502")), {
+        code: "matrix_502",
+        transient: false,
+        tokenRejected: false,
+        softLogout: false,
+    });
+    assert.equal(matrixFailure(new TypeError("fetch failed", { cause: { code: "ECONNREFUSED" } })).transient, false);
+    assert.equal(matrixFailure(new Error("private local failure")).code, "unknown");
+    assert.equal(matrixFailure(undefined).code, "unknown");
+});
+
+void test("every Matrix failure line of a started client ends with its agent, and its outage is reported", async (t) => {
+    // The SDK pauses 5 to 15 s between sync attempts; its timer stays parked.
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const log = lines(t);
+    homeserver(t, (_method, route) =>
+        route.endsWith("/whoami")
+            ? { body: { user_id: "@bot:test" } }
+            : route.endsWith("/m.direct")
+              ? { status: 404, body: { errcode: "M_NOT_FOUND" } }
+              : route.endsWith("/joined_rooms")
+                ? { body: { joined_rooms: [] } }
+                : { network: "ECONNREFUSED" },
+    );
+    const client = new AgentMatrixClient("https://private.invalid", "private-token");
+    client.agentId = AGENT;
+    t.after(() => client.stop());
+    await client.start();
+    await until(() => log.errors.some((line) => line[1] === "sync_loop"), "the SDK sync loop logged its failure");
+    client.stop();
+    assert.deepEqual(log.errors, [
+        ["Matrix client operation failed", "direct_map", "M_NOT_FOUND", AGENT],
+        ["Matrix client operation failed", "sync", "ECONNREFUSED", AGENT],
+        ["Agent sync failing", AGENT, "ECONNREFUSED", "attempts=1", "duration=0s"],
+        ["Matrix client operation failed", "sync_loop", "unknown", AGENT],
+    ]);
+    // Without an agent (as before) nothing is appended.
+    const plain = new AgentMatrixClient("https://private.invalid", "private-token");
+    await assert.rejects(plain.doRequest("GET", "/_matrix/client/v3/sync"));
+    assert.deepEqual(log.errors.at(-1), ["Matrix client operation failed", "sync", "ECONNREFUSED"]);
+    // Nothing printed carries the token, the homeserver or a Matrix ID.
+    const printed = JSON.stringify([...log.errors, ...log.infos]);
+    for (const secret of ["private-token", "private.invalid", "@bot:test"]) assert.ok(!printed.includes(secret));
+});
+
+void test("an outage is logged at its first failure, at most once a minute, and when a batch is acknowledged", async (t) => {
+    const log = lines(t);
+    let answer: Answer = { network: "ETIMEDOUT" };
+    homeserver(t, () => answer);
+    const client = new TestClient("https://private.invalid", "private-token");
+    client.agentId = AGENT;
+    for (const [at, code] of [
+        [0, "ETIMEDOUT"],
+        [10, "ETIMEDOUT"],
+        [59, "ECONNREFUSED"],
+        [61, "ECONNREFUSED"],
+        [90, "http_502"],
+        [125, "http_502"],
+    ] as const) {
+        client.now = at * 1000;
+        answer = code === "http_502" ? { status: 502, body: "<html></html>" } : { network: code };
+        await assert.rejects(client.poll("cursor"));
+    }
+    const failing = log.errors.filter((line) => line[0] === "Agent sync failing");
+    assert.deepEqual(failing, [
+        ["Agent sync failing", AGENT, "ETIMEDOUT", "attempts=1", "duration=0s"],
+        ["Agent sync failing", AGENT, "ECONNREFUSED", "attempts=4", "duration=61s"],
+        ["Agent sync failing", AGENT, "http_502", "attempts=6", "duration=125s"],
+    ]);
+    // A long-poll that answers does not end the outage: the acknowledged batch does.
+    answer = { body: { next_batch: "after" } };
+    client.now = 130_000;
+    await client.poll("cursor");
+    assert.deepEqual(log.infos, []);
+    await client.run({ next_batch: "after" });
+    assert.deepEqual(log.infos, [["Agent sync resumed", AGENT, "attempts=6", "duration=130s"]]);
+    // The next outage starts its own count.
+    answer = { network: "ECONNRESET" };
+    client.now = 131_000;
+    await assert.rejects(client.poll("cursor"));
+    assert.deepEqual(log.errors.at(-1), ["Agent sync failing", AGENT, "ECONNRESET", "attempts=1", "duration=0s"]);
+});
+
+void test("a sync that stops for a failed admission says so; a requested stop does not", async (t) => {
+    const log = lines(t);
+    for (const decisions of [false, true]) {
+        const client = new TestClient("https://private.invalid", "private-token");
+        client.agentId = AGENT;
+        client.decisionsEnabled = decisions;
+        client.on("room.message", () => {
+            throw new Error("sqlite_failure");
+        });
+        await assert.rejects(
+            client.run(
+                timeline("!dm:test", {
+                    event_id: "$x",
+                    sender: "@owner:test",
+                    type: "m.room.message",
+                    content: { msgtype: "m.text", body: "x" },
+                }),
+            ),
+        );
+        assert.deepEqual(log.errors.at(-1), [
+            "Agent sync stopped",
+            AGENT,
+            decisions ? "matrix_event_admission_failed" : "unknown",
+        ]);
+    }
+    const before = log.errors.length;
+    const stopped = new TestClient("https://private.invalid", "private-token");
+    stopped.agentId = AGENT;
+    stopped.on("room.message", () => stopped.stop());
+    await assert.rejects(
+        stopped.run(
+            timeline("!dm:test", {
+                event_id: "$y",
+                sender: "@owner:test",
+                type: "m.room.message",
+                content: { msgtype: "m.text", body: "y" },
+            }),
+        ),
+        /matrix_sync_interrupted_by_stop/,
+    );
+    assert.equal(log.errors.length, before);
+});
+
+void test("an interrupted turn names its agent", async (t) => {
+    const log = lines(t);
+    const dir = mkdtempSync(path.join(tmpdir(), "sync-resilience-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const store = new AgentStore(path.join(dir, "agents.sqlite"));
+    t.after(() => store.close());
+    const created = store.create("@owner:test", "key", "Agent", "");
+    store.token(created.id, "fixture");
+    store.room(created.id, "!dm:test");
+    const agent = store.get(created.id)!;
+    store.admit(agent, "$pending", "olá");
+    const manager = new AgentManager(
+        { homeserver: "https://invalid.test", serverName: "test", adminToken: "", stateDir: dir, model: "faux-1" },
+        store,
+    );
+    t.after(() => manager.close());
+    const bot = new AgentMatrixClient("https://invalid.test", "fixture");
+    t.mock.method(bot, "getJoinedRoomMembers", () =>
+        Promise.reject(Object.assign(new Error(), { code: "ECONNRESET" })),
+    );
+    await manager.drain(agent, bot);
+    assert.deepEqual(log.errors, [["Agent turn interrupted", agent.id]]);
+});

@@ -10,18 +10,30 @@ import { MatrixClient } from "matrix-bot-sdk";
 import type { SharingSync } from "./roomSharingTypes.ts";
 
 const operation = new AsyncLocalStorage<string>();
+/** The agent whose client does the work: its requests and its sync loop, with the SDK's log lines inside them. */
+const agentScope = new AsyncLocalStorage<string>();
+/** Network failures of the SDK's request library: the homeserver may answer the same request later. */
+const networkCodes = new Set([
+    "ECONNRESET",
+    "ETIMEDOUT",
+    "ECONNREFUSED",
+    "ESOCKETTIMEDOUT",
+    "ENOTFOUND",
+    "EAI_AGAIN",
+    "EHOSTUNREACH",
+    "ENETUNREACH",
+    "EPIPE",
+]);
 const errorCodes = new Set([
     "M_NOT_FOUND",
     "M_FORBIDDEN",
     "M_UNKNOWN_TOKEN",
     "M_LIMIT_EXCEEDED",
     "M_UNRECOGNIZED",
-    "ECONNRESET",
-    "ETIMEDOUT",
-    "ECONNREFUSED",
+    ...networkCodes,
 ]);
 
-/** Emit only local operation labels and recognized SDK error codes. */
+/** Emit only local operation labels, recognized SDK error codes and, last, the agent whose client failed. */
 export function logMatrixError(module: string, message: unknown, detail?: unknown): void {
     const http = module === "MatrixHttpClient";
     const code =
@@ -39,11 +51,85 @@ export function logMatrixError(module: string, message: unknown, detail?: unknow
           : module === "MatrixClientLite" && typeof message === "string" && message.startsWith("Decryption error on ")
             ? "decrypt"
             : "sdk";
+    const agent = agentScope.getStore();
     console.error(
         "Matrix client operation failed",
         label,
         typeof code === "string" && errorCodes.has(code) ? code : "unknown",
+        ...(agent ? [agent] : []),
     );
+}
+
+/** A failed Matrix operation, described without any text from the homeserver. */
+export interface MatrixFailure {
+    /** A Matrix `M_*` code, a network code, `http_<status>`, one of the service's `matrix_*` codes, or `unknown`. */
+    code: string;
+    /** A network failure, a timeout, a 5xx or a 429 of the SDK client: the same request may succeed later. */
+    transient: boolean;
+    /** `M_UNKNOWN_TOKEN`: the homeserver no longer accepts the access token. */
+    tokenRejected: boolean;
+    /** The homeserver marked the rejection as a soft logout. */
+    softLogout: boolean;
+}
+
+/**
+ * Describe an error of the SDK client (a `MatrixError`, a non-2xx response or a network error of its request library)
+ * or of the service. Only SDK errors carry a status or a network code, so a failure of the service's own homeserver
+ * calls (`matrixRequest`, provisioning) is never transient here.
+ */
+export function matrixFailure(error: unknown): MatrixFailure {
+    const { errcode, statusCode, code, message, body } = (error ?? {}) as Record<string, unknown>;
+    const status = typeof statusCode === "number" ? statusCode : undefined;
+    const matrix = typeof errcode === "string" && /^M_[A-Z_]{1,60}$/.test(errcode) ? errcode : undefined;
+    const network = typeof code === "string" && networkCodes.has(code) ? code : undefined;
+    const own = typeof message === "string" && /^matrix_[a-z0-9_]{1,40}$/.test(message) ? message : undefined;
+    return {
+        code: matrix ?? network ?? (status === undefined ? (own ?? "unknown") : `http_${status}`),
+        transient: !!network || (status !== undefined && (status >= 500 || status === 429)),
+        tokenRejected: matrix === "M_UNKNOWN_TOKEN",
+        softLogout:
+            matrix === "M_UNKNOWN_TOKEN" && (body as { soft_logout?: unknown } | undefined)?.soft_logout === true,
+    };
+}
+
+const seconds = (ms: number): number => Math.round(ms / 1000);
+
+/** Log an outage at its first failure, then at most once a minute while it lasts, and once when it ends. */
+class Outage {
+    private readonly name: string;
+    private began: number | undefined;
+    private attempts = 0;
+    private logged = 0;
+
+    public constructor(name: string) {
+        this.name = name;
+    }
+
+    public failed(agent: string, code: string, now: number): void {
+        this.attempts++;
+        if (this.began === undefined) this.began = now;
+        else if (now - this.logged < 60_000) return;
+        this.logged = now;
+        console.error(
+            `Agent ${this.name} failing`,
+            agent,
+            code,
+            `attempts=${this.attempts}`,
+            `duration=${seconds(now - this.began)}s`,
+        );
+    }
+
+    public resumed(agent: string, now: number): void {
+        if (this.began === undefined) return;
+        console.log(
+            `Agent ${this.name} resumed`,
+            agent,
+            `attempts=${this.attempts}`,
+            `duration=${seconds(now - this.began)}s`,
+        );
+        this.began = undefined;
+        this.attempts = 0;
+    }
 }
 
 /** Commit admissions and initial-room boundaries before persisting the SDK sync cursor. */
@@ -59,11 +145,13 @@ export class AgentMatrixClient extends MatrixClient {
             else if (endpoint.includes("/state/m.room.encryption")) label = "room_encryption";
             else if (endpoint.includes("/state/m.room.history_visibility")) label = "history_visibility";
         }
-        return operation.run(label, () => super.doRequest(...args));
+        return this.scoped(() => operation.run(label, () => super.doRequest(...args)));
     }
 
     protected override persistTokenAfterSync = true;
     public decisionsEnabled = false;
+    /** The agent this client serves; its ID names the agent in the client's failure lines and is not a secret. */
+    public agentId?: string;
     public beforeSync?: (batch: SharingSync) => void | Promise<void>;
     public afterSync?: (batch: SharingSync) => void;
     /**
@@ -72,10 +160,26 @@ export class AgentMatrixClient extends MatrixClient {
      */
     public admissionClosed?: () => boolean;
     private stopRequested = false;
+    private readonly syncOutage = new Outage("sync");
+
+    /** The sync loop begins inside `start` and keeps its scope, so the SDK's sync and decryption lines name the agent. */
+    public override start(...args: Parameters<MatrixClient["start"]>): ReturnType<MatrixClient["start"]> {
+        return this.scoped(() => super.start(...args));
+    }
 
     public override stop(): void {
         this.stopRequested = true;
         super.stop();
+    }
+
+    /** Count the failed long-polls of an outage; the SDK retries them after 5 to 15 s. */
+    protected override async doSync(token: string): Promise<unknown> {
+        try {
+            return await super.doSync(token);
+        } catch (error) {
+            if (!this.stopRequested) this.syncOutage.failed(this.who, matrixFailure(error).code, this.clock());
+            throw error;
+        }
     }
 
     protected override async processSync(
@@ -87,6 +191,7 @@ export class AgentMatrixClient extends MatrixClient {
                 void this.beforeSync?.(batch);
                 await super.processSync(batch, emit);
                 this.acknowledge(batch);
+                this.synced();
                 return;
             }
             await this.beforeSync?.(batch);
@@ -103,11 +208,34 @@ export class AgentMatrixClient extends MatrixClient {
             });
             if (failed) throw new Error("matrix_event_admission_failed");
             this.acknowledge(batch);
+            this.synced();
         } catch (error) {
+            // A stop or shutdown that began earlier explains the error; any other one ends this agent's sync.
+            const requested = this.stopRequested || !!this.admissionClosed?.();
             // The SDK advances its in-memory cursor before processing. Stop rather than skip failed admissions.
             this.stop();
+            if (!requested) console.error("Agent sync stopped", this.who, matrixFailure(error).code);
             throw error;
         }
+    }
+
+    /** The batch was acknowledged: an outage ends here, once events flow again, not when `/sync` first answers. */
+    private synced(): void {
+        this.syncOutage.resumed(this.who, this.clock());
+    }
+
+    /** Monotonic milliseconds for the outage lines; tests replace it. */
+    protected clock(): number {
+        return performance.now();
+    }
+
+    private get who(): string {
+        return this.agentId ?? "unknown";
+    }
+
+    /** Run `work` with this client's agent named in the SDK lines it causes, including later async steps. */
+    private scoped<T>(work: () => T): T {
+        return this.agentId ? agentScope.run(this.agentId, work) : work();
     }
 
     /**
