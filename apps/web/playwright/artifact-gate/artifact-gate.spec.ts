@@ -310,8 +310,11 @@ function controlEvidence(
     };
 }
 
-/** What the host page holds after a case, and when it was read, by the page's own clock. */
-async function gateState(page: Page): Promise<{ now: number; gate: GateState } | undefined> {
+/**
+ * What the host page holds after a case, and when it was read, by the page's own clock; no state if a case took
+ * the whole page elsewhere, whose clock is still the browser's.
+ */
+async function gateState(page: Page): Promise<{ now: number; gate?: GateState } | undefined> {
     return page.evaluate(() => ({ now: Date.now(), gate: window.gate })).catch(() => undefined);
 }
 
@@ -421,6 +424,7 @@ test.describe("protected", () => {
 
             const run = await showArtifact(page, attack, rule, "protected");
             const { now, gate } = (await gateState(page))!;
+            if (!gate) throw new Error(`the app's page was taken elsewhere, to ${page.url()}`);
             const log = await baitLog(page, run.since);
             const outcome: ProtectedOutcome = {
                 startAt: run.since,
@@ -543,7 +547,7 @@ test.describe("controls", () => {
                 rule,
                 { phase: "frame", startAt: since, endAt: observedUntil(reading?.now, log.now), actions },
                 log.records,
-                reading?.gate.stray ?? [],
+                reading?.gate?.stray ?? [],
             );
             if (inFrame.fired) {
                 record(EVIDENCE_ANNOTATION, inFrame);
