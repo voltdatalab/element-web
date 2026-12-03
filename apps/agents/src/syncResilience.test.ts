@@ -12,7 +12,13 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
 import MatrixBotSdk, { CryptoClient, RustSdkCryptoStorageProvider, SimpleFsStorageProvider } from "matrix-bot-sdk";
-import { AgentMatrixClient, logMatrixError, matrixFailure } from "./AgentMatrixClient.ts";
+import {
+    AgentMatrixClient,
+    isRequestFailure,
+    logMatrixError,
+    type MatrixFailure,
+    matrixFailure,
+} from "./AgentMatrixClient.ts";
 import type { FirecrackerMachine } from "./FirecrackerMachine.ts";
 import { AgentManager } from "./matrix.ts";
 import { type Agent, AgentStore } from "./store.ts";
@@ -220,39 +226,79 @@ function closeMachine(client: AgentMatrixClient): void {
 const oneTimeKeys = (upload: unknown): string[] =>
     Object.keys((upload as { one_time_keys?: object } | undefined)?.one_time_keys ?? {});
 
-void test("matrixFailure prints only codes and tells which failures may pass", () => {
-    const network = Object.assign(new Error("connect ECONNREFUSED 10.0.0.1:8008"), { code: "ECONNREFUSED" });
-    assert.deepEqual(matrixFailure(network), {
+void test("matrixFailure prints only codes and tells which failures may pass", async (t) => {
+    lines(t);
+    // Failures of an agent client's requests, as the SDK throws them: a MatrixError for a body with an errcode, the
+    // response itself for another non-2xx, or the error of its request library.
+    let answer: Answer | "invalid" = "hold";
+    homeserver(t, () => {
+        // The request library fails without a code on a bad URL.
+        if (answer === "invalid") throw new Error("Invalid URI");
+        return answer;
+    });
+    const client = new AgentMatrixClient("https://private.invalid", "private-token");
+    const failed = (served: Answer | "invalid"): Promise<unknown> => {
+        answer = served;
+        return client.doRequest("GET", "/_matrix/client/v3/joined_rooms").catch((e: unknown) => e);
+    };
+    const failure = async (served: Answer): Promise<MatrixFailure> => matrixFailure(await failed(served));
+    // May pass: a network or TLS failure of any code, a status without a Matrix error (a proxy or a barrier in front
+    // of the homeserver), a 5xx or a 429.
+    assert.deepEqual(await failure({ network: "ECONNREFUSED" }), {
         code: "ECONNREFUSED",
         transient: true,
         tokenRejected: false,
         softLogout: false,
     });
-    // A non-2xx answer without a Matrix error body is thrown as the response itself.
-    assert.deepEqual(matrixFailure({ statusCode: 502, body: "<html>secret</html>" }), {
-        code: "http_502",
-        transient: true,
-        tokenRejected: false,
-        softLogout: false,
-    });
-    assert.equal(matrixFailure({ statusCode: 429, errcode: "M_LIMIT_EXCEEDED" }).transient, true);
+    for (const [served, code] of [
+        [{ network: "ECONNABORTED" }, "ECONNABORTED"],
+        [{ network: "CERT_HAS_EXPIRED" }, "CERT_HAS_EXPIRED"],
+        [{ network: "ERR_SOMETHING_ELSE" }, "unknown"],
+        [{ status: 502, body: "<html>secret</html>" }, "http_502"],
+        [{ status: 403, body: "<html>secret</html>" }, "http_403"],
+        [{ status: 404, body: "" }, "http_404"],
+        [{ status: 401, body: { message: "private" } }, "http_401"],
+        [{ status: 500, body: { errcode: "M_UNKNOWN", error: "private" } }, "M_UNKNOWN"],
+        [{ status: 429, body: { errcode: "M_LIMIT_EXCEEDED", error: "private" } }, "M_LIMIT_EXCEEDED"],
+    ] as const) {
+        const { code: printed, transient } = await failure(served);
+        assert.deepEqual([printed, transient], [code, true], code);
+    }
+    // Does not pass: a Matrix error the homeserver answered with in a 4xx, or the request library failing without a
+    // code.
     assert.deepEqual(
-        matrixFailure({ statusCode: 401, errcode: "M_UNKNOWN_TOKEN", body: { soft_logout: true, error: "x" } }),
+        await failure({ status: 401, body: { errcode: "M_UNKNOWN_TOKEN", error: "private", soft_logout: true } }),
         { code: "M_UNKNOWN_TOKEN", transient: false, tokenRejected: true, softLogout: true },
     );
-    assert.equal(matrixFailure({ statusCode: 403, errcode: "M_FORBIDDEN" }).transient, false);
-    // Server text that does not look like a Matrix code is never printed.
-    assert.equal(matrixFailure({ statusCode: 400, errcode: "private text" }).code, "http_400");
-    // The service's own homeserver calls carry no status or network code: never transient.
-    assert.deepEqual(matrixFailure(new Error("matrix_502")), {
-        code: "matrix_502",
+    for (const [served, code] of [
+        [{ status: 403, body: { errcode: "M_FORBIDDEN", error: "private" } }, "M_FORBIDDEN"],
+        [{ status: 404, body: { errcode: "M_UNRECOGNIZED", error: "private" } }, "M_UNRECOGNIZED"],
+        // Server text that does not look like a Matrix code is never printed.
+        [{ status: 400, body: { errcode: "private text", error: "private" } }, "http_400"],
+    ] as const) {
+        const { code: printed, transient } = await failure(served);
+        assert.deepEqual([printed, transient], [code, false], code);
+    }
+    const invalid = await failed("invalid");
+    assert.ok(isRequestFailure(invalid));
+    assert.deepEqual(matrixFailure(invalid), {
+        code: "unknown",
         transient: false,
         tokenRejected: false,
         softLogout: false,
     });
-    assert.equal(matrixFailure(new TypeError("fetch failed", { cause: { code: "ECONNREFUSED" } })).transient, false);
-    assert.equal(matrixFailure(new Error("private local failure")).code, "unknown");
-    assert.equal(matrixFailure(undefined).code, "unknown");
+    // Never passes, whatever its code or status: an error that did not come from a request of an agent client, such
+    // as the service's own homeserver calls (provisioning), the microVM's socket or a local error.
+    for (const [error, code] of [
+        [new Error("matrix_502"), "matrix_502"],
+        [new TypeError("fetch failed", { cause: { code: "ECONNREFUSED" } }), "unknown"],
+        [Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }), "ECONNREFUSED"],
+        [{ statusCode: 502, body: "<html>secret</html>" }, "http_502"],
+        [Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" }), "unknown"],
+        [new Error("private local failure"), "unknown"],
+        [undefined, "unknown"],
+    ] as const)
+        assert.deepEqual(matrixFailure(error), { code, transient: false, tokenRejected: false, softLogout: false });
 });
 
 void test("every Matrix failure line of a started client ends with its agent, and its outage is reported", async (t) => {
@@ -803,6 +849,32 @@ void test("recovery that cannot reach the homeserver tries again after 5, 10, 20
     await until(() => server.since.length === 1, "the long-poll is in flight");
 });
 
+void test("recovery also tries again on a status from a proxy in front of the homeserver and on any network or TLS failure", async (t) => {
+    const log = lines(t);
+    const { manager, store, agent } = recovery(t);
+    // One failure per attempt where the homeserver itself never answers with a Matrix error.
+    const failures: Answer[] = [
+        { status: 403, body: "<html>barrier</html>" },
+        { status: 404, body: "" },
+        { network: "ECONNABORTED" },
+        { network: "CERT_HAS_EXPIRED" },
+        { network: "ERR_SOMETHING_ELSE" },
+    ];
+    botHomeserver(t, {
+        sync: () => "hold",
+        special: (_method, route) =>
+            route.endsWith("/joined_rooms") ? failures[manager.clients.length - 1] : undefined,
+    });
+    await manager.recover(agent);
+    assert.equal(store.get(agent.id)!.status, "ready");
+    assert.equal(manager.clients.length, 6);
+    assert.deepEqual(manager.pauses, [5_000, 10_000, 20_000, 40_000, 60_000]);
+    assert.deepEqual(
+        startLines(log.errors).map((line) => line[2]),
+        ["http_403", "http_404", "ECONNABORTED", "CERT_HAS_EXPIRED", "unknown"],
+    );
+});
+
 void test("a failed start closes its crypto machine, and the next attempt opens the same crypto store", async (t) => {
     const log = lines(t);
     const { manager, agent } = recovery(t);
@@ -825,7 +897,7 @@ void test("a failed start closes its crypto machine, and the next attempt opens 
     assert.ok(Array.isArray(await machine(manager.clients[1]).outgoingRequests()));
 });
 
-void test("recovery fails at once, as before, on a rejected token, a refusal, provisioning or a microVM failure", async (t) => {
+void test("recovery fails at once, as before, on a Matrix error of the homeserver, provisioning, a microVM failure or a local error", async (t) => {
     const log = lines(t);
     let answer: Answer | undefined;
     botHomeserver(t, {
@@ -835,6 +907,7 @@ void test("recovery fails at once, as before, on a rejected token, a refusal, pr
     for (const [served, code] of [
         [{ status: 401, body: { errcode: "M_UNKNOWN_TOKEN", error: "private", soft_logout: true } }, "M_UNKNOWN_TOKEN"],
         [{ status: 403, body: { errcode: "M_FORBIDDEN", error: "private" } }, "M_FORBIDDEN"],
+        [{ status: 404, body: { errcode: "M_UNRECOGNIZED", error: "private" } }, "M_UNRECOGNIZED"],
     ] as const) {
         answer = served;
         const { manager, store, agent } = recovery(t);
@@ -876,6 +949,18 @@ void test("recovery fails at once, as before, on a rejected token, a refusal, pr
         assert.equal(store.get(agent.id)!.status, "failed");
         assert.deepEqual(manager.pauses, []);
         assert.equal(startLines(log.errors).length, before);
+    }
+    // A local failure of the crypto store, with a code of its own.
+    {
+        answer = undefined;
+        t.mock.method(CryptoClient.prototype, "prepare", async () => {
+            throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+        });
+        const { manager, store, agent } = recovery(t);
+        await assert.rejects(manager.recover(agent), /database is locked/);
+        assert.equal(store.get(agent.id)!.status, "failed");
+        assert.deepEqual(manager.pauses, []);
+        assert.deepEqual(startLines(log.errors).at(-1), ["Agent start failed", agent.id, "unknown", "attempts=1"]);
     }
 });
 

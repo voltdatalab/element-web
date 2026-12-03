@@ -18,7 +18,7 @@ const requestFailures = new WeakSet<object>();
 /** True for an error of a homeserver request made by an agent client, not for a local error with a similar code. */
 export const isRequestFailure = (error: unknown): boolean =>
     typeof error === "object" && error !== null && requestFailures.has(error);
-/** Network failures of the SDK's request library: the homeserver may answer the same request later. */
+/** Network and TLS failures of the SDK's request library that the lines name; others are printed as `unknown`. */
 const networkCodes = new Set([
     "ECONNRESET",
     "ETIMEDOUT",
@@ -29,6 +29,14 @@ const networkCodes = new Set([
     "EHOSTUNREACH",
     "ENETUNREACH",
     "EPIPE",
+    "ECONNABORTED",
+    "EPROTO",
+    "CERT_HAS_EXPIRED",
+    "ERR_TLS_CERT_ALTNAME_INVALID",
+    "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+    "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+    "SELF_SIGNED_CERT_IN_CHAIN",
+    "DEPTH_ZERO_SELF_SIGNED_CERT",
 ]);
 const errorCodes = new Set([
     "M_NOT_FOUND",
@@ -70,7 +78,11 @@ export function logMatrixError(module: string, message: unknown, detail?: unknow
 export interface MatrixFailure {
     /** A Matrix `M_*` code, a network code, `http_<status>`, one of the service's `matrix_*` codes, or `unknown`. */
     code: string;
-    /** A network failure, a timeout, a 5xx or a 429 of the SDK client: the same request may succeed later. */
+    /**
+     * A failed request of an agent client that may succeed later: a network or TLS failure of any code, a timeout, an
+     * HTTP status without a Matrix error (from a proxy or a barrier in front of the homeserver), a 5xx or a 429. Not a
+     * Matrix error the homeserver answered with in a 4xx (`M_FORBIDDEN`, `M_UNKNOWN_TOKEN` and the like).
+     */
     transient: boolean;
     /** `M_UNKNOWN_TOKEN`: the homeserver no longer accepts the access token. */
     tokenRejected: boolean;
@@ -79,9 +91,10 @@ export interface MatrixFailure {
 }
 
 /**
- * Describe an error of the SDK client (a `MatrixError`, a non-2xx response or a network error of its request library)
- * or of the service. Only SDK errors carry a status or a network code, so a failure of the service's own homeserver
- * calls (`matrixRequest`, provisioning) is never transient here.
+ * Describe an error of the SDK client (a `MatrixError` for any body with an `errcode`, the response itself for another
+ * non-2xx, or an error of its request library) or of the service. Only a failed request of an agent client can be
+ * transient, so a failure of the service's own homeserver calls (`matrixRequest`, provisioning), of the microVM or a
+ * local error never is, whatever its code.
  */
 export function matrixFailure(error: unknown): MatrixFailure {
     const { errcode, statusCode, code, message, body } = (error ?? {}) as Record<string, unknown>;
@@ -89,9 +102,11 @@ export function matrixFailure(error: unknown): MatrixFailure {
     const matrix = typeof errcode === "string" && /^M_[A-Z_]{1,60}$/.test(errcode) ? errcode : undefined;
     const network = typeof code === "string" && networkCodes.has(code) ? code : undefined;
     const own = typeof message === "string" && /^matrix_[a-z0-9_]{1,40}$/.test(message) ? message : undefined;
+    // Without a status, the request library failed (with a code for the network or TLS, none for a bad URL).
+    const refused = typeof errcode === "string" && status !== undefined && status < 500 && status !== 429;
     return {
         code: matrix ?? network ?? (status === undefined ? (own ?? "unknown") : `http_${status}`),
-        transient: !!network || (status !== undefined && (status >= 500 || status === 429)),
+        transient: isRequestFailure(error) && (status === undefined ? typeof code === "string" : !refused),
         tokenRejected: matrix === "M_UNKNOWN_TOKEN",
         softLogout:
             matrix === "M_UNKNOWN_TOKEN" && (body as { soft_logout?: unknown } | undefined)?.soft_logout === true,

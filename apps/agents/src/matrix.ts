@@ -23,7 +23,7 @@ import {
     PiConversation,
     recordedConversationFile,
 } from "./pi.ts";
-import { AgentMatrixClient, isRequestFailure, matrixFailure } from "./AgentMatrixClient.ts";
+import { AgentMatrixClient, matrixFailure } from "./AgentMatrixClient.ts";
 import { homeserverRequest, keepCrossSigning, retryPause } from "./crossSigning.ts";
 import { tierModel, type ModelTiers } from "./modelTiers.ts";
 import { RoomSharing } from "./RoomSharing.ts";
@@ -152,12 +152,13 @@ export class AgentManager {
     }
 
     /**
-     * Recover the agent, and try again while a request of its Matrix client cannot reach the homeserver, times out or
-     * gets a 5xx or 429 (Synapse restarting or being migrated): after 5, 10, 20 and 40 s and then every minute, until
-     * the agent starts or shutdown begins. Any other failure (`M_FORBIDDEN`, `M_UNKNOWN_TOKEN`, provisioning, the
-     * microVM, a local error) fails the agent at once, as before. Each attempt reads the agent again, so a token or
-     * room saved by an earlier one is kept. Creation (`ensure`) does not wait: its caller gets the failure, and the next
-     * recovery starts the agent.
+     * Recover the agent, and try again while a request of its Matrix client fails without a Matrix error from the
+     * homeserver (unreachable, a timeout, TLS, or a status from a proxy or barrier in front of it) or gets a 5xx or 429
+     * (Synapse restarting or being migrated): after 5, 10, 20 and 40 s and then every minute, until the agent starts or
+     * shutdown begins. A Matrix error the homeserver answered with in a 4xx (`M_FORBIDDEN`, `M_UNKNOWN_TOKEN` and the
+     * like), provisioning, the microVM or a local error fails the agent at once, as before. Each attempt reads the agent
+     * again, so a token or room saved by an earlier one is kept. Creation (`ensure`) does not wait: its caller gets the
+     * failure, and the next recovery starts the agent.
      */
     private async startUntilReady(agent: Agent, recoveryOnly: boolean): Promise<MatrixClient> {
         const began = performance.now();
@@ -174,7 +175,7 @@ export class AgentManager {
                 return bot;
             } catch (error) {
                 const { code, transient } = matrixFailure(error);
-                const retry = transient && isRequestFailure(error) && !this.closing;
+                const retry = transient && !this.closing;
                 const pause = Math.min(5_000 * 2 ** (attempt - 1), 60_000);
                 console.error(
                     "Agent start failed",
