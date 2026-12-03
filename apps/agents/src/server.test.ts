@@ -180,6 +180,8 @@ async function openIdHomeserver(now: () => number) {
     const issued = new Map<string, { userId: string; expiresAt: number }>();
     const seen: string[] = [];
     let missing = false;
+    let delayMs = 0;
+    let bloated = false;
     const server = createServer((request, response) => {
         seen.push(request.url!);
         const url = new URL(request.url!, "http://homeserver.test");
@@ -187,12 +189,16 @@ async function openIdHomeserver(now: () => number) {
             response.writeHead(status, { "Content-Type": "application/json" });
             response.end(JSON.stringify(body));
         };
-        if (missing || url.pathname !== "/_matrix/federation/v1/openid/userinfo")
-            return answer(404, { errcode: "M_UNRECOGNIZED", error: "Unrecognized request" });
-        const token = issued.get(url.searchParams.get("access_token") ?? "");
-        if (!token || token.expiresAt <= now())
-            return answer(401, { errcode: "M_UNKNOWN_TOKEN", error: "Access Token unknown or expired" });
-        answer(200, { sub: token.userId });
+        const reply = (): void => {
+            if (missing || url.pathname !== "/_matrix/federation/v1/openid/userinfo")
+                return answer(404, { errcode: "M_UNRECOGNIZED", error: "Unrecognized request" });
+            const token = issued.get(url.searchParams.get("access_token") ?? "");
+            if (!token || token.expiresAt <= now())
+                return answer(401, { errcode: "M_UNKNOWN_TOKEN", error: "Access Token unknown or expired" });
+            answer(200, bloated ? { sub: token.userId, padding: "x".repeat(70_000) } : { sub: token.userId });
+        };
+        if (delayMs) setTimeout(reply, delayMs);
+        else reply();
     });
     server.listen(0, "127.0.0.1");
     await once(server, "listening");
@@ -208,6 +214,14 @@ async function openIdHomeserver(now: () => number) {
         /** Answer 404 to everything, like a listener without the `federation` or `openid` resource. */
         removeEndpoint(): void {
             missing = true;
+        },
+        /** Hold each answer for `ms`, so that requests overlap. */
+        delay(ms: number): void {
+            delayMs = ms;
+        },
+        /** Answer valid tokens with a body of about 70 KB. */
+        bloat(): void {
+            bloated = true;
         },
         close: () => new Promise<void>((done) => server.close(() => done())),
     };
@@ -568,6 +582,127 @@ void test("failed verifications have no shared limit, so nobody can lock an allo
         assert.equal((await f.exchange()).status, 200);
         assert.equal((await create(f, `MatrixOpenID ${f.mint("@owner:test")}`)).status, 200);
         assert.equal(f.store.all().length, 1);
+    } finally {
+        await f.close();
+    }
+});
+
+void test("a service session sent as an OpenID token is refused without asking the homeserver", async () => {
+    const f = await openIdFixture();
+    try {
+        const { session } = await f.exchange();
+        const asked = f.hs.seen.length;
+        assert.equal((await create(f, `MatrixOpenID ${session}`)).status, 401);
+        assert.equal((await call(f.socketPath, "POST", "/clawdia/session", `MatrixOpenID ${session}`)).status, 401);
+        assert.equal(f.hs.seen.length, asked, "a session never reaches the homeserver");
+        assert.equal(f.store.all().length, 0);
+    } finally {
+        await f.close();
+    }
+});
+
+void test("of requests racing with one OpenID token, the losers use none of the person's limits", async () => {
+    const f = await openIdFixture();
+    try {
+        f.hs.delay(100);
+        const raced = f.mint("@owner:test");
+        const creations = await Promise.all(Array.from({ length: 8 }, () => create(f, `MatrixOpenID ${raced}`)));
+        assert.deepEqual(creations.map((answer) => answer.status).sort(), [200, 401, 401, 401, 401, 401, 401, 401]);
+        assert.equal(f.store.all().length, 1);
+        const exchanged = f.mint("@owner:test");
+        const exchanges = await Promise.all(
+            Array.from({ length: 12 }, () =>
+                call(f.socketPath, "POST", "/clawdia/session", `MatrixOpenID ${exchanged}`),
+            ),
+        );
+        assert.deepEqual(exchanges.map((answer) => answer.status).sort(), [200, ...Array<number>(11).fill(401)]);
+        f.hs.delay(0);
+        // Only the winners took from the limits: four creations and nine exchanges remain.
+        for (let i = 0; i < 4; i++)
+            assert.equal((await create(f, `MatrixOpenID ${f.mint("@owner:test")}`)).status, 200, `creation ${i}`);
+        for (let i = 0; i < 9; i++) assert.equal((await f.exchange()).status, 200, `exchange ${i}`);
+        assert.equal((await f.exchange()).status, 429);
+    } finally {
+        await f.close();
+    }
+});
+
+void test("only creations that insert an agent use the creation limit; the token stays single-use", async () => {
+    const f = await openIdFixture();
+    try {
+        const openId = () => `MatrixOpenID ${f.mint("@owner:test")}`;
+        const key = randomUUID();
+        for (let i = 0; i < 6; i++) assert.equal((await create(f, openId(), key)).status, 200, `repeat ${i}`);
+        assert.equal(f.store.all().length, 1);
+        for (let i = 0; i < 6; i++)
+            assert.equal(
+                (await call(f.socketPath, "POST", "/clawdia/agents", openId(), { name: " " })).status,
+                400,
+                `invalid ${i}`,
+            );
+        assert.equal((await create(f, openId(), key, "Outro nome")).status, 409, "a conflict creates nothing");
+        // A token that created nothing is spent all the same.
+        const used = f.mint("@owner:test");
+        assert.equal((await call(f.socketPath, "POST", "/clawdia/agents", `MatrixOpenID ${used}`, {})).status, 400);
+        assert.equal((await create(f, `MatrixOpenID ${used}`)).status, 401);
+        // Creations are still limited: one was used above, four remain.
+        for (let i = 0; i < 4; i++) assert.equal((await create(f, openId())).status, 200, `creation ${i}`);
+        const kept = f.mint("@owner:test");
+        const limited = await create(f, `MatrixOpenID ${kept}`);
+        assert.equal(limited.status, 429);
+        assert.equal(limited.headers["retry-after"], "600");
+        f.advance(600_000);
+        assert.equal(
+            (await create(f, `MatrixOpenID ${kept}`)).status,
+            200,
+            "a limited request does not spend its token",
+        );
+        assert.equal(f.store.all().length, 6);
+    } finally {
+        await f.close();
+    }
+});
+
+void test("a session can always be ended, even with the person's read limit spent", async () => {
+    const f = await openIdFixture();
+    try {
+        const { session } = await f.exchange();
+        const read = () => call(f.socketPath, "GET", "/clawdia/session", `Bearer ${session}`);
+        for (let i = 0; i < 60; i++) assert.equal((await read()).status, 200);
+        assert.equal((await read()).status, 429);
+        const ended = await call(f.socketPath, "DELETE", "/clawdia/session", `Bearer ${session}`);
+        assert.equal(ended.status, 204);
+        f.advance(1_000);
+        assert.equal((await read()).status, 401, "the session ended");
+    } finally {
+        await f.close();
+    }
+});
+
+void test("an oversized userinfo answer is unavailability, logged as a code", async () => {
+    const f = await openIdFixture();
+    try {
+        f.hs.bloat();
+        const answer = await create(f, `MatrixOpenID ${f.mint("@owner:test")}`);
+        assert.equal(answer.status, 503);
+        assert.deepEqual(JSON.parse(answer.text), { error: "identity_unavailable" });
+        assert.deepEqual(f.logs, ["Agent API identity check failed openid_answer_too_large"]);
+        assert.equal(f.store.all().length, 0);
+    } finally {
+        await f.close();
+    }
+});
+
+void test("the session-token line counts authenticated attempts, including those that create nothing", async () => {
+    const f = await openIdFixture();
+    try {
+        assert.equal(
+            (await call(f.socketPath, "POST", "/clawdia/agents", "Bearer legacy-session-of-owner", {})).status,
+            400,
+        );
+        assert.equal((await create(f, "Bearer legacy-session-of-owner")).status, 200);
+        assert.equal((await create(f, "Bearer unknown")).status, 401);
+        assert.deepEqual(f.logs, Array<string>(2).fill("Agent API creation authenticated by a Matrix session token"));
     } finally {
         await f.close();
     }

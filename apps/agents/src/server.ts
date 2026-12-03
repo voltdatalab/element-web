@@ -104,17 +104,21 @@ export function createAgentHttpServer(
         );
 
     /**
-     * The allowed person an OpenID token names, spending the token. In order: its shape and the spent record (no
-     * homeserver call), the homeserver, the person (this server, then the allowlist), the person's own limit for
-     * `kind`, and the spend, which a racing request with the same token loses. Failures have no limit of their own: a
-     * shared one would let anyone lock the owners out (see {@link RequestLimits}).
+     * The allowed person an OpenID token names, spending the token and taking one request from the person's limit for
+     * `kind`. In order: its shape, a session of this service and the spent record (no homeserver call), the homeserver,
+     * the person (this server, then the allowlist), the spent record again, the limit and the spend. From the second
+     * look at the spent record to the spend nothing is awaited, so of requests racing with one token exactly one wins
+     * and the others take nothing from the limit. A request refused by the limit does not spend its token. Failures
+     * have no limit of their own: a shared one would let anyone lock the owners out (see {@link RequestLimits}).
      */
     const openIdPerson = async (
         token: string,
         kind: "create" | "exchange",
         limit: Limit,
     ): Promise<string | Refusal> => {
-        if (!isOpenIdToken(token) || spent.has(token)) return { status: 401, error: "unauthorized" };
+        // A session of this service is never sent to the homeserver, whatever scheme it comes under.
+        if (!isOpenIdToken(token) || ServiceSessions.looksLike(token) || spent.has(token))
+            return { status: 401, error: "unauthorized" };
         let userId: string | null;
         try {
             // The homeserver is installation configuration, never supplied by the caller.
@@ -126,9 +130,13 @@ export function createAgentHttpServer(
         }
         if (userId === null) return { status: 401, error: "unauthorized" };
         if (!isLocalUser(userId, serverName) || !allowed.has(userId)) return { status: 403, error: "forbidden" };
-        const personal = limits.take(`${kind}:${userId}`, limit);
-        if (personal) return { status: 429, error: "rate_limited", retryAfter: personal };
+        // Another request with this token may have won while this one waited for the homeserver.
+        if (spent.has(token)) return { status: 401, error: "unauthorized" };
+        const bucket = `${kind}:${userId}`;
+        const wait = limits.take(bucket, limit);
+        if (wait) return { status: 429, error: "rate_limited", retryAfter: wait };
         const outcome = spent.spend(token);
+        if (outcome !== "spent") limits.refund(bucket, limit);
         if (outcome === "reused") return { status: 401, error: "unauthorized" };
         if (outcome === "full") return { status: 429, error: "rate_limited", retryAfter: 60 };
         return userId;
@@ -175,13 +183,14 @@ export function createAgentHttpServer(
         const token = authorization?.startsWith("Bearer ") ? authorization.slice(7) : "";
         const current = sessions.resolve(token);
         if (!current) return send(response, 401, { error: "unauthorized" });
-        const wait = limits.take(`read:${current.userId}`, READS);
-        if (wait) return refuse(response, { status: 429, error: "rate_limited", retryAfter: wait });
+        // Ending a session is never limited: it can happen once per session, and only makes things safer.
         if (request.method === "DELETE") {
             sessions.revoke(token);
             response.writeHead(204, { "Cache-Control": "no-store" });
             return void response.end();
         }
+        const wait = limits.take(`read:${current.userId}`, READS);
+        if (wait) return refuse(response, { status: 429, error: "rate_limited", retryAfter: wait });
         return send(response, 200, {
             userId: current.userId,
             expiresIn: Math.floor((current.expiresAt - now()) / 1000),
@@ -193,11 +202,17 @@ export function createAgentHttpServer(
         if (request.url === "/clawdia/session" && options.openid) return session(request, response);
         if (request.url !== "/clawdia/agents" || request.method !== "POST")
             return send(response, 404, { error: "not_found" });
-        const owner = await creator(request.headers.authorization);
+        const authorization = request.headers.authorization;
+        const owner = await creator(authorization);
         if (typeof owner !== "string") return refuse(response, owner);
+        // A creation by OpenID took one request from the owner's creation limit. Only a request that inserts a new
+        // agent keeps it: an invalid body, a conflict or a repetition of an earlier request (same key) gives it back.
+        let unused = Boolean(options.openid && authorization?.startsWith(OPENID_SCHEME));
         try {
             const creation = await readCreation(request);
+            const repeated = store.byRequest(owner, creation.key) !== undefined;
             const agent = store.create(owner, creation.key, creation.name, creation.description);
+            if (!repeated) unused = false;
             await manager.ensure(agent);
             const ready = store.get(agent.id)!;
             return send(response, 200, {
@@ -216,6 +231,8 @@ export function createAgentHttpServer(
             const status =
                 code === "request_conflict" ? 409 : ["invalid_request", "body_too_large"].includes(code) ? 400 : 503;
             return send(response, status, { error: status === 503 ? "provisioning_failed" : code });
+        } finally {
+            if (unused) limits.refund(`create:${owner}`, CREATIONS);
         }
     });
 }

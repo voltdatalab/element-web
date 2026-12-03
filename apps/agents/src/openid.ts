@@ -23,6 +23,9 @@ export const OPENID_LIFETIME_MS = 65 * 60_000;
 /** OpenID tokens accepted for verification: printable, URL-safe and bounded (Synapse issues 24 letters). */
 const OPENID_TOKEN = /^[A-Za-z0-9._~+/=-]{1,512}$/;
 
+/** The largest userinfo answer read. Synapse answers `{"sub": …}` in well under 1 KiB. */
+export const MAX_USERINFO_BYTES = 64 * 1024;
+
 /** The homeserver could not answer who generated a token. The code never carries the token, the URL or a user. */
 export class OpenIdUnavailable extends Error {
     public readonly code: string;
@@ -48,7 +51,7 @@ export function isOpenIdToken(token: string): boolean {
  *
  * Returns the user ID, or `null` when the homeserver answers 401 `M_UNKNOWN_TOKEN` (a token it does not know or that
  * expired). Anything else throws {@link OpenIdUnavailable}: an unreachable homeserver, a listener without the endpoint
- * (404) or an answer without `sub`.
+ * (404), an answer without `sub` or one larger than {@link MAX_USERINFO_BYTES}.
  */
 export async function openIdUser(homeserver: string, token: string): Promise<string | null> {
     let response: Response;
@@ -60,11 +63,46 @@ export async function openIdUser(homeserver: string, token: string): Promise<str
     } catch {
         throw new OpenIdUnavailable("openid_unreachable");
     }
-    const body = (await response.json().catch(() => undefined)) as { sub?: unknown; errcode?: unknown } | undefined;
+    const body = (await boundedJson(response)) as { sub?: unknown; errcode?: unknown } | undefined;
     if (response.status === 401 && body?.errcode === "M_UNKNOWN_TOKEN") return null;
     if (response.status !== 200) throw new OpenIdUnavailable(`openid_${response.status}`);
     if (typeof body?.sub !== "string") throw new OpenIdUnavailable("openid_invalid_answer");
     return body.sub;
+}
+
+/**
+ * The JSON body of a userinfo answer, read up to {@link MAX_USERINFO_BYTES} and never kept beyond that: a larger
+ * answer, declared or streamed, is cancelled and throws {@link OpenIdUnavailable}. A body that is not JSON, or whose
+ * read fails (the deadline of the request covers it), is `undefined`.
+ */
+async function boundedJson(response: Response): Promise<unknown> {
+    const tooLarge = new OpenIdUnavailable("openid_answer_too_large");
+    if (Number(response.headers.get("content-length")) > MAX_USERINFO_BYTES) {
+        await response.body?.cancel().catch(() => undefined);
+        throw tooLarge;
+    }
+    if (!response.body) return undefined;
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    try {
+        for (let part = await reader.read(); !part.done; part = await reader.read()) {
+            size += part.value.byteLength;
+            if (size > MAX_USERINFO_BYTES) break;
+            chunks.push(part.value);
+        }
+    } catch {
+        return undefined;
+    }
+    if (size > MAX_USERINFO_BYTES) {
+        await reader.cancel().catch(() => undefined);
+        throw tooLarge;
+    }
+    try {
+        return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    } catch {
+        return undefined;
+    }
 }
 
 /**

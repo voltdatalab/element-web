@@ -61,7 +61,11 @@ void test("a bucket allows its capacity, then answers how long to wait, and refi
     now += 6_000;
     assert.equal(limits.take("person", limit), 0);
     assert.equal(limits.take("person", limit), 10);
+    // A request that did not use what it took gives it back, up to the capacity.
+    limits.refund("person", limit);
+    assert.equal(limits.take("person", limit), 0);
     now += 1_000_000;
+    limits.refund("person", limit);
     assert.deepEqual(
         [1, 2, 3, 4].map(() => limits.take("person", limit)),
         [0, 0, 0, 10],

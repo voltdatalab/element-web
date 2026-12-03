@@ -61,6 +61,11 @@ export class RequestLimits {
         this.buckets.set(key, { tokens, at: this.now() });
         return Math.max(1, Math.ceil(((1 - tokens) * limit.refillMs) / 1000));
     }
+
+    /** Give back one request taken from `key` that did not use it (it created nothing), up to the capacity. */
+    public refund(key: string, limit: Limit): void {
+        this.buckets.set(key, { tokens: Math.min(limit.capacity, this.level(key, limit) + 1), at: this.now() });
+    }
 }
 
 /** What a session token stands for. */

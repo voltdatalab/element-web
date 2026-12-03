@@ -279,6 +279,13 @@ export class AgentStore {
         return this.database.prepare("SELECT * FROM agents WHERE id = ?").get(id) as unknown as Agent | undefined;
     }
 
+    /** The agent `owner` already requested with `key`, the idempotency record {@link create} answers from. Read only. */
+    public byRequest(owner: string, key: string): Agent | undefined {
+        return this.database
+            .prepare("SELECT * FROM agents WHERE owner = ? AND request_key = ?")
+            .get(owner, key) as unknown as Agent | undefined;
+    }
+
     public all(): Agent[] {
         return this.database.prepare("SELECT * FROM agents").all() as unknown as Agent[];
     }

@@ -101,6 +101,43 @@ void test("any other answer is unavailability, with a code that carries neither 
     }
 });
 
+void test("an answer over 64 KiB is unavailability, and the read stops at that size", async () => {
+    const cap = 64 * 1024;
+    const padded = (size: number): string => JSON.stringify({ sub: "@owner:test", padding: "x".repeat(size) });
+    const fits = await homeserver(() => ({ status: 200, raw: padded(cap - 100) }));
+    try {
+        assert.equal(await openIdUser(fits.url, "secretTokenValue"), "@owner:test");
+    } finally {
+        await fits.close();
+    }
+    const declared = await homeserver(() => ({ status: 200, raw: padded(cap) }));
+    try {
+        await assert.rejects(openIdUser(declared.url, "secretTokenValue"), { code: "openid_answer_too_large" });
+    } finally {
+        await declared.close();
+    }
+    // Streamed without a length and never finished: refused at the size, long before the 10 s deadline.
+    const endless = createServer((_request, response) => {
+        response.writeHead(200, { "Content-Type": "application/json" });
+        response.write('{"sub":"@owner:test","padding":"');
+        const timer = setInterval(() => response.write("x".repeat(16 * 1024)), 5);
+        response.once("close", () => clearInterval(timer));
+    });
+    endless.listen(0, "127.0.0.1");
+    await once(endless, "listening");
+    try {
+        const started = Date.now();
+        await assert.rejects(
+            openIdUser(`http://127.0.0.1:${(endless.address() as AddressInfo).port}`, "secretTokenValue"),
+            { code: "openid_answer_too_large" },
+        );
+        assert.ok(Date.now() - started < 5_000, "the read stopped at the size");
+    } finally {
+        endless.closeAllConnections();
+        await new Promise<void>((done) => endless.close(() => done()));
+    }
+});
+
 void test("a redirect is refused, so the token never reaches another origin", async () => {
     const elsewhere = await homeserver(() => ({ status: 200, body: { sub: "@owner:test" } }));
     const hs = await homeserver(() => ({
