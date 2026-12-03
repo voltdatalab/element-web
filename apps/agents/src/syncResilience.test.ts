@@ -77,7 +77,9 @@ function lines(t: TestContext): { errors: unknown[][]; infos: unknown[][] } {
 
 /** Give pending callbacks a chance to run without relying on (possibly mocked) timers. */
 async function until(condition: () => boolean, what: string): Promise<void> {
-    for (let n = 0; n < 2000 && !condition(); n++) await new Promise((resolve) => setImmediate(resolve));
+    // Real time, not a count of turns: the crypto machine works on its own threads, slower when the suite is busy.
+    const deadline = performance.now() + 10_000;
+    while (!condition() && performance.now() < deadline) await new Promise((resolve) => setImmediate(resolve));
     assert.ok(condition(), what);
 }
 
@@ -816,30 +818,45 @@ void test("a rejected token is said once per streak, and each /sync after it wai
     for (const secret of ["private-token", "private.invalid", '"private"']) assert.ok(!printed.includes(secret));
 });
 
-void test("stop() ends the wait after a rejected token at once, and the sync loop ends", async (t) => {
-    const log = lines(t);
-    const calls = homeserver(t, (_method, route) =>
-        route.endsWith("/whoami")
-            ? { body: { user_id: BOT } }
-            : route.endsWith("/m.direct")
-              ? { status: 404, body: { errcode: "M_NOT_FOUND" } }
-              : route.endsWith("/joined_rooms")
-                ? { body: { joined_rooms: [] } }
-                : { status: 401, body: { errcode: "M_UNKNOWN_TOKEN", error: "private" } },
-    );
-    const client = new AgentMatrixClient("https://private.invalid", "private-token");
-    client.agentId = AGENT;
-    t.after(() => client.stop());
-    await client.start();
-    await until(
-        () => agentLines(log.errors).some((line) => line[0] === "Agent Matrix token rejected"),
-        "the rejection was logged",
-    );
-    const began = performance.now();
-    client.stop();
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    assert.ok(performance.now() - began < 1_000);
-    // One /sync, no SDK backoff and no second attempt.
-    assert.equal(calls.filter((call) => call.endsWith("/sync")).length, 1);
-    assert.ok(!log.errors.some((line) => line[1] === "sync_loop"));
-});
+void test(
+    "stop() ends the wait after a rejected token at once, and the sync loop ends without a retry",
+    { timeout: 20_000 },
+    async (t) => {
+        const log = lines(t);
+        // The SDK's own progress lines, to see its sync loop end.
+        const sdk: string[] = [];
+        const logger = { trace: quiet, debug: quiet, warn: quiet, error: logMatrixError };
+        MatrixBotSdk.LogService.setLogger({
+            ...logger,
+            info: (_module: string, ...text: unknown[]) => sdk.push(text.join(" ")),
+        });
+        t.after(() => MatrixBotSdk.LogService.setLogger({ ...logger, info: quiet }));
+        const calls = homeserver(t, (_method, route) =>
+            route.endsWith("/whoami")
+                ? { body: { user_id: BOT } }
+                : route.endsWith("/m.direct")
+                  ? { status: 404, body: { errcode: "M_NOT_FOUND" } }
+                  : route.endsWith("/joined_rooms")
+                    ? { body: { joined_rooms: [] } }
+                    : { status: 401, body: { errcode: "M_UNKNOWN_TOKEN", error: "private" } },
+        );
+        const rejections = (): number => log.errors.filter((line) => line[0] === "Agent Matrix token rejected").length;
+        // One /sync: without the abort, it would wait 5 minutes and the test would time out.
+        const polled = new TestClient("https://private.invalid", "private-token");
+        polled.agentId = AGENT;
+        const polling = polled.poll("cursor");
+        await until(() => rejections() === 1, "the rejection was logged");
+        polled.stop();
+        await assert.rejects(polling);
+        // A started client: its loop ends at once, without the SDK's backoff or a second /sync.
+        const client = new AgentMatrixClient("https://private.invalid", "private-token");
+        client.agentId = AGENT;
+        t.after(() => client.stop());
+        await client.start();
+        await until(() => rejections() === 2, "the started client's rejection was logged");
+        client.stop();
+        await until(() => sdk.includes("Client stop requested - cancelling sync"), "the sync loop ended");
+        assert.equal(calls.filter((call) => call.endsWith("/sync")).length, 2);
+        assert.ok(!log.errors.some((line) => line[1] === "sync_loop"));
+    },
+);
