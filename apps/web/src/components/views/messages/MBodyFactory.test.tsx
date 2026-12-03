@@ -37,6 +37,7 @@ import { TimelineRenderingType } from "../../../contexts/RoomContext.ts";
 import { ScopedRoomContextProvider } from "../../../contexts/ScopedRoomContext.tsx";
 import { useMediaVisible } from "../../../hooks/useMediaVisible";
 import { FileDownloader } from "../../../utils/FileDownloader";
+import DMRoomMap from "../../../utils/DMRoomMap";
 
 vi.mock("matrix-encrypt-attachment", () => ({
     default: {
@@ -229,6 +230,81 @@ describe("MBodyFactory", () => {
             await act(() => SettingsStore.setValue("feature_pdf_viewer", null, SettingLevel.DEVICE, true));
 
             expect(screen.getByRole("button", { name: "Open Markdown" })).toBeInTheDocument();
+        });
+    });
+
+    describe("FileBodyFactory and the agent artifacts lab, off by default", () => {
+        // A DM with an agent, which sends the file: what makes it an artifact once the lab is on.
+        const agent = "@agent:server";
+        const dmId = "!dm:server";
+        beforeEach(() => {
+            DMRoomMap.setShared({
+                getUserIdForRoomId: (roomId: string) => (roomId === dmId ? agent : undefined),
+            } as unknown as DMRoomMap);
+            const dm = { getInvitedAndJoinedMemberCount: () => 2 } as unknown as Room;
+            cli.getRoom.mockImplementation((roomId?: string) => (roomId === dmId ? dm : null));
+        });
+        afterEach(async () => {
+            DMRoomMap.setShared(undefined as unknown as DMRoomMap);
+            cli.getRoom.mockReset();
+            await SettingsStore.setValue("feature_agent_artifacts", null, SettingLevel.DEVICE, false);
+            await SettingsStore.setValue("feature_pdf_viewer", null, SettingLevel.DEVICE, false);
+            SettingsStore.reset();
+        });
+
+        /** An agent's `.html` file as the agents send it, and the same file without the key that marks it. */
+        const artifactContent = {
+            body: "painel.html.txt",
+            info: { mimetype: "text/plain", size: 120 },
+            ["org.voltdatalab.agent_artifact"]: { v: 1, kind: "html", name: "painel.html" },
+        };
+        const { ["org.voltdatalab.agent_artifact"]: _, ...plainContent } = artifactContent;
+
+        const renderBody = (content: Record<string, unknown>, timelineRenderingType: TimelineRenderingType) => {
+            const mediaEvent = new MatrixEvent({
+                room_id: dmId,
+                sender: agent,
+                type: EventType.RoomMessage,
+                content: { msgtype: "m.file", url: "mxc://server/painel", ...content },
+            });
+            return renderInRoomContext(
+                renderMBody(
+                    {
+                        ...props,
+                        mxEvent: mediaEvent,
+                        mediaEventHelper: new MediaEventHelper(mediaEvent),
+                        showFileInfo: true,
+                    },
+                    FileBodyFactory,
+                ),
+                timelineRenderingType,
+            );
+        };
+
+        it.each([TimelineRenderingType.Room, TimelineRenderingType.File, TimelineRenderingType.Notification])(
+            "renders an agent artifact in %s exactly as the same file without its mark",
+            async (timelineRenderingType) => {
+                // Even with the document previews lab on, which the artifacts viewer also needs.
+                await SettingsStore.setValue("feature_pdf_viewer", null, SettingLevel.DEVICE, true);
+                expect(SettingsStore.getValue("feature_agent_artifacts")).toBe(false);
+                const artifact = renderBody(artifactContent, timelineRenderingType);
+                const html = artifact.container.innerHTML;
+                artifact.unmount();
+                const plain = renderBody(plainContent, timelineRenderingType);
+
+                expect(html).toBe(plain.container.innerHTML);
+                expect(screen.queryByRole("button", { name: "Open artifact" })).not.toBeInTheDocument();
+            },
+        );
+
+        it("differs only once the lab is turned on, without a remount", async () => {
+            await SettingsStore.setValue("feature_pdf_viewer", null, SettingLevel.DEVICE, true);
+            renderBody(artifactContent, TimelineRenderingType.Room);
+            expect(screen.queryByRole("button", { name: "Open artifact" })).not.toBeInTheDocument();
+
+            await act(() => SettingsStore.setValue("feature_agent_artifacts", null, SettingLevel.DEVICE, true));
+
+            expect(screen.getByRole("button", { name: "Open artifact" })).toBeInTheDocument();
         });
     });
 
