@@ -20,16 +20,28 @@ vi.mock("../../languageHandler", () => ({ _t: (key: string) => key }));
 describe("CreateAgentViewModel", () => {
     const joinRoom = vi.fn().mockResolvedValue({});
     const onFinished = vi.fn();
+    const getAccessToken = vi.fn(() => "test-only-session-token");
+    const getOpenIdToken = vi.fn();
     const matrixClient = {
         getUserId: () => "@owner:example.org",
-        getAccessToken: () => "test-only-token",
+        getAccessToken,
+        getOpenIdToken,
         joinRoom,
     } as unknown as MatrixClient;
     let vm: CreateAgentViewModel;
+    let issued: number;
 
     beforeEach(() => {
         sessionStorage.clear();
         vi.clearAllMocks();
+        issued = 0;
+        getOpenIdToken.mockReset();
+        getOpenIdToken.mockImplementation(async () => ({
+            access_token: `test-only-openid-${++issued}`,
+            token_type: "Bearer",
+            matrix_server_name: "example.org",
+            expires_in: 3600,
+        }));
         vm = new CreateAgentViewModel({ matrixClient, onFinished });
     });
     afterEach(() => {
@@ -37,7 +49,7 @@ describe("CreateAgentViewModel", () => {
         vi.unstubAllGlobals();
     });
 
-    it("uses the authenticated Matrix session and opens the returned DM", async () => {
+    it("proves the owner with a Matrix OpenID token, never the session token, and opens the returned DM", async () => {
         const fetch = vi.fn().mockResolvedValue({
             ok: true,
             json: async () => ({ status: "ready", roomId: "!dm:example.org", userId: "@agent:example.org" }),
@@ -46,13 +58,16 @@ describe("CreateAgentViewModel", () => {
         vm.setName("Analista");
         vm.setDescription("Pesquisa empresas");
         await vm.submit();
+        expect(getOpenIdToken).toHaveBeenCalledOnce();
         expect(fetch).toHaveBeenCalledWith(
             "/clawdia/agents",
             expect.objectContaining({
-                headers: expect.objectContaining({ Authorization: "Bearer test-only-token" }),
+                headers: expect.objectContaining({ Authorization: "MatrixOpenID test-only-openid-1" }),
                 body: JSON.stringify({ name: "Analista", description: "Pesquisa empresas" }),
             }),
         );
+        expect(getAccessToken).not.toHaveBeenCalled();
+        expect(JSON.stringify(fetch.mock.calls)).not.toContain("test-only-session-token");
         expect(joinRoom).toHaveBeenCalledWith("!dm:example.org");
         expect(setDMRoom).toHaveBeenCalledWith(matrixClient, "!dm:example.org", "@agent:example.org");
         expect(dispatcher.dispatch).toHaveBeenCalledWith(expect.objectContaining({ room_id: "!dm:example.org" }));
@@ -73,7 +88,47 @@ describe("CreateAgentViewModel", () => {
         await vm.submit();
         expect(fetch.mock.calls[1][1].headers["Idempotency-Key"]).toBe(first.headers["Idempotency-Key"]);
         expect(fetch.mock.calls[1][1].body).toBe(first.body);
+        // The API accepts an OpenID token once, so a retry proves the owner with a new one.
+        expect(first.headers.Authorization).toBe("MatrixOpenID test-only-openid-1");
+        expect(fetch.mock.calls[1][1].headers.Authorization).toBe("MatrixOpenID test-only-openid-2");
         expect(onFinished).not.toHaveBeenCalled();
+    });
+
+    it("keeps the request recoverable when no OpenID token can be had, without calling the API", async () => {
+        const fetch = vi.fn();
+        vi.stubGlobal("fetch", fetch);
+        vm.setName("Analista");
+        getOpenIdToken.mockRejectedValueOnce(new Error("offline"));
+        await vm.submit();
+        expect(vm.getSnapshot()).toMatchObject({ busy: false, submitted: true, error: "clawdia_agent|retry_error" });
+        for (const answer of [{}, { access_token: "" }, { access_token: 42 }]) {
+            getOpenIdToken.mockResolvedValueOnce(answer);
+            await vm.submit();
+            expect(vm.getSnapshot()).toMatchObject({ busy: false, error: "clawdia_agent|retry_error" });
+        }
+        expect(fetch).not.toHaveBeenCalled();
+        expect(sessionStorage.length).toBe(1);
+        expect(onFinished).not.toHaveBeenCalled();
+    });
+
+    it("sends nothing when the dialog closes while the OpenID token is requested", async () => {
+        const fetch = vi.fn();
+        vi.stubGlobal("fetch", fetch);
+        let grant!: (token: object) => void;
+        getOpenIdToken.mockImplementationOnce(
+            () =>
+                new Promise((resolve) => {
+                    grant = resolve;
+                }),
+        );
+        vm.setName("Analista");
+        const pending = vm.submit();
+        await vi.waitFor(() => expect(getOpenIdToken).toHaveBeenCalledOnce());
+        vm.dispose();
+        grant({ access_token: "test-only-openid-late", token_type: "Bearer", matrix_server_name: "example.org" });
+        await pending;
+        expect(fetch).not.toHaveBeenCalled();
+        expect(sessionStorage.length).toBe(1);
     });
 
     it("ignores a repeated submit while provisioning is in flight", async () => {
@@ -82,7 +137,8 @@ describe("CreateAgentViewModel", () => {
         vm.setName("Analista");
         void vm.submit();
         await vm.submit();
-        expect(fetch).toHaveBeenCalledOnce();
+        await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce());
+        expect(getOpenIdToken).toHaveBeenCalledOnce();
     });
 
     it("keeps the request recoverable when joining the room fails", async () => {
@@ -111,12 +167,10 @@ describe("CreateAgentViewModel", () => {
         );
         vi.stubGlobal(
             "fetch",
-            vi
-                .fn()
-                .mockResolvedValue({
-                    ok: true,
-                    json: async () => ({ status: "ready", roomId: "!dm:example.org", userId: "@agent:example.org" }),
-                }),
+            vi.fn().mockResolvedValue({
+                ok: true,
+                json: async () => ({ status: "ready", roomId: "!dm:example.org", userId: "@agent:example.org" }),
+            }),
         );
         vm.setName("Analista");
         const pending = vm.submit();

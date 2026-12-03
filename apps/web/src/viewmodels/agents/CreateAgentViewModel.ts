@@ -85,11 +85,17 @@ export class CreateAgentViewModel extends BaseViewModel<CreateAgentSnapshot, Pro
         }
         this.snapshot.merge({ busy: true, error: "", submitted: true });
         try {
+            // The API only needs to know who the owner is. A Matrix OpenID token proves that and nothing more: it cannot
+            // act for the owner and expires within the hour, so the session's access token never leaves the client.
+            // Each attempt asks for a new one, because the API accepts a token once.
+            const { access_token: openId } = await this.props.matrixClient.getOpenIdToken();
+            this.controller.signal.throwIfAborted();
+            if (typeof openId !== "string" || !openId) throw new Error("openid_unavailable");
             const response = await fetch("/clawdia/agents", {
                 method: "POST",
                 headers: {
                     "Content-Type": "application/json",
-                    "Authorization": `Bearer ${this.props.matrixClient.getAccessToken()}`,
+                    "Authorization": `MatrixOpenID ${openId}`,
                     "Idempotency-Key": this.request.key,
                 },
                 body: JSON.stringify({ name: this.request.name, description: this.request.description }),

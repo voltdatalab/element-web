@@ -21,7 +21,10 @@ test("creates an agent through the compose menu and opens its DM", async ({ page
     await page.route("**/clawdia/agents", async (route) => {
         requests += 1;
         expect(route.request().postDataJSON()).toEqual({ name: "Analista", description: "Pesquisa empresas" });
-        expect(route.request().headers()["authorization"]).toBe(`Bearer ${user.accessToken}`);
+        // A Matrix OpenID token, never the access token of the session.
+        const authorization = route.request().headers()["authorization"];
+        expect(authorization).toMatch(/^MatrixOpenID \S+$/);
+        expect(authorization).not.toContain(user.accessToken);
         await route.fulfill({ json: { id: "test-agent", status: "ready", roomId, userId: agent.userId } });
     });
     await page.getByRole("navigation", { name: "Room list" }).getByRole("button", { name: "New", exact: true }).click();
