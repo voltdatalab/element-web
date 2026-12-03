@@ -24,6 +24,7 @@ import { getDefaultIdentityServerUrl, setToDefaultIdentityServer } from "../../.
 import { buildActivityScores, buildMemberScores, compareMembers } from "../../../utils/SortMembers";
 import { abbreviateUrl } from "../../../utils/UrlUtils";
 import IdentityAuthClient from "../../../IdentityAuthClient";
+import { OpenIdTokenRefusedError } from "../../../OpenIdGate";
 import { showAnyInviteErrors } from "../../../RoomInvite";
 import { Action } from "../../../dispatcher/actions";
 import RoomListStoreV3 from "../../../stores/room-list-v3/RoomListStoreV3";
@@ -396,7 +397,8 @@ export default class InviteDialog extends React.PureComponent<Props, IInviteDial
             logger.error(err);
             this.setState({
                 busy: false,
-                errorText: _t("invite|error_dm"),
+                // A DM with an e-mail address needs an identity server, which this Element cannot use (see OpenIdGate).
+                errorText: err instanceof OpenIdTokenRefusedError ? err.message : _t("invite|error_dm"),
             });
         }
     };

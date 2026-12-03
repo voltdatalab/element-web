@@ -38,6 +38,7 @@ import { SDKContextClass } from "../../../contexts/SDKContextClass";
 import { type IProfileInfo } from "../../../hooks/useProfileInfo";
 import { DirectoryMember, startDmOnFirstMessage } from "../../../utils/direct-messages";
 import { MatrixClientPeg } from "../../../MatrixClientPeg.ts";
+import { OpenIdRequester, OpenIdTokenRefusedError } from "../../../OpenIdGate";
 
 const mockGetAccessToken = vi.fn().mockResolvedValue("getAccessToken");
 vi.mock("../../../IdentityAuthClient", () => ({
@@ -402,6 +403,26 @@ describe("InviteDialog", () => {
                 user_id: aliceId,
             }),
         ]);
+    });
+
+    it("should say why a DM with an e-mail address cannot start in this Element", async () => {
+        // Its identity server gets no token: this Element gives Matrix OpenID tokens only to its agents API (see
+        // OpenIdGate), and creating the room asks the identity server client for one.
+        vi.mocked(startDmOnFirstMessage).mockRejectedValueOnce(
+            new OpenIdTokenRefusedError(OpenIdRequester.IdentityServer),
+        );
+        render(<InviteDialog kind={InviteKind.Dm} onFinished={vi.fn()} />);
+        await enterIntoSearchField(aliceEmail);
+        await userEvent.click(screen.getByRole("button", { name: "Go" }));
+        // An e-mail address has no chat history yet: the person confirms starting one.
+        await userEvent.click(await screen.findByRole("button", { name: "Continue" }));
+
+        await expect(
+            screen.findByText(
+                "Element shares your Matrix identity only with its agents service, so this does not work here.",
+            ),
+        ).resolves.toBeInTheDocument();
+        expect(screen.queryByText("We couldn't create your DM.")).not.toBeInTheDocument();
     });
 
     it("should not allow pasting the same user multiple times", async () => {
