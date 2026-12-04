@@ -23,6 +23,8 @@ interface Call {
     url: string;
     method?: string;
     headers: Headers;
+    /** The headers exactly as given to fetch: a `Headers` merges or replaces names that differ only in case. */
+    rawHeaders?: HeadersInit;
     body?: unknown;
 }
 
@@ -34,7 +36,13 @@ function network(): { calls: Call[]; fetch: typeof globalThis.fetch } {
         new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
     const fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
         const url = input instanceof Request ? input.url : String(input);
-        calls.push({ url, method: init?.method, headers: new Headers(init?.headers), body: init?.body });
+        calls.push({
+            url,
+            method: init?.method,
+            headers: new Headers(init?.headers),
+            rawHeaders: init?.headers,
+            body: init?.body,
+        });
         if (url.endsWith("/openid/request_token"))
             return json(200, {
                 access_token: `MintedOpenIdToken${++minted}`,
@@ -95,9 +103,18 @@ describe("OpenIdGate", () => {
         });
 
         it("replaces an Authorization header the caller gives with the OpenID token", async () => {
-            await create(sessionClient(), { authorization: "Bearer test-only-access-token" });
-            const api = net.calls[1];
-            expect(api.headers.get("Authorization")).toBe("MatrixOpenID MintedOpenIdToken1");
+            for (const name of ["authorization", "AUTHORIZATION", "Authorization"]) {
+                net = network();
+                vi.stubGlobal("fetch", net.fetch);
+                await create(sessionClient(), { [name]: "Bearer test-only-access-token" });
+                // Read from the object fetch receives, not through Headers: happy-dom's Headers keeps only the last of
+                // two spellings, where a browser joins them ("Bearer …, MatrixOpenID …") and sends both tokens.
+                const raw = net.calls[1].rawHeaders as Record<string, string>;
+                expect(Object.entries(raw).filter(([key]) => key.toLowerCase() === "authorization")).toEqual([
+                    ["Authorization", "MatrixOpenID MintedOpenIdToken1"],
+                ]);
+                expect(JSON.stringify(raw)).not.toContain("test-only-access-token");
+            }
         });
 
         it("refuses a route that is not on its list, without asking the homeserver", async () => {
