@@ -25,6 +25,7 @@ import { useDispatcher } from "../../../../hooks/useDispatcher";
 import defaultDispatcher from "../../../../dispatcher/dispatcher";
 import { type ActionPayload } from "../../../../dispatcher/payloads";
 import { AddRemoveThreepids } from "../AddRemoveThreepids";
+import { OpenIdTokenRefusedError } from "../../../../OpenIdGate";
 
 type RequiredPolicyInfo =
     | {
@@ -49,6 +50,8 @@ export const DiscoverySettings: React.FC = () => {
     const [emails, setEmails] = useState<ThirdPartyIdentifier[]>([]);
     const [phoneNumbers, setPhoneNumbers] = useState<ThirdPartyIdentifier[]>([]);
     const [idServerName, setIdServerName] = useState<string | undefined>(abbreviateUrl(client.getIdentityServerUrl()));
+    // Why the identity server cannot be used here, when this Element refused it a token (see OpenIdGate).
+    const [refusal, setRefusal] = useState<string | undefined>();
 
     const [requiredPolicyInfo, setRequiredPolicyInfo] = useState<RequiredPolicyInfo>({
         // This object is passed along to a component for handling
@@ -60,7 +63,16 @@ export const DiscoverySettings: React.FC = () => {
 
     const getThreepidState = useCallback(async () => {
         setIsLoadingThreepids(true);
-        const threepids = await getThreepidsWithBindStatus(client);
+        let threepids: ThirdPartyIdentifier[];
+        try {
+            threepids = await getThreepidsWithBindStatus(client);
+        } catch (e) {
+            if (!(e instanceof OpenIdTokenRefusedError)) throw e;
+            setRefusal(e.message);
+            setIsLoadingThreepids(false);
+            return;
+        }
+        setRefusal(undefined);
         setEmails(threepids.filter((a) => a.medium === ThreepidMedium.Email));
         setPhoneNumbers(threepids.filter((a) => a.medium === ThreepidMedium.Phone));
         setIsLoadingThreepids(false);
@@ -140,7 +152,13 @@ export const DiscoverySettings: React.FC = () => {
     }
 
     let threepidSection;
-    if (idServerName) {
+    if (idServerName && refusal) {
+        threepidSection = (
+            <Alert type="info" title={_t("clawdia_openid|widget_title")}>
+                {refusal}
+            </Alert>
+        );
+    } else if (idServerName) {
         threepidSection = (
             <>
                 <SettingsSubsection

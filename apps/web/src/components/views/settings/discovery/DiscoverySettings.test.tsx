@@ -18,6 +18,7 @@ import { stubClient } from "test-utils";
 import { DiscoverySettings } from "./DiscoverySettings";
 import MatrixClientContext from "../../../../contexts/MatrixClientContext";
 import defaultDispatcher from "../../../../dispatcher/dispatcher";
+import { OpenIdRequester, refuseOpenIdToken } from "../../../../OpenIdGate";
 
 const mockGetAccessToken = vi.fn().mockResolvedValue("$$getAccessToken");
 vi.mock("../../../../IdentityAuthClient", () => ({
@@ -119,6 +120,34 @@ describe("DiscoverySettings", () => {
 
         const shareButton = await screen.findByRole("button", { name: "Share" });
         expect(shareButton).not.toHaveAttribute("aria-disabled", "true");
+    });
+
+    it("says that discovery does not work here instead of loading forever, since identity servers get no token", async () => {
+        // Review 2, B2-4: an identity server set, an e-mail on the account and no identity server token stored.
+        vi.mocked(client).getThreePids.mockResolvedValue({
+            threepids: [{ medium: ThreepidMedium.Email, address: "test@email.com", added_at: 123, validated_at: 234 }],
+        });
+        vi.mocked(client).getIdentityServerUrl.mockReturnValue("https://example.com");
+        // What IdentityAuthClient now does without a stored token (see OpenIdGate).
+        mockGetAccessToken.mockImplementation(async () => {
+            throw refuseOpenIdToken(OpenIdRequester.IdentityServer);
+        });
+        try {
+            const { container } = render(<DiscoverySettings />, { wrapper: DiscoveryWrapper });
+
+            expect(
+                await screen.findByText(
+                    "Element shares your Matrix identity only with its agents service, so this does not work here.",
+                ),
+            ).toBeInTheDocument();
+            expect(screen.getByText("Identity not shared")).toBeInTheDocument();
+            expect(container.querySelector(".mx_InlineSpinner")).toBeNull();
+            expect(screen.queryByText("test@email.com")).not.toBeInTheDocument();
+            expect(client.bulkLookupThreePids).not.toHaveBeenCalled();
+        } finally {
+            mockGetAccessToken.mockReset();
+            mockGetAccessToken.mockResolvedValue("$$getAccessToken");
+        }
     });
 
     it("should not show invalid terms", async () => {
