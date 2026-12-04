@@ -138,16 +138,15 @@ function asksForOpenIdToken(input: RequestInfo | URL): boolean {
     } catch {
         return false; // fetch cannot request a URL that does not parse either
     }
-    // Also percent-decoded (up to three times), without repeated slashes and in lower case.
+    // Also percent-decoded (up to three times), without repeated slashes and in lower case. Only ASCII escapes are
+    // decoded, each on its own: the endpoint is ASCII, and an invalid escape elsewhere (`%zz`, a cut UTF-8 sequence)
+    // would make decodeURIComponent throw and leave the rest undecoded.
     const spellings = [path];
     for (let i = 0; i < 3; i++) {
         const last = spellings[spellings.length - 1];
-        let decoded: string;
-        try {
-            decoded = decodeURIComponent(last);
-        } catch {
-            break;
-        }
+        const decoded = last.replace(/%([0-7][0-9a-f])/gi, (_escape, hex: string) =>
+            String.fromCharCode(Number.parseInt(hex, 16)),
+        );
         if (decoded === last) break;
         spellings.push(decoded);
     }

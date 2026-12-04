@@ -151,6 +151,10 @@ describe("OpenIdGate", () => {
                 `${HOMESERVER}/_matrix/client/v3/user/x/openid%2Frequest_token`,
                 `${HOMESERVER}/_matrix/client/v3/user/x/openid%252Frequest%255Ftoken`,
                 `${HOMESERVER}/_matrix/client/v3/user/x/./openid/../openid/request_token`,
+                // An invalid escape elsewhere in the path must not stop the decoding (review 2, B2-3).
+                `${HOMESERVER}/_matrix/client/v3/user/%zz/openid%2Frequest_token`,
+                `${HOMESERVER}/_matrix/client/v3/user/%E0%A4/openid%2Frequest%5Ftoken`,
+                `${HOMESERVER}/_matrix/client/v3/user/%/openid%252Frequest_token`,
                 TOKEN_PATH,
                 new URL(HOMESERVER + TOKEN_PATH),
                 new Request(HOMESERVER + TOKEN_PATH, { method: "POST", headers: { "X-Element-OpenID-Permit": "x" } }),
@@ -174,6 +178,8 @@ describe("OpenIdGate", () => {
                 `${HOMESERVER}/_matrix/client/v3/account/whoami`,
                 `${HOMESERVER}/_matrix/client/v3/sync?since=s1`,
                 `${HOMESERVER}/_matrix/federation/v1/openid/userinfo?access_token=x`,
+                `${HOMESERVER}/_matrix/client/v3/rooms/!a%zz:hs.test/state/m.room.topic/%E2%82%AC%`,
+                `${HOMESERVER}/_matrix/client/v3/profile/${encodeURIComponent("@openid:hs.test")}/displayname`,
                 "/clawdia/agents",
             ]) {
                 await guarded(url, init);
