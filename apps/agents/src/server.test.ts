@@ -663,6 +663,82 @@ void test("only creations that insert an agent use the creation limit; the token
     }
 });
 
+void test("one person spending OpenID tokens on requests that create nothing locks out only themselves", async () => {
+    const f = await openIdFixture();
+    try {
+        // Review 2, A2-1: creations with an invalid body give their limit back but spend their token. Before the record
+        // of spent tokens had a share per person, 4096 of them filled it for everyone (429 to every person, 65 min).
+        let locked: Answer | undefined;
+        let spentByOwner = 0;
+        for (let i = 0; i <= 4096 && !locked; i++) {
+            const answer = await call(
+                f.socketPath,
+                "POST",
+                "/clawdia/agents",
+                `MatrixOpenID ${f.mint("@owner:test")}`,
+                {
+                    name: " ",
+                },
+            );
+            if (answer.status === 429) locked = answer;
+            else {
+                assert.equal(answer.status, 400, `invalid ${i}`);
+                spentByOwner++;
+            }
+        }
+        assert.ok(locked, "the person's share of spent tokens has an end");
+        assert.ok(spentByOwner >= 256, `a share of ${spentByOwner} tokens is far above legitimate use`);
+        assert.equal(f.store.all().length, 0);
+        // Every other person still creates and exchanges.
+        assert.equal((await create(f, `MatrixOpenID ${f.mint("@second:test")}`)).status, 200, "creation of @second");
+        assert.equal((await f.exchange("@second:test")).status, 200, "exchange of @second");
+        // The person who filled their share waits, for creation and exchange alike, until their oldest token expires.
+        const owner = await create(f, `MatrixOpenID ${f.mint("@owner:test")}`);
+        assert.equal(owner.status, 429);
+        assert.equal(owner.headers["retry-after"], locked.headers["retry-after"]);
+        assert.ok(Number(locked.headers["retry-after"]) > 3000, `Retry-After ${locked.headers["retry-after"]}`);
+        assert.equal((await f.exchange()).status, 429);
+        // A token refused for a full share is not recorded: it is accepted once the share has room, and only once.
+        const kept = f.mint("@owner:test", 2 * 3_600_000);
+        assert.equal((await call(f.socketPath, "POST", "/clawdia/session", `MatrixOpenID ${kept}`)).status, 429);
+        f.advance(65 * 60_000);
+        assert.equal((await create(f, `MatrixOpenID ${f.mint("@owner:test")}`)).status, 200);
+        assert.equal((await f.exchange()).status, 200);
+        assert.equal((await call(f.socketPath, "POST", "/clawdia/session", `MatrixOpenID ${kept}`)).status, 200);
+        assert.equal((await call(f.socketPath, "POST", "/clawdia/session", `MatrixOpenID ${kept}`)).status, 401);
+    } finally {
+        await f.close();
+    }
+});
+
+void test("repeating a creation that already inserted its agent never uses the creation limit", async () => {
+    const f = await openIdFixture();
+    try {
+        const openId = () => `MatrixOpenID ${f.mint("@owner:test")}`;
+        const keys = Array.from({ length: 5 }, () => randomUUID());
+        for (const key of keys) assert.equal((await create(f, openId(), key)).status, 200);
+        assert.equal((await create(f, openId())).status, 429, "the limit is spent");
+        // Review 2, A2-2: the repetition of the last creation, in sequence, was answered 429 with Retry-After 600.
+        for (const key of keys) {
+            const repeated = await create(f, openId(), key);
+            assert.equal(repeated.status, 200, `repeat ${key}`);
+        }
+        const again = f.mint("@owner:test");
+        assert.equal((await create(f, `MatrixOpenID ${again}`, keys[4])).status, 200);
+        assert.equal((await create(f, `MatrixOpenID ${again}`, keys[4])).status, 401, "the token is still single-use");
+        assert.equal((await create(f, openId(), keys[4], "Outro nome")).status, 409, "a conflict is not a repetition");
+        assert.equal(f.store.all().length, 5);
+        const limited = await create(f, openId());
+        assert.equal(limited.status, 429);
+        assert.equal(limited.headers["retry-after"], "600", "repetitions neither took nor gave back any creation");
+        f.advance(600_000);
+        assert.equal((await create(f, openId())).status, 200);
+        assert.equal((await create(f, openId())).status, 429);
+    } finally {
+        await f.close();
+    }
+});
+
 void test("a session can always be ended, even with the person's read limit spent", async () => {
     const f = await openIdFixture();
     try {

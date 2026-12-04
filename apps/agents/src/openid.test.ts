@@ -182,16 +182,29 @@ void test("token shape is checked before the homeserver is asked", () => {
         assert.equal(isOpenIdToken(token), false, JSON.stringify(token));
 });
 
-void test("an OpenID token is spent once, remembered while it can be valid, and a full record refuses", () => {
+void test("an OpenID token is spent once, remembered while it can be valid, and a full share refuses only its person", () => {
     let now = 1_000;
     const spent = new SpentOpenIdTokens(() => now, 2);
-    assert.equal(spent.spend("first"), "spent");
+    assert.equal(spent.spend("first", "@a:test"), "spent");
     assert.equal(spent.has("first"), true);
-    assert.equal(spent.spend("first"), "reused");
-    assert.equal(spent.spend("second"), "spent");
-    assert.equal(spent.spend("third"), "full");
-    assert.equal(spent.has("third"), false);
-    now += OPENID_LIFETIME_MS;
+    assert.equal(spent.spend("first", "@a:test"), "reused");
+    assert.equal(spent.spend("first", "@b:test"), "reused", "a token is spent whoever presents it");
+    now += 60_000;
+    assert.equal(spent.spend("second", "@a:test"), "spent");
+    assert.equal(
+        spent.spend("third", "@a:test"),
+        (OPENID_LIFETIME_MS - 60_000) / 1000,
+        "seconds until the oldest expires",
+    );
+    assert.equal(spent.has("third"), false, "a refused token stays unspent");
+    for (const token of ["b1", "b2"]) assert.equal(spent.spend(token, "@b:test"), "spent", "another person has room");
+    assert.equal(spent.spend("b3", "@b:test"), OPENID_LIFETIME_MS / 1000);
+    now += OPENID_LIFETIME_MS - 60_000;
     assert.equal(spent.has("first"), false);
-    assert.equal(spent.spend("third"), "spent");
+    assert.equal(spent.has("second"), true);
+    assert.equal(spent.spend("third", "@a:test"), "spent");
+    assert.equal(spent.spend("fourth", "@a:test"), 60);
+    now += 60_000;
+    assert.equal(spent.spend("fourth", "@a:test"), "spent");
+    assert.equal(spent.spend("b3", "@b:test"), "spent");
 });

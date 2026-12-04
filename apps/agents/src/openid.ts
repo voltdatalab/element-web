@@ -115,43 +115,71 @@ export function isLocalUser(userId: string, serverName: string): boolean {
 }
 
 /**
+ * Spent tokens kept per person. A person's legitimate use stays far below it: their exchange and creation limits
+ * accept about 90 tokens in {@link OPENID_LIFETIME_MS}. Requests that create nothing (an invalid body, a conflict, a
+ * repetition) spend a token without using a limit, so this share is what bounds them.
+ */
+export const SPENT_TOKENS_PER_PERSON = 512;
+
+/**
  * OpenID tokens this process already accepted, by SHA-256, until the homeserver would have expired them. A token is
- * exchanged once: the same token presented again is refused even while the homeserver still knows it. The record is
- * memory only, so a restart forgets it (a token spent before a restart is accepted once more while it is valid).
+ * exchanged once: the same token presented again is refused, whoever it names, even while the homeserver still knows
+ * it. The record is memory only, so a restart forgets it (a token spent before a restart is accepted once more while
+ * it is valid).
+ *
+ * Each person has a share of `perPerson` live tokens. A person who fills theirs, alone or by handing tokens to someone
+ * else, is refused until their oldest token expires; nobody else is. Only allowed people spend tokens, so the record
+ * holds at most `perPerson` tokens for each of them.
  */
 export class SpentOpenIdTokens {
-    private readonly spent = new Map<string, number>();
+    private readonly spent = new Map<string, { until: number; userId: string }>();
+    private readonly shares = new Map<string, number[]>();
     private readonly now: () => number;
-    private readonly capacity: number;
+    private readonly perPerson: number;
 
-    public constructor(now: () => number, capacity = 4096) {
+    public constructor(now: () => number, perPerson = SPENT_TOKENS_PER_PERSON) {
         this.now = now;
-        this.capacity = capacity;
+        this.perPerson = perPerson;
     }
 
     private static key(token: string): string {
         return createHash("sha256").update(token).digest("base64url");
     }
 
-    private prune(): void {
+    /** Forget the tokens of `userId` that expired. Their expiries are kept in spending order, so oldest first. */
+    private prune(userId: string): number[] {
+        const share = this.shares.get(userId) ?? [];
         const now = this.now();
-        for (const [key, until] of this.spent) if (until <= now) this.spent.delete(key);
+        let expired = 0;
+        while (expired < share.length && share[expired] <= now) expired++;
+        if (expired) {
+            share.splice(0, expired);
+            for (const [key, entry] of this.spent)
+                if (entry.userId === userId && entry.until <= now) this.spent.delete(key);
+        }
+        if (share.length) this.shares.set(userId, share);
+        else this.shares.delete(userId);
+        return share;
     }
 
     public has(token: string): boolean {
-        const until = this.spent.get(SpentOpenIdTokens.key(token));
-        return until !== undefined && until > this.now();
+        const entry = this.spent.get(SpentOpenIdTokens.key(token));
+        return entry !== undefined && entry.until > this.now();
     }
 
     /**
-     * Record `token` as spent. `reused` when it already was (two requests racing with one token), `full` when the
-     * record holds `capacity` live tokens: the token is then refused, never accepted unrecorded.
+     * Record `token` of `userId` as spent. `reused` when it already was (two requests racing with one token); when
+     * `userId` already holds `perPerson` live tokens, the whole seconds until their oldest expires: the token is then
+     * refused, never accepted unrecorded, and stays unspent.
      */
-    public spend(token: string): "spent" | "reused" | "full" {
+    public spend(token: string, userId: string): "spent" | "reused" | number {
         if (this.has(token)) return "reused";
-        if (this.spent.size >= this.capacity) this.prune();
-        if (this.spent.size >= this.capacity) return "full";
-        this.spent.set(SpentOpenIdTokens.key(token), this.now() + OPENID_LIFETIME_MS);
+        const share = this.prune(userId);
+        if (share.length >= this.perPerson) return Math.max(1, Math.ceil((share[0] - this.now()) / 1000));
+        const until = this.now() + OPENID_LIFETIME_MS;
+        this.spent.set(SpentOpenIdTokens.key(token), { until, userId });
+        share.push(until);
+        this.shares.set(userId, share);
         return "spent";
     }
 }
