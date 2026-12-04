@@ -352,6 +352,29 @@ async function openIdFixture(options: { allowed?: string[]; openid?: boolean } =
 const create = (f: { socketPath: string }, authorization?: string, key?: string, name = "Analista") =>
     call(f.socketPath, "POST", "/clawdia/agents", authorization, { name }, key);
 
+void test("a store failure while reading a repetition answers 503, keeps the process and spends nothing", async () => {
+    const f = await openIdFixture();
+    const byRequest = f.store.byRequest.bind(f.store);
+    try {
+        f.store.byRequest = () => {
+            throw new Error("database is not open");
+        };
+        const token = f.mint("@owner:test");
+        const key = randomUUID();
+        const failed = await create(f, `MatrixOpenID ${token}`, key);
+        assert.equal(failed.status, 503);
+        assert.deepEqual(JSON.parse(failed.text), { error: "provisioning_failed" });
+        assert.deepEqual(f.logs, ["Agent API store read failed before the limit"]);
+        f.store.byRequest = byRequest;
+        // The same token was not spent, and the server still answers.
+        assert.equal((await create(f, `MatrixOpenID ${token}`, key)).status, 200);
+        assert.equal(f.store.all().length, 1);
+    } finally {
+        f.store.byRequest = byRequest;
+        await f.close();
+    }
+});
+
 void test("creates an agent for the person an OpenID token names, without the session token or whoami", async () => {
     const f = await openIdFixture();
     try {
@@ -435,7 +458,7 @@ void test("a homeserver without the userinfo endpoint is unavailability, logged 
     }
 });
 
-void test("step 1 accepts both tokens, and a session of this service never reaches whoami", async () => {
+void test("during the transition both tokens are accepted, and a session of this service never reaches whoami", async () => {
     const f = await openIdFixture();
     try {
         const legacy = await create(f, "Bearer legacy-session-of-owner");

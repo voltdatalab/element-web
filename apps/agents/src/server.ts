@@ -70,7 +70,7 @@ export interface AgentHttpOptions {
 /** An HTTP refusal. Bodies are fixed codes: no token, user or homeserver answer is ever echoed. */
 interface Refusal {
     status: 401 | 403 | 429 | 503;
-    error: "unauthorized" | "forbidden" | "rate_limited" | "identity_unavailable";
+    error: "unauthorized" | "forbidden" | "rate_limited" | "identity_unavailable" | "provisioning_failed";
     retryAfter?: number;
 }
 
@@ -141,7 +141,14 @@ export function createAgentHttpServer(
         // Another request with this token may have won while this one waited for the homeserver.
         if (spent.has(token)) return { status: 401, error: "unauthorized" };
         const bucket = `${kind}:${userId}`;
-        const charged = !free(userId);
+        let charged: boolean;
+        try {
+            // Reads the store: a failure there answers 503 and spends nothing, instead of rejecting outside any handler.
+            charged = !free(userId);
+        } catch {
+            console.error("Agent API store read failed before the limit");
+            return { status: 503, error: "provisioning_failed" };
+        }
         const wait = charged ? limits.take(bucket, limit) : 0;
         if (wait) return { status: 429, error: "rate_limited", retryAfter: wait };
         // Requests that use no limit still spend their token, so the person's share of spent tokens bounds them.
@@ -166,8 +173,8 @@ export function createAgentHttpServer(
                 (userId) => typeof key === "string" && store.byRequest(userId, key) !== undefined,
             );
         if (!authorization?.startsWith("Bearer ")) return { status: 401, error: "unauthorized" };
-        // Transition, step 1 of 3: the access token of the owner's session, checked by whoami as in the previous image.
-        // It goes away once every client sends OpenID tokens. A session of this service never reaches the homeserver.
+        // Transition: the access token of the owner's session, checked by whoami as in the previous image. It goes away
+        // in step 4 of the activation order (README), once every client sends OpenID tokens. A session of this service never reaches the homeserver.
         const token = authorization.slice(7);
         if (options.openid && ServiceSessions.looksLike(token)) return { status: 401, error: "unauthorized" };
         try {
