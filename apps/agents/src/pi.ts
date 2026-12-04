@@ -23,6 +23,7 @@ import type { FirecrackerMachine } from "./FirecrackerMachine.ts";
 import type { MachineArtifact } from "./MachineArtifact.ts";
 import { ServiceCodexCredentials } from "./ServiceCodexCredentials.ts";
 import { refreshServiceCodex } from "./codexRefresh.ts";
+import { ARTIFACT_INSTRUCTIONS, artifactInstructionsEnabled } from "./artifactEvent.ts";
 
 /** The OAuth marker Pi 1.5.2 looks for anywhere in a key before applying its own Claude Code imitation. */
 const subscriptionMarker = "sk-ant-oat";
@@ -301,17 +302,22 @@ export function createConversationRegistry(
     return registry;
 }
 
-/** Instructions of a DM or room conversation; a bound factory adds one paragraph about `delegate`. */
+/**
+ * Instructions of a DM or room conversation; a bound factory adds one paragraph about `delegate`, and `artifacts`
+ * one about HTML artifacts, which needs the workspace's `write_file`.
+ */
 export function conversationInstructions(
     name: string,
     description: string,
     workspace: boolean,
     factory?: ResolvedFactory,
+    artifacts = false,
 ): string {
     return (
         `Your name is ${name}. ${description} Reply in the user's language. ` +
         (workspace
-            ? "Use the provided tools for all files and machine operations. Never claim a file was created or read without a successful tool result. File tools automatically attach the actual file to the DM. Your workspace is private to you and persists across machine restarts."
+            ? "Use the provided tools for all files and machine operations. Never claim a file was created or read without a successful tool result. File tools automatically attach the actual file to the DM. Your workspace is private to you and persists across machine restarts." +
+              (artifacts ? ARTIFACT_INSTRUCTIONS : "")
             : "") +
         (factory ? delegationInstructions(factory) : "")
     );
@@ -379,6 +385,7 @@ export class PiConversation {
         if (authorize) guardRoomModels(models, authorize);
         if (childTurns) await authorize?.();
         const harness = await Harness.open(await openNodeSqliteStorage(path), { models, registry }, BACKGROUND_CONTEXT);
+        const artifacts = artifactInstructionsEnabled();
         try {
             // submit(), wait() and abort() can all start the whole scheduler. Never expose a dirty harness.
             await assertIdlePi(harness);
@@ -386,7 +393,7 @@ export class PiConversation {
             const root = await harness.root(BACKGROUND_CONTEXT, {
                 agent: {
                     model: { provider, modelId },
-                    instructions: conversationInstructions(name, description, !!workspace),
+                    instructions: conversationInstructions(name, description, !!workspace, undefined, artifacts),
                     maxTurns: childTurns ?? (workspace ? 8 : 4),
                 },
             });
@@ -433,11 +440,21 @@ export class PiConversation {
                 }
             }
             if (delegation || childTurns) {
+                // Only a conversation that started with the artifact paragraph keeps it: reconfiguring an existing DM
+                // never adds it, so the owner asks for artifacts there explicitly.
+                const keepArtifacts =
+                    artifacts && !!(await root.agent(BACKGROUND_CONTEXT)).instructions?.includes(ARTIFACT_INSTRUCTIONS);
                 // root(options) initializes only a new root. Rebind the effective model on existing DMs.
                 await root.configure(
                     {
                         model: { provider, modelId },
-                        instructions: conversationInstructions(name, description, !!workspace, delegation?.factory),
+                        instructions: conversationInstructions(
+                            name,
+                            description,
+                            !!workspace,
+                            delegation?.factory,
+                            keepArtifacts,
+                        ),
                         ...(childTurns ? { extensions: [], tools: [], modelTools: [], maxTurns: childTurns } : {}),
                     },
                     BACKGROUND_CONTEXT,

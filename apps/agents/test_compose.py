@@ -94,15 +94,16 @@ class ComposeTests(unittest.TestCase):
             with self.subTest(key=key):
                 self.assertEqual(environment[key], value)
 
-    def test_model_tiers_and_delegation_are_forwarded_and_off_by_default(self):
+    def test_model_tiers_delegation_and_artifacts_are_forwarded_and_off_by_default(self):
         environment = configuration()['services']['agents']['environment']
-        for key in ('PI_MODEL_TIERS', 'ELEMENT_AGENTS_DELEGATION', 'ELEMENT_AGENTS_FACTORY_BINDINGS'):
+        for key in ('PI_MODEL_TIERS', 'ELEMENT_AGENTS_DELEGATION', 'ELEMENT_AGENTS_FACTORY_BINDINGS', 'ELEMENT_AGENTS_ARTIFACTS'):
             with self.subTest(key=key):
                 self.assertEqual(environment[key], '')
         explicit = {
             'PI_MODEL_TIERS': '{"hard":"claude-sonnet-5-5","simple":"claude-sonnet-5-5"}',
             'ELEMENT_AGENTS_DELEGATION': '1',
             'ELEMENT_AGENTS_FACTORY_BINDINGS': '{"00000000-0000-4000-8000-000000000000":"principal"}',
+            'ELEMENT_AGENTS_ARTIFACTS': '1',
         }
         environment = configuration(explicit)['services']['agents']['environment']
         for key, value in explicit.items():
