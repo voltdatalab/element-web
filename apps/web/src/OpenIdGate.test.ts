@@ -224,49 +224,66 @@ describe("nothing else in this Element asks for a Matrix OpenID token", () => {
         repository = path.dirname(repository);
     /** The requests for a token, and the one widget-side request for one, that the scan looks for. */
     const asks = /\bgetOpenIdToken\b|request_token|requestOpenIDConnectToken/;
-    /** The only places allowed to mention them, and why. */
-    const allowed: Record<string, string> = {
+    /** The only places allowed to mention them, and why: a whole file (`"*"`), or exactly the lines listed. */
+    const allowed: Record<string, "*" | string[]> = {
         // The control point itself.
-        "apps/web/src/OpenIdGate.ts": "the OpenID gate",
+        "apps/web/src/OpenIdGate.ts": "*",
         // Jitsi's own page, which runs as a widget and asks its host, which refuses it (ElementWidgetDriver.askOpenID).
-        "apps/web/src/vector/jitsi/identity.ts": "widget side",
+        "apps/web/src/vector/jitsi/identity.ts": ["return await widgetApi.requestOpenIDConnectToken();"],
+        // The mock client of the tests, which never reaches a network.
+        "apps/web/src/test/test-utils/test-utils.ts": ["getOpenIdToken: vi.fn().mockResolvedValue(undefined),"],
     };
 
+    /** Every script under `directory` but dependencies and test or story files; build folders included. */
     function sources(directory: string): string[] {
         return readdirSync(directory).flatMap((name) => {
             const file = path.join(directory, name);
-            if (statSync(file).isDirectory())
-                return ["node_modules", "test", "__snapshots__", "i18n", "lib", "dist"].includes(name)
-                    ? []
-                    : sources(file);
-            return /\.(m?[jt]sx?)$/.test(name) && !/\.test\.|\.stories\./.test(name) ? [file] : [];
+            if (statSync(file).isDirectory()) return name === "node_modules" ? [] : sources(file);
+            return /\.[cm]?[jt]sx?$/.test(name) && !/\.test\.|\.stories\./.test(name) ? [file] : [];
         });
     }
 
+    /** The `sub` folder of each folder in `root` that has one, such as every package's `src`. */
+    const each = (root: string, sub: string): string[] =>
+        readdirSync(path.join(repository, root))
+            .map((name) => `${root}/${name}/${sub}`)
+            .filter(
+                (dir) => existsSync(path.join(repository, dir)) && statSync(path.join(repository, dir)).isDirectory(),
+            );
+
     it("finds requests only in the OpenID gate", () => {
-        const roots = ["apps/web/src", "packages/shared-components/src", "packages/module-api/src"];
-        const modules = readdirSync(path.join(repository, "modules"))
-            .map((name) => `modules/${name}/src`)
-            .filter((root) => {
-                try {
-                    return statSync(path.join(repository, root)).isDirectory();
-                } catch {
-                    return false;
-                }
-            });
+        const roots = [
+            "apps/web/src",
+            // Every workspace package (shared-utils, shared-components, module-api…); shared-types keeps its code in lib.
+            ...each("packages", "src"),
+            "packages/shared-types/lib",
+            ...each("modules", "src"),
+        ];
+        expect(roots).toEqual(expect.arrayContaining(["packages/shared-utils/src", "packages/shared-components/src"]));
         const found = new Map<string, string[]>();
-        for (const root of [...roots, ...modules]) {
+        for (const root of roots) {
             for (const file of sources(path.join(repository, root))) {
                 const lines = readFileSync(file, "utf8")
                     .split("\n")
-                    .flatMap((line, index) => (asks.test(line) ? [`${index + 1}: ${line.trim()}`] : []));
+                    .flatMap((line) => (asks.test(line) ? [line.trim()] : []));
                 if (lines.length) found.set(path.relative(repository, file), lines);
             }
         }
-        const unexpected = [...found].filter(([file]) => !(file in allowed));
+        const unexpected = [...found].flatMap(([file, lines]) => {
+            const allowance = allowed[file];
+            if (allowance === "*") return [];
+            const extra = [...lines];
+            for (const line of allowance ?? []) {
+                const at = extra.indexOf(line);
+                if (at >= 0) extra.splice(at, 1);
+            }
+            return extra.map((line) => `${file}: ${line}`);
+        });
         expect(unexpected).toEqual([]);
-        // The scan reads what it should, and the list above has nothing stale: the gate is where the endpoint is.
+        // The scan reads what it should, and the list above has nothing stale: each allowance is still in use.
         expect([...found.keys()].sort()).toEqual(Object.keys(allowed).sort());
+        for (const [file, allowance] of Object.entries(allowed))
+            if (allowance !== "*") expect(found.get(file)).toEqual(allowance);
         expect(found.get("apps/web/src/OpenIdGate.ts")?.some((line) => line.includes("openid/request_token"))).toBe(
             true,
         );
