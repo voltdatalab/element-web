@@ -901,6 +901,19 @@ void test("proof mode and HTTPS origin are validated even before OpenID is enabl
         );
 });
 
+function assertSessionIssued(
+    response: Answer,
+    calls: readonly { result?: ReturnType<ServiceSessions["issue"]> }[],
+): ReturnType<ServiceSessions["issue"]> {
+    const { session: token } = JSON.parse(response.text) as { session?: unknown };
+    assert.ok(typeof token === "string" && token.length > 0, "a successful POST must return a session token");
+    assert.equal(calls.length, 1, "a successful POST must issue one session for this request");
+    const issued = calls[0].result;
+    assert.ok(issued);
+    assert.ok(issued.token === token, "the POST must return the token issued for this request");
+    return issued;
+}
+
 for (const mode of ["off", "accept", "require"] as const) {
     void test(`session proof mode table: ${mode}`, async (t) => {
         const issue = t.mock.method(ServiceSessions.prototype, "issue");
@@ -921,8 +934,9 @@ for (const mode of ["off", "accept", "require"] as const) {
                 queries++;
                 return keys;
             });
-            const post = (token: string, proof?: string, body?: unknown) =>
-                call(
+            const post = async (token: string, proof?: string, body?: unknown) => {
+                const before = issue.mock.callCount();
+                const response = await call(
                     f.socketPath,
                     "POST",
                     "/clawdia/session",
@@ -931,6 +945,10 @@ for (const mode of ["off", "accept", "require"] as const) {
                     undefined,
                     proof === undefined ? {} : { "X-Element-Agents-Proof": proof },
                 );
+                const issued =
+                    response.status === 200 ? assertSessionIssued(response, issue.mock.calls.slice(before)) : undefined;
+                return { ...response, issued };
+            };
             const live: string[] = [];
             const device =
                 mode === "off"
@@ -939,21 +957,23 @@ for (const mode of ["off", "accept", "require"] as const) {
                           deviceId: "DEVICE",
                           deviceKey: person.devices.get("DEVICE")!.publicKey,
                       };
-            const check = (result: Answer, status: number, code?: string, bound?: BoundDevice): void => {
+            const check = (
+                result: Awaited<ReturnType<typeof post>>,
+                status: number,
+                code?: string,
+                bound?: BoundDevice,
+            ): void => {
                 assert.equal(result.status, status, result.text);
                 if (code) assert.equal(JSON.parse(result.text).error, code);
                 if (status !== 200) return;
-                const { session } = JSON.parse(result.text) as { session?: string };
-                if (!session) return;
-                assert.deepEqual(issue.mock.calls.at(-1)?.result, {
-                    token: session,
-                    session: {
-                        userId: person.userId,
-                        expiresAt: 1_700_000_000_000 + 900_000,
-                        ...(bound ? { device: bound } : {}),
-                    },
+                const { issued } = result;
+                assert.ok(issued);
+                assert.deepEqual(issued.session, {
+                    userId: person.userId,
+                    expiresAt: 1_700_000_000_000 + 900_000,
+                    ...(bound ? { device: bound } : {}),
                 });
-                live.push(session);
+                live.push(issued.token);
             };
             const logged = (message: string, offset: number): void => {
                 assert.deepEqual(f.logs.slice(offset), mode === "accept" ? [`Agent API session proof ${message}`] : []);
@@ -1039,7 +1059,10 @@ for (const mode of ["off", "accept", "require"] as const) {
                 check(await post(bad, sessionHeader(wrong, bad)), 403, "proof_invalid");
                 assert.equal((await call(f.socketPath, "GET", "/clawdia/session", `Bearer ${live[1]}`)).status, 401);
                 for (const session of live.slice(-8))
-                    check(await call(f.socketPath, "GET", "/clawdia/session", `Bearer ${session}`), 200);
+                    assert.equal(
+                        (await call(f.socketPath, "GET", "/clawdia/session", `Bearer ${session}`)).status,
+                        200,
+                    );
             }
             f.advance(60_000);
             check(await post(limited, valid(limited)), 401, "unauthorized");
@@ -1388,9 +1411,10 @@ void test("accept logs unavailable credentials and issues an unbound session", a
         };
         const expectFallback = async (reason: string): Promise<void> => {
             const offset = f.logs.length;
-            assert.equal((await post()).status, 200);
-            const issued = issue.mock.calls.at(-1)?.result;
-            assert.ok(issued);
+            const before = issue.mock.callCount();
+            const response = await post();
+            assert.equal(response.status, 200);
+            const issued = assertSessionIssued(response, issue.mock.calls.slice(before));
             assert.equal(issued.session.device, undefined);
             assert.deepEqual(f.logs.slice(offset), [`Agent API session proof proof_unavailable ${reason}`]);
         };
