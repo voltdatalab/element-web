@@ -7,7 +7,7 @@ Please see LICENSE in the repository root for full details.
 
 import { test, expect } from "../../element-web-test";
 
-test("keeps the agents center out of the user menu by default", async ({ page }) => {
+test("keeps the agents center out of the user menu by default", async ({ page, user: _user }) => {
     await page.getByRole("button", { name: "User menu" }).click();
     await expect(page.getByRole("menuitem", { name: "Agents center" })).toHaveCount(0);
 });

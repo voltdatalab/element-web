@@ -12,7 +12,7 @@ import { Button } from "@vector-im/compound-web";
 import { watchProofReadiness } from "../../AgentsWriteProof";
 import { Action } from "../../dispatcher/actions";
 import dis from "../../dispatcher/dispatcher";
-import { _t } from "../../languageHandler";
+import { _t, _td } from "../../languageHandler";
 import { UserTab } from "../views/dialogs/UserTab";
 import {
     AgentsCenterApi,
@@ -246,7 +246,7 @@ function AgentRecord({ api, detail }: { api: AgentsCenterApi; detail: AgentDetai
             tabs={[
                 new Tab(
                     "general",
-                    "clawdia_center|general",
+                    _td("clawdia_center|general"),
                     null,
                     fields([
                         [_t("clawdia_center|description"), detail.description],
@@ -258,7 +258,7 @@ function AgentRecord({ api, detail }: { api: AgentsCenterApi; detail: AgentDetai
                 ),
                 new Tab(
                     "model",
-                    "clawdia_center|model_account",
+                    _td("clawdia_center|model_account"),
                     null,
                     model ? (
                         fields([
@@ -278,7 +278,7 @@ function AgentRecord({ api, detail }: { api: AgentsCenterApi; detail: AgentDetai
                 ),
                 new Tab(
                     "factory",
-                    "clawdia_center|factory",
+                    _td("clawdia_center|factory"),
                     null,
                     factory ? (
                         fields([
@@ -299,7 +299,7 @@ function AgentRecord({ api, detail }: { api: AgentsCenterApi; detail: AgentDetai
                 ),
                 new Tab(
                     "delegations",
-                    "clawdia_center|delegations",
+                    _td("clawdia_center|delegations"),
                     null,
                     <Delegations key={detail.id} api={api} id={detail.id} />,
                 ),
