@@ -24,6 +24,7 @@ import type { MachineArtifact } from "./MachineArtifact.ts";
 import { ServiceCodexCredentials } from "./ServiceCodexCredentials.ts";
 import { refreshServiceCodex } from "./codexRefresh.ts";
 import { ARTIFACT_INSTRUCTIONS, artifactInstructionsEnabled } from "./artifactEvent.ts";
+import { instructionsUnavailable, type SoulDispatchPrototype } from "./soulDispatchPrototype.ts";
 
 /** The OAuth marker Pi 1.5.2 looks for anywhere in a key before applying its own Claude Code imitation. */
 const subscriptionMarker = "sk-ant-oat";
@@ -328,6 +329,7 @@ export class PiConversation {
     private readonly harness: Harness;
     private readonly authorize?: () => Promise<void>;
     private readonly usage?: ConversationUsage;
+    private readonly soulPrototype?: SoulDispatchPrototype;
     private prepare?: () => Promise<unknown>;
 
     public constructor(
@@ -335,8 +337,10 @@ export class PiConversation {
         authorize?: () => Promise<void>,
         prepare?: () => Promise<unknown>,
         usage?: ConversationUsage,
+        soulPrototype?: SoulDispatchPrototype,
     ) {
         this.usage = usage;
+        this.soulPrototype = soulPrototype;
         this.prepare = prepare;
         this.harness = harness;
         this.authorize = authorize;
@@ -357,6 +361,7 @@ export class PiConversation {
         usage?: ConversationUsage,
         delegation?: DelegationBinding,
         childTurns?: number,
+        soulPrototype?: SoulDispatchPrototype,
     ): Promise<PiConversation> {
         await authorize?.();
         const { models, provider } = installation(undefined, !!(delegation || childTurns));
@@ -383,6 +388,8 @@ export class PiConversation {
                 }),
             );
         if (authorize) guardRoomModels(models, authorize);
+        const soul = childTurns === undefined ? soulPrototype : undefined;
+        soul?.install(models);
         if (childTurns) await authorize?.();
         const harness = await Harness.open(await openNodeSqliteStorage(path), { models, registry }, BACKGROUND_CONTEXT);
         const artifacts = artifactInstructionsEnabled();
@@ -467,6 +474,7 @@ export class PiConversation {
                 authorize,
                 workspace ? (workspace.prepare ?? (() => workspace.machine.ensure())) : undefined,
                 usage,
+                soul,
             );
         } catch (error) {
             await harness.close(BACKGROUND_CONTEXT);
@@ -484,8 +492,17 @@ export class PiConversation {
         const root = await this.harness.root(BACKGROUND_CONTEXT);
         await this.authorize?.();
         this.usage?.begin(eventId);
+        const buildsBefore = this.soulPrototype?.failedBuilds;
+        this.soulPrototype?.begin(eventId);
         const submission = await root.submit({ type: "input", requestId: eventId, content: text }, BACKGROUND_CONTEXT);
         const settled = await submission.wait(BACKGROUND_CONTEXT);
+        if (
+            this.soulPrototype?.failedBuilds !== buildsBefore &&
+            settled.status === "unanswered" &&
+            settled.reason === "model_error" &&
+            settled.detail === instructionsUnavailable
+        )
+            throw new Error(instructionsUnavailable);
         if (settled.status !== "done" || settled.type !== "input") throw new Error("model_turn_failed");
         const answer = await root.commit((tx) => tx.entry(AssistantEntry, settled.answer), BACKGROUND_CONTEXT);
         const content = answer?.model

@@ -23,6 +23,7 @@ import {
     PiConversation,
     recordedConversationFile,
 } from "./pi.ts";
+import { turnFailureReply } from "./soulDispatchPrototype.ts";
 import { AgentMatrixClient, matrixFailure } from "./AgentMatrixClient.ts";
 import { homeserverRequest, keepCrossSigning, retryPause } from "./crossSigning.ts";
 import { tierModel, type ModelTiers } from "./modelTiers.ts";
@@ -608,12 +609,7 @@ export class AgentManager {
                     try {
                         answer = await conversation.reply(message.event_id, message.body);
                     } catch (error) {
-                        if (
-                            !(error instanceof Error) ||
-                            !["model_turn_failed", "model_answer_empty"].includes(error.message)
-                        )
-                            throw error;
-                        answer = "Agent response failed. Please send your message again to try another turn.";
+                        answer = turnFailureReply(error);
                     } finally {
                         endActivity?.();
                         this.executing.delete(agent.id);

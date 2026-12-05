@@ -19,6 +19,7 @@ import {
     PiConversation,
     recordedConversationFile,
 } from "./pi.ts";
+import { turnFailureReply } from "./soulDispatchPrototype.ts";
 import { isDecisionEdit, looksLikeDecision, type DelegationCommands } from "./DelegationCommands.ts";
 import type {
     RoomGrant,
@@ -383,13 +384,7 @@ export class RoomSharing {
                 try {
                     answer = await conversation.reply(message.event_id, this.prompt(message));
                 } catch (error) {
-                    if (
-                        !(error instanceof Error) ||
-                        !["model_turn_failed", "model_answer_empty"].includes(error.message)
-                    )
-                        throw error;
-                    // Persist terminal failures so replaying this event cannot block later room messages.
-                    answer = "Agent response failed. Please send your message again to try another turn.";
+                    answer = turnFailureReply(error);
                 }
                 if (!this.current(grant)) return;
                 this.store.roomAnswer(message, answer);
