@@ -85,7 +85,7 @@ export class FactoryChildren {
                 db.exec("BEGIN IMMEDIATE");
                 try {
                     db.prepare(
-                        "UPDATE delegations SET state='failed',refusal='execution_lost' WHERE agent_id=? AND id=? AND state='running'",
+                        "UPDATE delegations SET state='failed',refusal='execution_lost',finished_at=CAST(unixepoch('subsec')*1000 AS INTEGER) WHERE agent_id=? AND id=? AND state='running'",
                     ).run(this.agent, row.id);
                     if (row.approval_event_id) this.store.beginExecution(row.approval_event_id);
                     db.exec("COMMIT");
@@ -255,7 +255,7 @@ export class FactoryChildren {
             db.exec("BEGIN IMMEDIATE");
             try {
                 db.prepare(
-                    "UPDATE delegations SET state='failed',refusal='execution_lost' WHERE agent_id=? AND id=? AND state IN ('approved','running') AND approval_event_id IS ?",
+                    "UPDATE delegations SET state='failed',refusal='execution_lost',finished_at=CAST(unixepoch('subsec')*1000 AS INTEGER) WHERE agent_id=? AND id=? AND state IN ('approved','running') AND approval_event_id IS ?",
                 ).run(this.agent, id, approval ?? null);
                 if (approval) this.store.beginExecution(approval);
                 db.exec("COMMIT");

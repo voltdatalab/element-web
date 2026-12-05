@@ -374,3 +374,56 @@ void test("bound factory parent and child cannot open on legacy credentials befo
     });
     for (const k of ["parent", "child"]) await (await open(k)).close();
 });
+
+for (const phase of ["recovery", "execution"] as const) {
+    void test(`a lost child records its finish date during ${phase}`, async (t) => {
+        const dir = mkdtempSync(path.join(tmpdir(), "lost-child-date-"));
+        const store = new AgentStore(":memory:");
+        t.after(() => {
+            store.close();
+            rmSync(dir, { recursive: true, force: true });
+        });
+        const factory = await loadFactory(path.join(import.meta.dirname, "factories"), "principal");
+        const agent = store.create("@owner:test", "owner-request", "Agent", "");
+        const id = "a1b2c3d4";
+        const children = new FactoryChildren(store, agent.id, dir, factory, "test", async () => true);
+        assert.equal(
+            store.claimDelegation({
+                agentId: agent.id,
+                id,
+                requestEventId: "$request",
+                taskId: "task",
+                factoryId: factory.factory,
+                factoryHash: factory.hash,
+                role: "worker",
+                station: "station",
+                modelTier: "simple",
+                argsSha256: "test",
+                argumentsJson: "{}",
+                needsOwner: false,
+                preview: "",
+                inputsChars: 0,
+                evidenceChars: 0,
+                maxChildrenPerRequest: 1,
+                maxParallelChildren: 1,
+            }).kind,
+            "run",
+        );
+        const dates = () =>
+            store.database
+                .prepare("SELECT created_at, finished_at FROM delegations WHERE agent_id=? AND id=?")
+                .get(agent.id, id)!;
+        assert.equal(dates().finished_at, null);
+        if (phase === "recovery") await children.recover();
+        else await assert.rejects(children.run(id), /child_not_authorized/);
+        assert.equal(store.delegation(agent.id, id)?.state, "failed");
+        assert.equal(store.delegation(agent.id, id)?.refusal, "execution_lost");
+        const { created_at, finished_at } = dates();
+        assert.equal(typeof finished_at, "number");
+        assert.ok(Number(finished_at) >= Number(created_at));
+        // Reprocessing a terminal child keeps the date that was recorded during the transition.
+        await children.recover();
+        await assert.rejects(children.run(id), /child_not_authorized/);
+        assert.equal(dates().finished_at, finished_at);
+    });
+}
