@@ -90,12 +90,20 @@ export class CreateAgentViewModel extends BaseViewModel<CreateAgentSnapshot, Pro
             // act for the owner and expires within the hour, so the session's access token never leaves the client.
             // The OpenID gate asks for a new one on each attempt, because the API accepts a token once, waits for it at
             // most 30 s, and sends nothing once the dialog has closed.
-            const response = await fetchAgentsApi(this.props.matrixClient, "/clawdia/agents", {
+            const { response } = await fetchAgentsApi(this.props.matrixClient, "/clawdia/agents", {
                 headers: { "Content-Type": "application/json", "Idempotency-Key": this.request.key },
                 body: JSON.stringify({ name: this.request.name, description: this.request.description }),
                 signal: this.controller.signal,
             });
-            if (!response.ok) throw new Error("provisioning_failed");
+            if (!response.ok) {
+                const body = (await response.json().catch(() => ({}))) as { error?: string };
+                if (body.error === "client_outdated") {
+                    if (!this.controller.signal.aborted)
+                        this.snapshot.merge({ busy: false, error: _t("clawdia_openid|client_outdated") });
+                    return;
+                }
+                throw new Error("provisioning_failed");
+            }
             const result = (await response.json()) as { roomId: string; userId: string; status: string };
             if (result.status !== "ready" || !result.roomId?.startsWith("!") || !result.userId?.startsWith("@"))
                 throw new Error("invalid_response");

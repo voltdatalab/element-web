@@ -10,6 +10,7 @@ import { Avatar, Button, Link, Menu, MenuItem, Separator, Text } from "@vector-i
 import {
     ChatProblemIcon,
     DevicesIcon,
+    GridIcon,
     HomeIcon,
     LockIcon,
     SettingsIcon,
@@ -64,6 +65,7 @@ export interface UserMenuViewSnapshot {
     /**
      * A set of actions that the user can perform from the menu.
      */
+    agentsCenterLabel?: string;
     actions: Partial<{
         createAccount: boolean;
         signIn: boolean;
@@ -92,6 +94,7 @@ export declare interface UserMenuViewActions {
      * Called to change the view to the configured home page.
      */
     openHomePage: () => void;
+    openAgentsCenter?: () => void;
     /**
      * Called to open the link new device flow.
      */
@@ -134,6 +137,7 @@ export function UserMenuView({ vm, className }: UserMenuViewProps): JSX.Element 
         userStatus,
         setStatusViewModel,
         showUserStatus = true,
+        agentsCenterLabel,
     } = useViewModel(vm);
     const { translate: _t } = useI18n();
     const trigger = (
@@ -215,6 +219,9 @@ export function UserMenuView({ vm, className }: UserMenuViewProps): JSX.Element 
                 </section>
                 <Separator />
                 <section className={styles.actions}>
+                    {agentsCenterLabel && vm.openAgentsCenter && (
+                        <MenuItem Icon={GridIcon} label={agentsCenterLabel} onSelect={vm.openAgentsCenter} />
+                    )}
                     {actions.openHomePage && (
                         <MenuItem Icon={HomeIcon} label={_t("user_menu|open_home")} onSelect={vm.openHomePage} />
                     )}

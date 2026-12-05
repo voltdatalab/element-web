@@ -10,6 +10,14 @@ import { logger } from "matrix-js-sdk/src/logger";
 
 import { _t } from "./languageHandler";
 import SdkConfig from "./SdkConfig";
+import {
+    PROOF_HEADER,
+    SESSION_ROUTE,
+    sessionProofHeader,
+    sha256Base64Url,
+    WriteProofUnavailable,
+    type SigningFailure,
+} from "./AgentsWriteProof";
 
 /*
  * The only place where this Element asks the homeserver for a Matrix OpenID token.
@@ -59,7 +67,7 @@ export function refuseOpenIdToken(requester: OpenIdRequester): OpenIdTokenRefuse
 }
 
 /** The agents API routes that receive an OpenID token. Fatia 1 adds the session exchange, `/clawdia/session`. */
-const AGENTS_API_ROUTES = ["/clawdia/agents"] as const;
+const AGENTS_API_ROUTES = ["/clawdia/agents", SESSION_ROUTE] as const;
 export type AgentsApiRoute = (typeof AGENTS_API_ROUTES)[number];
 
 /** How long to wait for the homeserver's OpenID token before giving up on the request. */
@@ -72,7 +80,8 @@ const OPENID_TOKEN = /^[A-Za-z0-9._~+/=-]{1,512}$/;
 
 /**
  * POSTs `init.body` to `route` of this Element's own origin with a new OpenID token in `Authorization: MatrixOpenID`.
- * Each call asks the homeserver for a new token, because the agents API accepts a token once.
+ * Each call asks the homeserver for a new token, because the agents API accepts a token once. Signing failure
+ * is reported separately from the exchange response so the client can explain a refusal in require mode.
  * @throws when no valid token arrives within {@link OPENID_TIMEOUT_MS}, or `init.signal` aborted while it was awaited;
  * nothing is sent to the agents API then.
  */
@@ -80,20 +89,34 @@ export async function fetchAgentsApi(
     client: MatrixClient,
     route: AgentsApiRoute,
     init: { headers?: Record<string, string>; body: string; signal: AbortSignal },
-): Promise<Response> {
+): Promise<{ response: Response; signingFailure?: SigningFailure }> {
     if (!(AGENTS_API_ROUTES as readonly string[]).includes(route)) throw new OpenIdTokenRefusedError("unlisted_route");
+    if (route === SESSION_ROUTE && init.body !== "") throw new Error("invalid_session_body");
+    init.signal.throwIfAborted();
     const token = await within(requestToken(client), OPENID_TIMEOUT_MS);
     init.signal.throwIfAborted();
     const headers: Record<string, string> = {};
     for (const [name, value] of Object.entries(init.headers ?? {}))
-        if (name.toLowerCase() !== "authorization") headers[name] = value;
+        if (!["authorization", PROOF_HEADER.toLowerCase()].includes(name.toLowerCase())) headers[name] = value;
     headers["Authorization"] = `MatrixOpenID ${token}`;
-    return fetch(route, {
+    let signingFailure: SigningFailure | undefined;
+    if (route === SESSION_ROUTE) {
+        try {
+            headers[PROOF_HEADER] = await sessionProofHeader(client, await sha256Base64Url(token));
+        } catch (error) {
+            signingFailure = error instanceof WriteProofUnavailable ? error.reason : "signing_failed";
+            logger.warn("Could not sign an agents session exchange", signingFailure);
+        }
+        init.signal.throwIfAborted();
+    }
+    const response = await fetch(route, {
         method: "POST",
         headers,
         body: init.body,
+        redirect: "error",
         signal: AbortSignal.any([init.signal, AbortSignal.timeout(AGENTS_API_TIMEOUT_MS)]),
     });
+    return { response, signingFailure };
 }
 
 /** Marks the token requests `fetchAgentsApi` makes; `guardOpenIdFetch` removes it before the request leaves. */

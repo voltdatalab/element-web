@@ -1,0 +1,60 @@
+/*
+Copyright 2026 Volt Data Lab
+
+SPDX-License-Identifier: AGPL-3.0-only
+Please see LICENSE in the repository root for full details.
+*/
+
+.page {
+    box-sizing: border-box;
+    width: 100%;
+    overflow: auto;
+    padding: clamp(16px, 4vw, 40px);
+}
+
+.tableWrapper {
+    overflow-x: auto;
+}
+
+.table {
+    border-collapse: collapse;
+    width: 100%;
+    text-align: start;
+}
+
+.table th,
+.table td {
+    border-bottom: 1px solid var(--cpd-color-border-subtle-primary);
+    padding: 12px;
+    text-align: start;
+}
+
+.fields {
+    margin: 12px 0;
+}
+
+.fields > div {
+    display: grid;
+    grid-template-columns: minmax(100px, 1fr) minmax(0, 3fr);
+    gap: 12px;
+    padding: 8px 0;
+}
+
+.fields dt {
+    font-weight: 600;
+}
+
+.fields dd {
+    margin: 0;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+}
+
+.delegation {
+    padding: 8px;
+}
+
+.delegation pre {
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+}

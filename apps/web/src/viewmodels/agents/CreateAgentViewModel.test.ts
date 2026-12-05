@@ -84,6 +84,18 @@ describe("CreateAgentViewModel", () => {
         expect(sessionStorage.length).toBe(0);
     });
 
+    it("asks for a reload when the API reports client_outdated without losing the request", async () => {
+        vi.stubGlobal(
+            "fetch",
+            vi.fn(async () => Response.json({ error: "client_outdated" }, { status: 400 })),
+        );
+        vm.setName("Analista");
+        await vm.submit();
+        expect(vm.getSnapshot()).toMatchObject({ busy: false, error: "clawdia_openid|client_outdated" });
+        expect(sessionStorage.length).toBe(1);
+        expect(joinRoom).not.toHaveBeenCalled();
+    });
+
     it("recovers the exact request after a failure and dialog reopening", async () => {
         const fetch = vi.fn().mockResolvedValue({ ok: false });
         vi.stubGlobal("fetch", fetch);

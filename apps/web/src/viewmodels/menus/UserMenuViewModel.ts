@@ -17,6 +17,7 @@ import { UserTab } from "../../components/views/dialogs/UserTab";
 import FeedbackDialog from "../../components/views/dialogs/FeedbackDialog";
 import { shouldShowFeedback } from "../../utils/Feedback";
 import { getHomePageUrl } from "../../utils/pages";
+import { _t } from "../../languageHandler";
 import SdkConfig from "../../SdkConfig";
 import type { MatrixClient } from "matrix-js-sdk/src/matrix";
 import { clearAllUserStatus } from "../../utils/userStatus";
@@ -58,6 +59,10 @@ export class UserMenuViewModel
             avatarUrl,
             expanded: !isPanelCollapsed,
             showAvatar: isAuthenticated,
+            agentsCenterLabel:
+                isAuthenticated && SdkConfig.get("clawdia_agents_center") === true
+                    ? _t("clawdia_center|title")
+                    : undefined,
             userStatus: ownProfileStore.userStatus,
             showUserStatus: SettingsStore.getValue("feature_user_status") && isAuthenticated,
             setStatusViewModel,
@@ -113,6 +118,11 @@ export class UserMenuViewModel
     public readonly signIn = (): void => {
         this.setOpen(false);
         this.dispatcher.dispatch({ action: "start_login" });
+    };
+
+    public readonly openAgentsCenter = (): void => {
+        this.setOpen(false);
+        this.dispatcher.dispatch({ action: Action.ViewAgentsCenter });
     };
 
     public readonly openHomePage = (): void => {

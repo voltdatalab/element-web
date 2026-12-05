@@ -50,6 +50,7 @@ function network(): { calls: Call[]; fetch: typeof globalThis.fetch } {
                 matrix_server_name: "hs.test",
                 expires_in: 3600,
             });
+        if (url === "/clawdia/session") return json(200, {});
         if (url === "/clawdia/agents") return json(200, { status: "ready" });
         return json(404, { errcode: "M_UNRECOGNIZED", error: "Unrecognized request" });
     };
@@ -77,7 +78,7 @@ describe("OpenIdGate", () => {
             headers: { "Content-Type": "application/json", "Idempotency-Key": "request-1", ...headers },
             body: JSON.stringify({ name: "Analista" }),
             signal: new AbortController().signal,
-        });
+        }).then(({ response }) => response);
 
     describe("agent creation", () => {
         it("gets a new token from the homeserver, which only the agents API receives", async () => {
@@ -118,7 +119,7 @@ describe("OpenIdGate", () => {
         });
 
         it("refuses a route that is not on its list, without asking the homeserver", async () => {
-            for (const route of ["/clawdia/session", "/elsewhere", "//attacker.example/clawdia/agents"]) {
+            for (const route of ["/clawdia/session/", "/elsewhere", "//attacker.example/clawdia/agents"]) {
                 await expect(
                     fetchAgentsApi(sessionClient(), route as AgentsApiRoute, {
                         body: "{}",
@@ -126,6 +127,62 @@ describe("OpenIdGate", () => {
                     }),
                 ).rejects.toBeInstanceOf(OpenIdTokenRefusedError);
             }
+            expect(net.calls).toEqual([]);
+        });
+    });
+
+    describe("opening an agents session", () => {
+        const exchange = (client: MatrixClient, body = "") =>
+            fetchAgentsApi(client, "/clawdia/session", {
+                body,
+                signal: new AbortController().signal,
+                headers: { "x-element-agents-proof": "forged", "Authorization": "ignored" },
+            });
+
+        it("signs without local verification and gives the signer only the digest", async () => {
+            const client = sessionClient();
+            vi.spyOn(client, "getDeviceId").mockReturnValue("DEVICE");
+            const signature = "A".repeat(86);
+            const sign = vi.fn(async (_text: string) => ({
+                asJSON: () =>
+                    JSON.stringify({
+                        [OWNER]: { "ed25519:master": "g".repeat(86), "ed25519:DEVICE": signature },
+                    }),
+            }));
+            const trust = vi.fn(() => ({ crossSigningVerified: false }));
+            vi.spyOn(client, "getCrypto").mockReturnValue({
+                olmMachine: { sign },
+                getDeviceVerificationStatus: trust,
+            } as unknown as ReturnType<MatrixClient["getCrypto"]>);
+            const result = await exchange(client);
+            expect(result.response.ok).toBe(true);
+            expect(result.signingFailure).toBeUndefined();
+            expect(trust).not.toHaveBeenCalled();
+            expect(sign).toHaveBeenCalledOnce();
+            const text = String(sign.mock.calls[0]);
+            expect(text).not.toContain("MintedOpenIdToken1");
+            const [, , digest] = text.split("\n");
+            expect(net.calls.at(-1)?.headers.get("X-Element-Agents-Proof")).toBe(`v1.${digest}.${signature}.DEVICE`);
+        });
+
+        it("sends the exchange without proof when the signer throws, and preserves the reason", async () => {
+            const client = sessionClient();
+            vi.spyOn(client, "getDeviceId").mockReturnValue("DEVICE");
+            vi.spyOn(client, "getCrypto").mockReturnValue({
+                olmMachine: {
+                    sign: () => {
+                        throw new Error("SDK error");
+                    },
+                },
+            } as unknown as ReturnType<MatrixClient["getCrypto"]>);
+            const result = await exchange(client);
+            expect(result.response.ok).toBe(true);
+            expect(result.signingFailure).toBe("signing_failed");
+            expect(net.calls.at(-1)?.headers.has("X-Element-Agents-Proof")).toBe(false);
+        });
+
+        it("does not ask for a token for a nonempty exchange", async () => {
+            await expect(exchange(sessionClient(), "{}")).rejects.toThrow("invalid_session_body");
             expect(net.calls).toEqual([]);
         });
     });
@@ -293,6 +350,15 @@ describe("nothing else in this Element asks for a Matrix OpenID token", () => {
         expect(found.get("apps/web/src/OpenIdGate.ts")?.some((line) => line.includes("openid/request_token"))).toBe(
             true,
         );
+    });
+
+    it("only lets the gate invoke the session proof signer", () => {
+        const roots = ["apps/web/src", ...each("packages", "src"), ...each("modules", "src")];
+        const files = roots.flatMap((root) => sources(path.join(repository, root)));
+        const importers = files
+            .filter((file) => /\bsessionProofHeader\b/.test(readFileSync(file, "utf8")))
+            .map((file) => path.relative(repository, file));
+        expect(importers.sort()).toEqual(["apps/web/src/AgentsWriteProof.ts", "apps/web/src/OpenIdGate.ts"]);
     });
 
     it("finds that matrix-js-sdk asks only through MatrixClient.getOpenIdToken, which the guard covers", () => {

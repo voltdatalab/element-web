@@ -844,6 +844,16 @@ export default class MatrixChat extends React.PureComponent<IProps, IState> {
             case "view_welcome_page":
                 this.viewWelcome();
                 break;
+            case Action.ViewAgentsCenter:
+                if (
+                    SdkConfig.get("clawdia_agents_center") === true &&
+                    this.isLoggedInViewPageDisplayed() &&
+                    !MatrixClientPeg.get()?.isGuest()
+                ) {
+                    this.setState({ currentRoomId: null, currentUserId: null, page_type: PageType.AgentsCenter });
+                    this.notifyNewScreen("agents");
+                }
+                break;
             case Action.ViewHomePage:
                 this.viewHome(payload.justRegistered);
                 break;
@@ -1931,6 +1941,8 @@ export default class MatrixChat extends React.PureComponent<IProps, IState> {
             dis.dispatch({
                 action: "view_welcome_page",
             });
+        } else if (screen === "agents" && SdkConfig.get("clawdia_agents_center") === true) {
+            dis.fire(Action.ViewAgentsCenter);
         } else if (screen === "home") {
             dis.dispatch({
                 action: Action.ViewHomePage,

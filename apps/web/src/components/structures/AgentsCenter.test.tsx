@@ -1,0 +1,152 @@
+/*
+Copyright 2026 Volt Data Lab
+
+SPDX-License-Identifier: AGPL-3.0-only
+Please see LICENSE in the repository root for full details.
+*/
+
+// @vitest-environment happy-dom
+
+import React from "react";
+import { cleanup, fireEvent, render, screen } from "test-utils-rtl";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createClient } from "matrix-js-sdk/src/matrix";
+
+import AgentsCenter from "./AgentsCenter";
+import { AgentsCenterApi } from "../../viewmodels/agents/AgentsCenterApi";
+import { fetchAgentsApi } from "../../OpenIdGate";
+
+vi.mock("../../OpenIdGate", () => ({ fetchAgentsApi: vi.fn() }));
+vi.mock("./TabbedView", () => ({
+    default: ({
+        tabs,
+        activeTabId,
+        onChange,
+    }: {
+        tabs: { id: string; label: string; body: React.ReactNode }[];
+        activeTabId: string;
+        onChange: (id: string) => void;
+    }) => (
+        <>
+            {tabs.map((tab) => (
+                <button key={tab.id} onClick={() => onChange(tab.id)}>
+                    {tab.label}
+                </button>
+            ))}
+            {tabs.find((tab) => tab.id === activeTabId)?.body}
+        </>
+    ),
+    Tab: class {
+        public constructor(
+            public id: string,
+            public label: string,
+            public icon: null,
+            public body: React.ReactNode,
+        ) {}
+    },
+    TabLocation: { TOP: "top" },
+}));
+
+const userId = "@owner:test";
+const client = createClient({ baseUrl: "https://matrix.test", userId });
+const first = `eas1_${"A".repeat(43)}`;
+const next = `eas1_${"B".repeat(43)}`;
+const exchange = (session: string) => ({ response: Response.json({ session, userId, expiresIn: 900 }) });
+const summary = {
+    id: "agent1",
+    name: "One",
+    status: "ready",
+    model: "configured",
+    factory: null,
+    createdBy: userId,
+    activeDelegations: 1,
+};
+
+afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    vi.mocked(fetchAgentsApi).mockReset();
+});
+
+describe("agents center", () => {
+    it("lists the agents and shows the API's detail and owner task", async () => {
+        vi.mocked(fetchAgentsApi).mockResolvedValueOnce(exchange(first));
+        const fetch = vi.fn(async (path: string) => {
+            if (path.endsWith("/delegations"))
+                return Response.json({
+                    delegations: [
+                        {
+                            id: "child",
+                            role: "worker",
+                            station: "station",
+                            tier: "simple",
+                            state: "awaiting_owner",
+                            waitingForApproval: true,
+                            createdAt: null,
+                            finishedAt: null,
+                            preview: "",
+                            task: '{"work":"owner only"}',
+                        },
+                    ],
+                });
+            if (path.endsWith("/agent1"))
+                return Response.json({
+                    ...summary,
+                    owner: userId,
+                    description: "Agent description",
+                    model: null,
+                    createdAt: null,
+                });
+            return Response.json({ agents: [summary] });
+        });
+        vi.stubGlobal("fetch", fetch);
+        render(<AgentsCenter client={client} />);
+        fireEvent.click(await screen.findByRole("button", { name: "One" }));
+        expect(await screen.findByText("Agent description")).toBeTruthy();
+        fireEvent.click(screen.getByRole("button", { name: "clawdia_center|delegations" }));
+        expect(await screen.findByText('{"work":"owner only"}')).toBeTruthy();
+        expect(fetch.mock.calls.map(([path]) => path)).toEqual([
+            "/clawdia/agents",
+            "/clawdia/agents/agent1",
+            "/clawdia/agents/agent1/delegations",
+        ]);
+        expect(fetchAgentsApi).toHaveBeenCalledOnce();
+    });
+
+    it("renew the session on a 401 from a restarted API and retry the read once", async () => {
+        vi.mocked(fetchAgentsApi).mockResolvedValueOnce(exchange(first)).mockResolvedValueOnce(exchange(next));
+        const fetch = vi
+            .fn()
+            .mockResolvedValueOnce(new Response(null, { status: 401 }))
+            .mockResolvedValueOnce(Response.json({ agents: [summary] }));
+        vi.stubGlobal("fetch", fetch);
+        const api = new AgentsCenterApi(client);
+        expect(await api.agents(new AbortController().signal)).toEqual([summary]);
+        expect(fetch.mock.calls.map(([, init]) => init.headers.Authorization)).toEqual([
+            `Bearer ${first}`,
+            `Bearer ${next}`,
+        ]);
+    });
+
+    it("exchanges before the next read when its local session expired", async () => {
+        vi.mocked(fetchAgentsApi).mockResolvedValueOnce(exchange(first)).mockResolvedValueOnce(exchange(next));
+        const fetch = vi.fn(async () => Response.json({ agents: [] }));
+        vi.stubGlobal("fetch", fetch);
+        const now = vi.spyOn(Date, "now").mockReturnValue(0);
+        const api = new AgentsCenterApi(client);
+        await api.agents(new AbortController().signal);
+        now.mockReturnValue(900_000);
+        await api.agents(new AbortController().signal);
+        expect(fetchAgentsApi).toHaveBeenCalledTimes(2);
+    });
+
+    it("explains the signing problem when require reports client_outdated", async () => {
+        vi.mocked(fetchAgentsApi).mockResolvedValueOnce({
+            response: Response.json({ error: "client_outdated" }, { status: 400 }),
+            signingFailure: "no_crypto",
+        });
+        render(<AgentsCenter client={client} />);
+        expect((await screen.findByRole("alert")).textContent).toContain("Encryption must be available");
+    });
+});

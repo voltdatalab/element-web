@@ -60,6 +60,7 @@ export enum Action {
     /**
      * Navigates to app home
      */
+    ViewAgentsCenter = "view_agents_center",
     ViewHomePage = "view_home_page",
 
     /**

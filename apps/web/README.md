@@ -8,7 +8,7 @@ Um token OpenID prova a conta a quem o tiver, por uma hora, e não diz a quem se
 
 O único ponto de controle é `src/OpenIdGate.ts`:
 
-- `fetchAgentsApi` pede ao homeserver um token novo para um único pedido a uma rota da API de agentes que esteja na lista. Hoje a lista só tem `POST /clawdia/agents`; a fatia 1 acrescenta `/clawdia/session`. O token vai no `Authorization` desse pedido e não volta para quem chamou.
+- `fetchAgentsApi` pede ao homeserver um token novo para um único pedido a uma rota da API de agentes que esteja na lista. A lista tem `POST /clawdia/agents` e `POST /clawdia/session`. O token vai no `Authorization` desse pedido e não volta para quem chamou.
 - `guardOpenIdFetch` fica na frente do `fetch` do cliente Matrix da sessão (`src/utils/createMatrixClient.ts`). Um pedido a `…/openid/request_token` que não venha de `fetchAgentsApi` recebe `403 M_FORBIDDEN` sem chegar ao homeserver, qualquer que seja a grafia do caminho: maiúsculas, barras repetidas, `.` e `..`, e até três camadas de codificação `%`, mesmo com um `%` inválido em outro ponto do caminho. Isso vale para `MatrixClient.getOpenIdToken()` chamado de qualquer lugar: módulos, dependências e o Element Call como componente React (`feature_element_call_react`). A permissão é um cabeçalho com valor aleatório, que só existe enquanto o pedido de `fetchAgentsApi` está em andamento. O guarda o remove antes de o pedido sair.
 - Os pontos que pediam token agora recusam com `refuseOpenIdToken`, sem contatar o homeserver:
 
@@ -214,3 +214,11 @@ Modules are extensions that can add or modify Element Web's functionality. They 
 
 - Built using the [`@element-hq/element-web-module-api`](https://github.com/element-hq/element-web/tree/develop/packages/module-api)
 - Loaded in EW via [config.json](../../docs/config.md#modules)
+
+## Central de agentes
+
+`clawdia_agents_center: true` no `config.json` mostra a Central de agentes no menu do usuário.
+O padrão é desligado. A central abre na área principal e usa a sessão curta da API, renovada por uma
+nova troca OpenID quando expira ou o serviço reinicia. A prova da troca é assinada pela sessão Matrix
+quando o SDK oferece o assinante do dispositivo. O formulário de criação continua usando um token
+OpenID por pedido com a chave de idempotência.
