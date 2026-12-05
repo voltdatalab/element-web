@@ -1207,3 +1207,42 @@ void test("central reads require the owner's short session and project only thei
         await f.close();
     }
 });
+
+void test("the central flag is off by default and accepts only 0 or 1", () => {
+    assert.equal(agentEnvironment({}).central, false);
+    assert.equal(agentEnvironment({ ELEMENT_AGENTS_CENTRAL: "0" }).central, false);
+    assert.equal(agentEnvironment({ ELEMENT_AGENTS_CENTRAL: "1" }).central, true);
+    for (const value of ["", "on", "true", " 1", "2"])
+        assert.throws(() => agentEnvironment({ ELEMENT_AGENTS_CENTRAL: value }), /central_flag_invalid/);
+});
+
+void test("with central disabled the four reads are indistinguishable from a missing route", async () => {
+    const f = await openIdFixture();
+    try {
+        const createAgent = await create(f, `MatrixOpenID ${f.mint("@owner:test")}`);
+        assert.equal(createAgent.status, 200);
+        const id = JSON.parse(createAgent.text).id as string;
+        const { status, session } = await f.exchange();
+        assert.equal(status, 200);
+        const bearer = `Bearer ${session}`;
+        const missing = await call(f.socketPath, "GET", "/no-such-route");
+        assert.equal(missing.status, 404);
+        for (const route of [
+            "/clawdia/workspace",
+            "/clawdia/agents",
+            `/clawdia/agents/${id}`,
+            `/clawdia/agents/${id}/delegations`,
+        ]) {
+            for (const auth of [undefined, bearer]) {
+                const result = await call(f.socketPath, "GET", route, auth);
+                assert.equal(result.status, missing.status);
+                assert.deepEqual(result.headers, { ...missing.headers, date: result.headers.date });
+                assert.equal(result.text, missing.text);
+            }
+        }
+        assert.equal((await call(f.socketPath, "GET", "/clawdia/session", bearer)).status, 200);
+        assert.equal((await call(f.socketPath, "DELETE", "/clawdia/session", bearer)).status, 204);
+    } finally {
+        await f.close();
+    }
+});

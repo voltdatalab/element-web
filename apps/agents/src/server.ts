@@ -113,6 +113,7 @@ export interface AgentHttpOptions {
      * session, and no `/clawdia/session`.
      */
     openid?: { homeserver: string; sessionProof?: SessionProof };
+    /** Present only while the central reads are enabled. */
     central?: CentralInstallation;
     /** Clock of sessions, spent tokens and request limits, in milliseconds. */
     now?: () => number;
@@ -336,7 +337,7 @@ export function createAgentHttpServer(
     return createServer(async (request, response) => {
         if (request.url === "/health" && request.method === "GET") return send(response, 200, { status: "ready" });
         if (request.url === SESSION_PATH && options.openid) return session(request, response);
-        if (request.method === "GET" && options.openid && request.url) {
+        if (request.method === "GET" && options.openid && options.central && request.url) {
             const url = request.url;
             if (
                 url === "/clawdia/workspace" ||
@@ -355,7 +356,6 @@ export function createAgentHttpServer(
                         : send(response, 200, result);
                 } catch {
                     console.error("Agent API central read failed");
-                    // TODO(design-Q7): Confirm the fixed failure code for an unavailable central read.
                     return refuse(response, { status: 503, error: "read_unavailable" });
                 }
             }
@@ -405,7 +405,10 @@ export function agentEnvironment(env: NodeJS.ProcessEnv = process.env): {
     allowed: ReadonlySet<string>;
     stateDir: string;
     openid: boolean;
+    central: boolean;
 } {
+    const central = env.ELEMENT_AGENTS_CENTRAL ?? "0";
+    if (central !== "0" && central !== "1") throw new Error("central_flag_invalid");
     return {
         allowed: new Set(
             (env.ELEMENT_AGENTS_ALLOWED_USERS ?? env.CLAWDIA_ALLOWED_USERS ?? "").split(",").filter(Boolean),
@@ -414,6 +417,7 @@ export function agentEnvironment(env: NodeJS.ProcessEnv = process.env): {
             env.ELEMENT_AGENTS_STATE_DIR ?? env.CLAWDIA_STATE_DIR ?? env.ELEMENT_AGENTS_DEFAULT_STATE_DIR ?? "./state",
         ),
         openid: env.ELEMENT_AGENTS_OPENID === "1",
+        central: central === "1",
     };
 }
 
@@ -432,7 +436,7 @@ export async function main(): Promise<void> {
     const serverName = process.env.MATRIX_SERVER_NAME;
     const adminToken = process.env.MATRIX_ADMIN_TOKEN;
     const model = process.env.PI_MODEL;
-    const { allowed, stateDir, openid } = agentEnvironment();
+    const { allowed, stateDir, openid, central } = agentEnvironment();
     const sessionProof = readSessionProof(process.env);
     if (!homeserver || !serverName || !adminToken || !model || !allowed.size) throw new Error("service_not_configured");
     const { models, provider } = createInstallationModels();
@@ -479,20 +483,24 @@ export async function main(): Promise<void> {
         openid
             ? {
                   openid: { homeserver, sessionProof },
-                  central: {
-                      provider,
-                      model,
-                      tiers: modelTiers,
-                      factories,
-                      authMode:
-                          provider === "anthropic"
-                              ? process.env.PI_ANTHROPIC_AUTH || "api_key"
-                              : provider === "openai-codex"
-                                ? "oauth"
-                                : "api_key",
-                      // TODO(design-Q2): Confirm where operators configure the public account label.
-                      accountLabel: process.env.ELEMENT_AGENTS_ACCOUNT_LABEL ?? null,
-                  },
+                  ...(central
+                      ? {
+                            central: {
+                                provider,
+                                model,
+                                tiers: modelTiers,
+                                factories,
+                                authMode:
+                                    provider === "anthropic"
+                                        ? process.env.PI_ANTHROPIC_AUTH || "api_key"
+                                        : provider === "openai-codex"
+                                          ? "oauth"
+                                          : "api_key",
+                                // TODO(design-Q2): Confirm where operators configure the public account label.
+                                accountLabel: process.env.ELEMENT_AGENTS_ACCOUNT_LABEL ?? null,
+                            },
+                        }
+                      : {}),
               }
             : {},
     );

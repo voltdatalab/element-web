@@ -52,9 +52,11 @@ O access token da sessão Matrix age pela pessoa em tudo; a API só precisa sabe
 
 **Sessão do serviço.** Formato `eas1_` seguido de 32 bytes aleatórios em base64url, nunca confundível com um token Matrix. Vale 15 minutos a partir da troca e não é renovada: o cliente troca um token OpenID novo. Fica só na memória do processo, pelo SHA-256; nada vai para o diretório de estado. Um reinício ou uma nova réplica encerra todas, e o cliente troca de novo. Cada pessoa tem até 8 sessões vivas (uma por aba, grosso modo); a nona encerra a mais antiga. Encerrar (`DELETE`) nunca é limitado. A sessão serve às rotas de leitura da central de agentes (fatia 1) e **nunca cria agentes**. Ela também nunca chega ao homeserver: apresentada como `Bearer` em `POST /clawdia/agents` ou como `MatrixOpenID` em qualquer rota, é recusada com `401` antes da consulta.
 
-**Limites por pessoa.** Contados depois da verificação, em memória (um reinício os zera), e respondidos com `429 {"error":"rate_limited"}` e `Retry-After` em segundos. Um pedido barrado pelo limite não gasta o token OpenID. Na criação, só conta o pedido que insere um agente novo. A repetição de uma criação que a pessoa já fez (mesma `Idempotency-Key`) não toma nada do limite: a API confere isso antes de cobrar, então um reenvio em sequência recebe a mesma resposta `200` mesmo com o limite esgotado. Corpo inválido toma um pedido e o devolve no fim. Conflito (mesma `Idempotency-Key` com outro corpo) não toma nada, porque a chave já existe e conta como repetição antes do limite; responde `409`. Reenvios **simultâneos** do primeiro pedido, antes de ele inserir o agente, ainda contam como criações novas até um deles inserir; com menos créditos do que reenvios, algum pode receber um `429` passageiro. O token continua de uso único: um pedido que não criou nada também o gasta.
+**Limites por pessoa.** Contados depois da verificação, em memória (um reinício os zera), e respondidos com `429 {"error":"rate_limited"}` e `Retry-After` em segundos. Na criação, o 429 do limite de criações chega antes do gasto do token e só conta o pedido que insere um agente novo. A repetição de uma criação que a pessoa já fez (mesma `Idempotency-Key`) não toma nada do limite: a API confere isso antes de cobrar, então um reenvio em sequência recebe a mesma resposta `200` mesmo com o limite esgotado. Corpo inválido toma um pedido e o devolve no fim. Conflito (mesma `Idempotency-Key` com outro corpo) não toma nada, porque a chave já existe e conta como repetição antes do limite; responde `409`. Reenvios **simultâneos** do primeiro pedido, antes de ele inserir o agente, ainda contam como criações novas até um deles inserir; com menos créditos do que reenvios, algum pode receber um `429` passageiro. O token continua de uso único: um pedido que não criou nada também o gasta.
 
-**Tokens gastos por pessoa.** Como corpo inválido, conflito e repetição gastam o token sem gastar o limite, o registro de tokens usados tem uma cota por pessoa: até 512 tokens vivos (os limites de troca e de criação aceitam uns 90 em 65 minutos). Quem enche a sua cota, sozinho ou entregando tokens a outra pessoa, recebe `429` na criação e na troca, com `Retry-After` até o seu token mais antigo vencer (até 65 minutos), e o token recusado não fica gasto. As outras pessoas não são afetadas. Só pessoas da lista gastam tokens, então o registro guarda no máximo 512 por pessoa da lista. Até a revisão 2 a cota era única para todos (4096): uma pessoa da lista enchia o registro com pedidos inválidos e trancava a criação e a troca de todas por 65 minutos.
+**Limite de trocas por pessoa.** O limite de `POST /clawdia/session` é aplicado depois de registrar o token na cota de tokens gastos e decidir a prova. Um 429 do limite de trocas deixa o token gasto. Em `require`, uma prova recusada após a identificação gasta o token, sem contar no limite de trocas.
+
+**Cota de tokens gastos por pessoa.** A cota é compartilhada entre criação e troca. Repetições e criações com corpo inválido podem gastar tokens sem consumir o limite de criações. O registro aceita até 512 tokens vivos (os limites de troca e de criação aceitam uns 90 em 65 minutos). Quem enche a sua cota, sozinho ou entregando tokens a outra pessoa, recebe `429` na criação e na troca, com `Retry-After` até o seu token mais antigo vencer (até 65 minutos), e o token recusado não fica gasto. As outras pessoas não são afetadas. Só pessoas da lista gastam tokens, então o registro guarda no máximo 512 por pessoa da lista. Até a revisão 2 a cota era única para todos (4096): uma pessoa da lista enchia o registro com pedidos inválidos e trancava a criação e a troca de todas por 65 minutos.
 
 | O quê                                   | Limite                                 |
 | --------------------------------------- | -------------------------------------- |
@@ -509,12 +511,16 @@ O override usa o socket canônico `/run/firecracker-lab/worker.sock` dentro do c
 
 ## Central de agentes, fatia 1
 
-Com `ELEMENT_AGENTS_OPENID=1`, a central usa a sessão curta (`Authorization: Bearer eas1_…`) para:
+Com `ELEMENT_AGENTS_OPENID=1` e `ELEMENT_AGENTS_CENTRAL=1`, a central usa a sessão curta (`Authorization: Bearer eas1_…`) para:
 
 - `GET /clawdia/workspace` — identidade da sessão.
 - `GET /clawdia/agents` — lista de agentes do dono, com modelo configurado, factory, autor e contagem de execuções ativas.
 - `GET /clawdia/agents/{id}` — ficha, incluindo configuração de modelo, modelos observados na DM e identificação dos manifestos.
 - `GET /clawdia/agents/{id}/delegations` — filhos, estado, datas e encargo do dono. A prévia vem vazia.
+
+`ELEMENT_AGENTS_CENTRAL` ausente ou igual a `0` mantém as quatro rotas em 404. Somente `1` habilita as leituras.
+Qualquer outro valor impede a partida. A troca, a consulta e o encerramento da sessão continuam sob
+`ELEMENT_AGENTS_OPENID`, independentemente da flag da central.
 
 O limite de leitura é compartilhado com `GET /clawdia/session`. Uma ficha fora do alcance do dono responde 404.
 A metadata de criação e as datas das delegações anteriores à migração ficam vazias. A versão da fatia 0 consegue
@@ -539,7 +545,10 @@ entrada por até 30 minutos sem leitura. A API não mantém cache das chaves.
 
 Ordem proposta de ativação:
 
-1. Publicar a API com `ELEMENT_AGENTS_OPENID=1` e prova em `off`. Publicar o web com `clawdia_agents_center` omitida.
-2. Configurar a origem HTTPS e usar `accept`. Conferir a consulta de chaves pelo nginx e ativar a flag da central para o piloto.
-3. Conferir os resultados em `accept`, incluindo navegadores iOS e Android. Passar a `require` somente após essa validação e aprovação.
-4. Em caso de volta do web, pôr antes a API em `accept`. Para voltar a API à fatia 0, desabilitar a flag da central e manter `ELEMENT_AGENTS_OPENID=1`.
+Cada passo de publicação e ativação requer aval próprio.
+
+1. Publicar a API com `ELEMENT_AGENTS_OPENID=1`, deixando `ELEMENT_AGENTS_CENTRAL` e `ELEMENT_AGENTS_SESSION_PROOF` ausentes. Publicar o web com `clawdia_agents_center` omitida.
+2. Configurar `ELEMENT_AGENTS_PUBLIC_ORIGIN` com a origem HTTPS do web e pôr `ELEMENT_AGENTS_SESSION_PROOF=accept`. Validar a consulta de chaves na cadeia nginx.
+3. Ligar `ELEMENT_AGENTS_CENTRAL=1` e, no web, `clawdia_agents_center: true` para o piloto. Em `accept`, a API admite a leitura com sessão sem vínculo com um dispositivo.
+4. Conferir os resultados em `accept`, incluindo navegadores iOS e Android. Passar a `require` após essa validação e aprovação.
+5. Em caso de volta do web, pôr antes a API em `accept`. Para voltar a API à fatia 0, desabilitar as flags da central e manter `ELEMENT_AGENTS_OPENID=1`.
