@@ -8,7 +8,7 @@ Please see LICENSE in the repository root for full details.
 // @vitest-environment happy-dom
 
 import React from "react";
-import { cleanup, fireEvent, render, screen, within } from "test-utils-rtl";
+import { cleanup, fireEvent, render, screen } from "test-utils-rtl";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createClient } from "matrix-js-sdk/src/matrix";
 
@@ -217,20 +217,13 @@ describe("agents center", () => {
         expect(missingEnd).not.toBe(legacy);
         expect(groupOf("older missing finish")).toBe(missingEnd);
         expect(groupOf("newer missing finish")).toBe(missingEnd);
-        expect(Array.from(missingEnd.querySelectorAll(":scope > details > summary"), (row) => row.textContent)).toEqual(
-            ["newer missing finish · station · Cancelled", "older missing finish · station · Failed"],
-        );
-        for (const [label, started] of [
-            ["newer missing finish", now],
-            ["older missing finish", old],
-        ] as const) {
-            const row = within(missingEnd)
-                .getByText(new RegExp(`^${label} ·`))
-                .closest("details")!;
-            expect(within(row).getByText("Started on").nextElementSibling?.textContent).toBe(
-                new Date(started).toLocaleString(),
-            );
-        }
+        missingEnd.open = true;
+        const rows = Array.from(missingEnd.querySelectorAll<HTMLDetailsElement>(":scope > details"));
+        expect(rows.map((row) => row.open)).toEqual([false, false]);
+        expect(rows.map((row) => row.querySelector("summary")?.textContent)).toEqual([
+            `newer missing finish · station · Cancelled · Started on ${new Date(now).toLocaleString()}`,
+            `older missing finish · station · Failed · Started on ${new Date(old).toLocaleString()}`,
+        ]);
     });
 
     it("renew the session on a 401 from a restarted API and retry the read once", async () => {

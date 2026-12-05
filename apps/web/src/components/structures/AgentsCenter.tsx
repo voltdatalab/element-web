@@ -150,11 +150,25 @@ function AgentList({ agents, select }: { agents: AgentSummary[]; select: (id: st
     );
 }
 
-function DelegationRow({ child }: { child: AgentDelegation }): JSX.Element {
+function DelegationRow({
+    child,
+    showStartInSummary,
+}: {
+    child: AgentDelegation;
+    showStartInSummary?: boolean;
+}): JSX.Element {
+    const startedAt = date(child.createdAt);
     return (
         <details className={styles.delegation}>
             <summary>
                 {child.role} · {child.station} · {labeledState(child.state)}
+                {showStartInSummary && child.createdAt !== null && (
+                    <>
+                        {" · "}
+                        {_t("clawdia_center|started")}{" "}
+                        <time dateTime={new Date(child.createdAt).toISOString()}>{startedAt}</time>
+                    </>
+                )}
             </summary>
             {fields([
                 [_t("clawdia_center|tier"), child.tier],
@@ -162,7 +176,7 @@ function DelegationRow({ child }: { child: AgentDelegation }): JSX.Element {
                     _t("clawdia_center|waiting"),
                     child.waitingForApproval ? _t("clawdia_center|yes") : _t("clawdia_center|no"),
                 ],
-                [_t("clawdia_center|started"), date(child.createdAt)],
+                [_t("clawdia_center|started"), startedAt],
                 [_t("clawdia_center|finished"), date(child.finishedAt)],
                 [_t("clawdia_center|preview"), child.preview],
             ])}
@@ -225,24 +239,24 @@ function Delegations({ api, id }: { api: AgentsCenterApi; id: string }): JSX.Ele
             history.set(period, group);
         }
     }
-    const groups = [...history];
+    const groups: [label: string, children: AgentDelegation[], showStartInSummary?: boolean][] = [...history];
     if (legacy.length) groups.push([_t("clawdia_center|before_dates"), legacy]);
     if (withoutFinish.length) {
         withoutFinish.sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
-        groups.push([_t("clawdia_center|no_finish_date"), withoutFinish]);
+        groups.push([_t("clawdia_center|no_finish_date"), withoutFinish, true]);
     }
     return (
         <div>
             {recent.map((child) => (
                 <DelegationRow child={child} key={child.id} />
             ))}
-            {groups.map(([period, children]) => (
+            {groups.map(([period, children, showStartInSummary]) => (
                 <details key={period}>
                     <summary>
                         {period} ({children.length})
                     </summary>
                     {children.map((child) => (
-                        <DelegationRow child={child} key={child.id} />
+                        <DelegationRow child={child} key={child.id} showStartInSummary={showStartInSummary} />
                     ))}
                 </details>
             ))}
