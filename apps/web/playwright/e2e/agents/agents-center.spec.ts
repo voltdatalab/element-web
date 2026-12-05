@@ -20,6 +20,7 @@ test.describe("agents center enabled", () => {
         const agent = {
             id: "one",
             name: "Analyst",
+            owner: user.userId,
             status: "ready",
             model: "model",
             factory: null,
@@ -64,6 +65,7 @@ test.describe("agents center enabled", () => {
         await page.getByRole("button", { name: "User menu" }).click();
         await page.getByRole("menuitem", { name: "Agents center" }).click();
         await expect(page.getByRole("heading", { name: "Agents center" })).toBeVisible();
+        await expect(page.getByRole("cell", { name: user.userId })).toBeVisible();
         await page.getByRole("button", { name: "Analyst" }).click();
         await expect(page.getByText("Reviews documents")).toBeVisible();
         await page.getByRole("tab", { name: "Model and account" }).click();

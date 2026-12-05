@@ -13,6 +13,7 @@ import { fetchAgentsApi } from "../../OpenIdGate";
 export interface AgentSummary {
     id: string;
     name: string;
+    owner: string;
     status: string;
     model: string | null;
     factory: string | null;
@@ -34,7 +35,7 @@ export interface AgentDetail {
         tiers: Record<string, string>;
         authMode: string;
         accountLabel: string | null;
-        used: { provider: string; model: string }[];
+        used: { day: string; provider: string; model: string }[];
     } | null;
     factory: { id: string; hash: string; manifests: string[] } | null;
 }

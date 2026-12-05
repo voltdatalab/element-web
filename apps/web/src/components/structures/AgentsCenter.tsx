@@ -107,6 +107,7 @@ function AgentList({ agents, select }: { agents: AgentSummary[]; select: (id: st
     if (!agents.length) return <p>{_t("clawdia_center|no_agents")}</p>;
     const headings = [
         _t("clawdia_center|name"),
+        _t("clawdia_center|owner"),
         _t("clawdia_center|state"),
         _t("clawdia_center|model"),
         _t("clawdia_center|factory"),
@@ -133,6 +134,7 @@ function AgentList({ agents, select }: { agents: AgentSummary[]; select: (id: st
                                     {agent.name}
                                 </Button>
                             </th>
+                            <td>{agent.owner}</td>
                             <td>{labeledState(agent.status)}</td>
                             <td>{value(agent.model)}</td>
                             <td>{value(agent.factory)}</td>
@@ -266,10 +268,22 @@ function AgentRecord({ api, detail }: { api: AgentsCenterApi; detail: AgentDetai
                             [_t("clawdia_center|model"), model.coordinator],
                             [_t("clawdia_center|model_tiers"), fields(Object.entries(model.tiers))],
                             [_t("clawdia_center|authentication"), model.authMode],
-                            [_t("clawdia_center|account"), model.accountLabel],
+                            [_t("clawdia_center|account"), model.accountLabel || _t("clawdia_center|not_provided")],
                             [
                                 _t("clawdia_center|observed_models"),
-                                model.used.map(({ provider, model }) => `${provider} / ${model}`).join(", "),
+                                model.used.length ? (
+                                    <ul key="observed-models">
+                                        {model.used.map(({ day, provider, model }) => (
+                                            <li key={JSON.stringify([day, provider, model])}>
+                                                <time dateTime={day}>
+                                                    {new Date(day).toLocaleDateString(undefined, { timeZone: "UTC" })}
+                                                </time>
+                                                {" · "}
+                                                {provider} / {model}
+                                            </li>
+                                        ))}
+                                    </ul>
+                                ) : null,
                             ],
                         ])
                     ) : (

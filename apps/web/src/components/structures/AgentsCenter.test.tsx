@@ -55,6 +55,7 @@ const exchange = (session: string) => ({ response: Response.json({ session, user
 const summary = {
     id: "agent1",
     name: "One",
+    owner: userId,
     status: "ready",
     model: "configured",
     factory: null,
@@ -102,7 +103,10 @@ describe("agents center", () => {
         });
         vi.stubGlobal("fetch", fetch);
         render(<AgentsCenter client={client} />);
-        fireEvent.click(await screen.findByRole("button", { name: "One" }));
+        const agent = await screen.findByRole("button", { name: "One" });
+        expect(screen.getByRole("columnheader", { name: "Owner" })).toBeTruthy();
+        expect(agent.closest("tr")?.textContent).toContain(userId);
+        fireEvent.click(agent);
         expect(await screen.findByText("Agent description")).toBeTruthy();
         fireEvent.click(screen.getByRole("button", { name: "clawdia_center|delegations" }));
         expect(await screen.findByText('{"work":"owner only"}')).toBeTruthy();
@@ -112,6 +116,42 @@ describe("agents center", () => {
             "/clawdia/agents/agent1/delegations",
         ]);
         expect(fetchAgentsApi).toHaveBeenCalledOnce();
+    });
+
+    it("shows dated model usage in the owner's DM and an explicit missing account label", async () => {
+        vi.mocked(fetchAgentsApi).mockResolvedValueOnce(exchange(first));
+        const model = {
+            provider: "anthropic",
+            coordinator: "configured",
+            tiers: {},
+            authMode: "proxy",
+            accountLabel: null,
+            used: [
+                { day: "2026-12-05", provider: "anthropic", model: "observed" },
+                { day: "2026-12-04", provider: "anthropic", model: "observed" },
+            ],
+        };
+        vi.stubGlobal(
+            "fetch",
+            vi.fn(async (path: string) =>
+                Response.json(
+                    path.endsWith("/agent1")
+                        ? { ...summary, description: "Agent description", createdAt: null, model }
+                        : { agents: [summary] },
+                ),
+            ),
+        );
+        render(<AgentsCenter client={client} />);
+        fireEvent.click(await screen.findByRole("button", { name: "One" }));
+        await screen.findByText("Agent description");
+        fireEvent.click(screen.getByRole("button", { name: "clawdia_center|model_account" }));
+        expect(screen.getByText("Not provided")).toBeTruthy();
+        const usage = screen.getByText("Models used in the DM with the owner").nextElementSibling;
+        expect(Array.from(usage?.querySelectorAll("time") ?? []).map((time) => time.dateTime)).toEqual([
+            "2026-12-05",
+            "2026-12-04",
+        ]);
+        expect(usage?.textContent).toContain("anthropic / observed");
     });
 
     it("renew the session on a 401 from a restarted API and retry the read once", async () => {
