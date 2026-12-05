@@ -20,18 +20,12 @@ export interface CentralInstallation {
 }
 
 /** Authorize all central reads by owner and select only fields of their public responses. */
-export function centralRead(
-    store: AgentStore,
-    owner: string,
-    url: string,
-    installation?: CentralInstallation,
-): unknown {
-    // TODO(design-Q4): Workspace data will expand once areas and their permissions are defined.
+export function centralRead(store: AgentStore, owner: string, url: string, installation: CentralInstallation): unknown {
     if (url === "/clawdia/workspace") return { userId: owner };
     const db = store.database;
     const [, , , id, section] = url.split("/");
     const summaries = `
-        SELECT a.id, a.name, a.status, m.created_by AS createdBy,
+        SELECT a.id, a.name, a.owner, a.status, m.created_by AS createdBy,
             (SELECT count(*) FROM delegations d WHERE d.agent_id=a.id AND d.state IN ('awaiting_owner','approved','running'))
                 AS activeDelegations
         FROM agents a LEFT JOIN agent_meta m ON m.agent_id=a.id
@@ -41,8 +35,8 @@ export function centralRead(
         return {
             agents: rows.map((row) => ({
                 ...row,
-                model: installation?.model ?? null,
-                factory: installation?.factories?.get(row.id as string)?.factory ?? null,
+                model: installation.model,
+                factory: installation.factories?.get(row.id as string)?.factory ?? null,
             })),
         };
     }
@@ -67,26 +61,22 @@ export function centralRead(
         };
     }
 
-    const factory = installation?.factories?.get(id);
+    const factory = installation.factories?.get(id);
     return {
         ...detail,
-        model: installation
-            ? {
-                  provider: installation.provider,
-                  coordinator: installation.model,
-                  tiers: {
-                      orchestrator: installation.tiers.orchestrator ?? installation.model,
-                      hard: installation.tiers.hard ?? installation.model,
-                      simple: installation.tiers.simple ?? installation.model,
-                      search: installation.tiers.search ?? installation.model,
-                  },
-                  authMode: installation.authMode,
-                  accountLabel: installation.accountLabel,
-                  // TODO(design-Q3): Historical usage has a day, not a timestamp. Show the observed DM models without guessing order.
-                  used: coordinatorModels(db, id),
-              }
-            : null,
-        // TODO(design-Q5): Show bundle identities, without returning the raw manifest documents.
+        model: {
+            provider: installation.provider,
+            coordinator: installation.model,
+            tiers: {
+                orchestrator: installation.tiers.orchestrator ?? installation.model,
+                hard: installation.tiers.hard ?? installation.model,
+                simple: installation.tiers.simple ?? installation.model,
+                search: installation.tiers.search ?? installation.model,
+            },
+            authMode: installation.authMode,
+            accountLabel: installation.accountLabel,
+            used: coordinatorModels(db, id),
+        },
         factory: factory
             ? {
                   id: factory.factory,

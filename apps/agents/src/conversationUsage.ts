@@ -22,14 +22,14 @@ function tokens(value: unknown): number | null {
     return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 
-/** The distinct model dispatches for this coordinator's direct conversation. */
-export function coordinatorModels(db: DatabaseSync, agent: string): { provider: string; model: string }[] {
+/** The distinct models used per day in this coordinator's DM with its owner. */
+export function coordinatorModels(db: DatabaseSync, agent: string): { day: string; provider: string; model: string }[] {
     return db
         .prepare(`
-        SELECT DISTINCT provider, model FROM usage_calls
-        WHERE conversation=? AND scope='dm' AND kind='model' ORDER BY provider, model
+        SELECT DISTINCT day, provider, model FROM usage_calls
+        WHERE conversation=? AND scope='dm' AND kind='model' ORDER BY day DESC, provider, model
     `)
-        .all(opaque("dm", agent)) as { provider: string; model: string }[];
+        .all(opaque("dm", agent)) as { day: string; provider: string; model: string }[];
 }
 
 /** One Pi SQLite conversation, including its background compaction. No payload is retained. */

@@ -1129,6 +1129,25 @@ void test("central reads require the owner's short session and project only thei
         const child = finish(owned.id, '{"scope":"private to owner"}', true);
         const completed = finish(owned.id, "{}", false);
         finish(other.id, '{"scope":"other owner only"}', false);
+        const usage = f.store.database.prepare(`
+            INSERT INTO usage_calls (receipt,conversation,scope,day,provider,model,kind)
+            VALUES (?,?,?,?,'anthropic',?,?)
+        `);
+        const ownerDm = createHash("sha256")
+            .update(JSON.stringify(["dm", owned.id]))
+            .digest("hex");
+        const otherDm = createHash("sha256")
+            .update(JSON.stringify(["dm", other.id]))
+            .digest("hex");
+        for (const [conversation, scope, day, model, kind] of [
+            [ownerDm, "dm", "2026-12-05", "observed", "model"],
+            [ownerDm, "dm", "2026-12-05", "observed", "model"],
+            [ownerDm, "dm", "2026-12-03", "observed", "model"],
+            [ownerDm, "dm", "2026-12-05", "tool-only", "tool"],
+            [otherDm, "dm", "2026-12-05", "other-owner", "model"],
+            [ownerDm, "room", "2026-12-05", "other-scope", "model"],
+        ])
+            usage.run(randomUUID(), conversation, scope, day, model, kind);
         const { session } = await f.exchange();
         const read = (url: string) => call(f.socketPath, "GET", url, `Bearer ${session}`);
         assert.equal(
@@ -1152,6 +1171,7 @@ void test("central reads require the owner's short session and project only thei
             "id",
             "model",
             "name",
+            "owner",
             "status",
         ]);
         for (const suffix of ["", "/delegations"]) {
@@ -1175,6 +1195,12 @@ void test("central reads require the owner's short session and project only thei
         assert.equal(detail.createdBy, "@owner:test");
         assert.equal(detail.model.tiers.simple, "small");
         assert.equal(detail.model.tiers.hard, "configured");
+        assert.equal(detail.model.accountLabel, "lab");
+        assert.equal(list[1].owner, "@owner:test");
+        assert.deepEqual(detail.model.used, [
+            { day: "2026-12-05", provider: "anthropic", model: "observed" },
+            { day: "2026-12-03", provider: "anthropic", model: "observed" },
+        ]);
         assert.equal(JSON.parse((await read(`/clawdia/agents/${historic}`)).text).createdAt, null);
         assert.equal(list[1].activeDelegations, 1);
         const answer = await read(`/clawdia/agents/${owned.id}/delegations`);
@@ -1245,4 +1271,12 @@ void test("with central disabled the four reads are indistinguishable from a mis
     } finally {
         await f.close();
     }
+});
+
+void test("the public account label is optional, single-line and limited to 80 characters", () => {
+    assert.equal(agentEnvironment({}).accountLabel, null);
+    const label = "📘".repeat(80);
+    assert.equal(agentEnvironment({ ELEMENT_AGENTS_ACCOUNT_LABEL: label }).accountLabel, label);
+    for (const value of ["a".repeat(81), ...["\n", "\r", "\u0085", "\u2028", "\u2029"].map((line) => `one${line}two`)])
+        assert.throws(() => agentEnvironment({ ELEMENT_AGENTS_ACCOUNT_LABEL: value }), /account_label_invalid/);
 });

@@ -406,9 +406,16 @@ export function agentEnvironment(env: NodeJS.ProcessEnv = process.env): {
     stateDir: string;
     openid: boolean;
     central: boolean;
+    accountLabel: string | null;
 } {
     const central = env.ELEMENT_AGENTS_CENTRAL ?? "0";
     if (central !== "0" && central !== "1") throw new Error("central_flag_invalid");
+    const accountLabel = env.ELEMENT_AGENTS_ACCOUNT_LABEL || null;
+    if (
+        accountLabel !== null &&
+        (Array.from(accountLabel).length > 80 || /[\r\n\u0085\u2028\u2029]/u.test(accountLabel))
+    )
+        throw new Error("account_label_invalid");
     return {
         allowed: new Set(
             (env.ELEMENT_AGENTS_ALLOWED_USERS ?? env.CLAWDIA_ALLOWED_USERS ?? "").split(",").filter(Boolean),
@@ -418,6 +425,7 @@ export function agentEnvironment(env: NodeJS.ProcessEnv = process.env): {
         ),
         openid: env.ELEMENT_AGENTS_OPENID === "1",
         central: central === "1",
+        accountLabel,
     };
 }
 
@@ -436,7 +444,7 @@ export async function main(): Promise<void> {
     const serverName = process.env.MATRIX_SERVER_NAME;
     const adminToken = process.env.MATRIX_ADMIN_TOKEN;
     const model = process.env.PI_MODEL;
-    const { allowed, stateDir, openid, central } = agentEnvironment();
+    const { allowed, stateDir, openid, central, accountLabel } = agentEnvironment();
     const sessionProof = readSessionProof(process.env);
     if (!homeserver || !serverName || !adminToken || !model || !allowed.size) throw new Error("service_not_configured");
     const { models, provider } = createInstallationModels();
@@ -496,8 +504,7 @@ export async function main(): Promise<void> {
                                         : provider === "openai-codex"
                                           ? "oauth"
                                           : "api_key",
-                                // TODO(design-Q2): Confirm where operators configure the public account label.
-                                accountLabel: process.env.ELEMENT_AGENTS_ACCOUNT_LABEL ?? null,
+                                accountLabel,
                             },
                         }
                       : {}),

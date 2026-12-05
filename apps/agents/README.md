@@ -514,8 +514,8 @@ O override usa o socket canônico `/run/firecracker-lab/worker.sock` dentro do c
 Com `ELEMENT_AGENTS_OPENID=1` e `ELEMENT_AGENTS_CENTRAL=1`, a central usa a sessão curta (`Authorization: Bearer eas1_…`) para:
 
 - `GET /clawdia/workspace` — identidade da sessão.
-- `GET /clawdia/agents` — lista de agentes do dono, com modelo configurado, factory, autor e contagem de execuções ativas.
-- `GET /clawdia/agents/{id}` — ficha, incluindo configuração de modelo, modelos observados na DM e identificação dos manifestos.
+- `GET /clawdia/agents` — lista de agentes do dono, com dono, modelo configurado, factory, autor e contagem de execuções ativas.
+- `GET /clawdia/agents/{id}` — ficha, incluindo configuração de modelo, modelos observados por dia na DM com o dono e identificação dos manifestos.
 - `GET /clawdia/agents/{id}/delegations` — filhos, estado, datas e encargo do dono. A prévia vem vazia.
 
 `ELEMENT_AGENTS_CENTRAL` ausente ou igual a `0` mantém as quatro rotas em 404. Somente `1` habilita as leituras.
@@ -536,7 +536,7 @@ Esse limite pode devolver 429 com o token já gasto. A criação de agentes mant
 - `accept`: abre a sessão com ou sem prova. Registra o motivo da ausência ou falha. Uma prova válida vincula o dispositivo à sessão.
 - `require`: exige prova válida. Sem prova, retorna 400 `client_outdated`; indisponibilidade da consulta de chaves dá 503 `proof_unavailable` com `Retry-After`.
 - `ELEMENT_AGENTS_PUBLIC_ORIGIN`: origem HTTPS canônica do web, sem barra final ou caminho. Obrigatória em `accept` e `require`.
-- `ELEMENT_AGENTS_ACCOUNT_LABEL`: rótulo público e opcional da conta do provedor, definido pelo operador.
+- `ELEMENT_AGENTS_ACCOUNT_LABEL`: rótulo público e opcional da conta do provedor, definido pelo operador. Aceita até 80 caracteres em uma linha. Um valor inválido impede a partida.
 
 O Synapse deve responder a `/keys/query` com a opção experimental MSC4263 desligada. A consulta tem teto de
 64 KiB e 10 s no total. Usa tokens de bots em rodízio e pula uma credencial que receba 401, com até três tentativas.
