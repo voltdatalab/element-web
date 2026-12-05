@@ -17,6 +17,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { AgentStore } from "./store.ts";
 import { createAgentHttpServer, agentEnvironment, readSessionProof, type AgentHttpOptions } from "./server.ts";
+import { ServiceSessions } from "./serviceSessions.ts";
+import { type BoundDevice } from "./writeProof.ts";
 import { Person, signText } from "./fixtures/proofKeys.ts";
 import type { AgentManager } from "./matrix.ts";
 
@@ -183,7 +185,7 @@ async function openIdHomeserver(now: () => number) {
     let missing = false;
     let delayMs = 0;
     let bloated = false;
-    let keyResponse: (authorization: string | undefined) => [number, unknown] = () => [503, {}];
+    let keyResponse: (authorization: string | undefined) => [number, unknown] | "disconnect" | "hold" = () => [503, {}];
     const server = createServer((request, response) => {
         seen.push(request.url!);
         const url = new URL(request.url!, "http://homeserver.test");
@@ -193,7 +195,10 @@ async function openIdHomeserver(now: () => number) {
         };
         if (url.pathname === "/_matrix/client/v3/keys/query") {
             request.resume();
-            return answer(...keyResponse(request.headers.authorization));
+            const result = keyResponse(request.headers.authorization);
+            if (result === "disconnect") return request.socket.destroy();
+            if (result !== "hold") answer(...result);
+            return;
         }
         const reply = (): void => {
             if (missing || url.pathname !== "/_matrix/federation/v1/openid/userinfo")
@@ -897,7 +902,8 @@ void test("proof mode and HTTPS origin are validated even before OpenID is enabl
 });
 
 for (const mode of ["off", "accept", "require"] as const) {
-    void test(`session proof mode table: ${mode}`, async () => {
+    void test(`session proof mode table: ${mode}`, async (t) => {
+        const issue = t.mock.method(ServiceSessions.prototype, "issue");
         const f = await openIdFixture({ sessionProof: mode === "off" ? { mode } : { mode, origin: PROOF_ORIGIN } });
         try {
             const person = new Person("@owner:test");
@@ -926,29 +932,51 @@ for (const mode of ["off", "accept", "require"] as const) {
                     proof === undefined ? {} : { "X-Element-Agents-Proof": proof },
                 );
             const live: string[] = [];
-            const check = (result: Answer, status: number, code?: string): void => {
+            const device =
+                mode === "off"
+                    ? undefined
+                    : {
+                          deviceId: "DEVICE",
+                          deviceKey: person.devices.get("DEVICE")!.publicKey,
+                      };
+            const check = (result: Answer, status: number, code?: string, bound?: BoundDevice): void => {
                 assert.equal(result.status, status, result.text);
                 if (code) assert.equal(JSON.parse(result.text).error, code);
-                if (status === 200) live.push(JSON.parse(result.text).session);
+                if (status !== 200) return;
+                const { session } = JSON.parse(result.text) as { session?: string };
+                if (!session) return;
+                assert.deepEqual(issue.mock.calls.at(-1)?.result, {
+                    token: session,
+                    session: {
+                        userId: person.userId,
+                        expiresAt: 1_700_000_000_000 + 900_000,
+                        ...(bound ? { device: bound } : {}),
+                    },
+                });
+                live.push(session);
+            };
+            const logged = (message: string, offset: number): void => {
+                assert.deepEqual(f.logs.slice(offset), mode === "accept" ? [`Agent API session proof ${message}`] : []);
             };
             const valid = (token: string): string => sessionHeader(person, token);
             const token = f.mint(person.userId);
             check(await post(token, valid(token), {}), 400, "invalid_request");
             assert.equal(f.hs.seen.length, 0, "body is checked before token lookup");
-            check(await post(token, valid(token)), 200);
+            check(await post(token, valid(token)), 200, undefined, device);
             check(await post(token, valid(token)), 401, "unauthorized");
 
-            for (const [header, code] of [
-                [undefined, "client_outdated"],
-                ["broken", "proof_invalid"],
+            for (const [header, code, reason] of [
+                [undefined, "client_outdated", "no_proof"],
+                ["broken", "proof_invalid", "malformed_header"],
             ] as const) {
                 const token = f.mint(person.userId);
                 const calls: number = f.hs.seen.length;
+                const logOffset = f.logs.length;
                 check(await post(token, header), mode === "require" ? 400 : 200, mode === "require" ? code : undefined);
                 if (mode === "require") {
                     assert.equal(f.hs.seen.length, calls);
-                    check(await post(token, valid(token)), 200, undefined);
-                }
+                    check(await post(token, valid(token)), 200, undefined, device);
+                } else logged(reason, logOffset);
             }
             check(await post("invalid-test-token", valid("invalid-test-token")), 401, "unauthorized");
             const excluded = f.mint("@excluded:test");
@@ -956,23 +984,37 @@ for (const mode of ["off", "accept", "require"] as const) {
             check(await post(excluded, valid(excluded)), 403, "forbidden");
 
             const failures = [
-                { header: (token: string) => sessionHeader(wrong, token), status: 403, code: "proof_invalid" },
+                {
+                    header: (token: string) => sessionHeader(wrong, token),
+                    status: 403,
+                    code: "proof_invalid",
+                    reason: "signature",
+                },
                 {
                     header: (token: string) => sessionHeader(person, token, "ODD"),
                     status: 403,
                     code: "device_not_verified",
+                    reason: "device_not_cross_signed",
                 },
-                { header: valid, status: 503, code: "proof_unavailable", answer: [503, {}] as [number, unknown] },
                 {
                     header: valid,
                     status: 503,
                     code: "proof_unavailable",
+                    reason: "keys_http_error",
+                    answer: [503, {}] as [number, unknown],
+                },
+                {
+                    header: valid,
+                    status: 503,
+                    code: "proof_unavailable",
+                    reason: "keys_person_missing",
                     answer: [200, { device_keys: {} }] as [number, unknown],
                 },
             ];
             for (const scenario of failures) {
                 keys = scenario.answer ?? [200, keySet];
                 const token = f.mint(person.userId);
+                const logOffset = f.logs.length;
                 const result = await post(token, scenario.header(token));
                 check(
                     result,
@@ -980,6 +1022,7 @@ for (const mode of ["off", "accept", "require"] as const) {
                     mode === "require" ? scenario.code : undefined,
                 );
                 if (mode === "require" && scenario.status === 503) assert.ok(result.headers["retry-after"]);
+                if (mode !== "require") logged(`${scenario.code} ${scenario.reason}`, logOffset);
                 check(await post(token, valid(token)), 401, "unauthorized");
             }
             keys = [200, keySet];
@@ -987,7 +1030,7 @@ for (const mode of ["off", "accept", "require"] as const) {
             for (let i = mode === "require" ? 3 : 7; i < 10; i++) {
                 const token = f.mint(person.userId);
                 const response = await post(token, valid(token));
-                check(response, 200);
+                check(response, 200, undefined, device);
             }
             const limited = f.mint(person.userId);
             check(await post(limited, valid(limited)), 429, "rate_limited");
@@ -1279,4 +1322,88 @@ void test("the public account label is optional, single-line and limited to 80 c
     assert.equal(agentEnvironment({ ELEMENT_AGENTS_ACCOUNT_LABEL: label }).accountLabel, label);
     for (const value of ["a".repeat(81), ...["\n", "\r", "\u0085", "\u2028", "\u2029"].map((line) => `one${line}two`)])
         assert.throws(() => agentEnvironment({ ELEMENT_AGENTS_ACCOUNT_LABEL: value }), /account_label_invalid/);
+});
+
+void test("key lookup moves to another credential only on 401 and tries at most three", async (t) => {
+    const f = await openIdFixture({ sessionProof: { mode: "require", origin: PROOF_ORIGIN } });
+    try {
+        const person = new Person("@owner:test");
+        person.device("DEVICE");
+        const post = () => {
+            const token = f.mint(person.userId);
+            return call(f.socketPath, "POST", "/clawdia/session", `MatrixOpenID ${token}`, undefined, undefined, {
+                "X-Element-Agents-Proof": sessionHeader(person, token),
+            });
+        };
+        for (const name of ["a", "b", "c", "d"]) {
+            const bot = f.store.create(person.userId, name, name, "");
+            f.store.token(bot.id, `test-${name}`);
+        }
+        const credentials: (string | undefined)[] = [];
+        type KeyReply = [number, unknown] | "disconnect" | "hold";
+        let result: KeyReply = [401, {}];
+        let elapsed = 0;
+        t.mock.method(performance, "now", () => elapsed++);
+        const timeout = AbortSignal.timeout;
+        const deadlines = t.mock.method(AbortSignal, "timeout", (ms: number) =>
+            timeout(result === "hold" ? Math.min(ms, 500) : ms),
+        );
+        f.hs.setKeys((authorization) => {
+            credentials.push(authorization);
+            return result;
+        });
+        assert.equal((await post()).status, 503);
+        assert.deepEqual(credentials.splice(0), ["Bearer test-a", "Bearer test-b", "Bearer test-c"]);
+        const budgets = deadlines.mock.calls.slice(1).map((entry) => entry.arguments[0]);
+        assert.equal(budgets.length, 3);
+        assert.ok(budgets[0] <= 10_000 && budgets[2] < budgets[0], "each retry inherits the remaining deadline");
+        const failures: [KeyReply, string][] = [
+            [[502, {}], "b"],
+            ["disconnect", "c"],
+            ["hold", "d"],
+        ];
+        for (const [failure, expected] of failures) {
+            result = failure;
+            const refusal = await post();
+            assert.equal(refusal.status, 503);
+            assert.deepEqual(JSON.parse(refusal.text), { error: "proof_unavailable" });
+            assert.deepEqual(credentials.splice(0), [`Bearer test-${expected}`]);
+        }
+    } finally {
+        await f.close();
+    }
+});
+
+void test("accept logs unavailable credentials and issues an unbound session", async (t) => {
+    const issue = t.mock.method(ServiceSessions.prototype, "issue");
+    const f = await openIdFixture({ sessionProof: { mode: "accept", origin: PROOF_ORIGIN } });
+    try {
+        const person = new Person("@owner:test");
+        person.device("DEVICE");
+        const post = () => {
+            const token = f.mint(person.userId);
+            return call(f.socketPath, "POST", "/clawdia/session", `MatrixOpenID ${token}`, undefined, undefined, {
+                "X-Element-Agents-Proof": sessionHeader(person, token),
+            });
+        };
+        const expectFallback = async (reason: string): Promise<void> => {
+            const offset = f.logs.length;
+            assert.equal((await post()).status, 200);
+            const issued = issue.mock.calls.at(-1)?.result;
+            assert.ok(issued);
+            assert.equal(issued.session.device, undefined);
+            assert.deepEqual(f.logs.slice(offset), [`Agent API session proof proof_unavailable ${reason}`]);
+        };
+        await expectFallback("keys_no_credential");
+        const bot = f.store.create(person.userId, "bot", "Test", "");
+        f.store.token(bot.id, "test-only-bot-secret");
+        f.hs.setKeys(() => "disconnect");
+        await expectFallback("keys_unreachable");
+        t.mock.method(f.store, "botTokens", () => {
+            throw new Error("synthetic store error");
+        });
+        await expectFallback("keys_store_unavailable");
+    } finally {
+        await f.close();
+    }
 });

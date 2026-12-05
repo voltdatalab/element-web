@@ -64,7 +64,7 @@ function rotatingKeys(store: AgentStore, homeserver: string): KeysQuery {
         if (!credentials.length) return { ok: false, reason: "keys_no_credential", ms: 0 };
         const start = performance.now();
         const first = next++ % credentials.length;
-        // TODO(design-Q1): Confirm the attempt budget. The total deadline includes reading each response.
+        // Share one deadline across all credentials and their response bodies.
         for (let offset = 0; offset < Math.min(3, credentials.length); offset++) {
             const timeoutMs = Math.floor(KEYS_TIMEOUT_MS - (performance.now() - start));
             if (timeoutMs <= 0) break;
