@@ -22,6 +22,16 @@ function tokens(value: unknown): number | null {
     return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 
+/** The distinct model dispatches for this coordinator's direct conversation. */
+export function coordinatorModels(db: DatabaseSync, agent: string): { provider: string; model: string }[] {
+    return db
+        .prepare(`
+        SELECT DISTINCT provider, model FROM usage_calls
+        WHERE conversation=? AND scope='dm' AND kind='model' ORDER BY provider, model
+    `)
+        .all(opaque("dm", agent)) as { provider: string; model: string }[];
+}
+
 /** One Pi SQLite conversation, including its background compaction. No payload is retained. */
 export class ConversationUsage {
     private readonly db: DatabaseSync;

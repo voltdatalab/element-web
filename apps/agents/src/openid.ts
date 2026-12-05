@@ -5,6 +5,8 @@ SPDX-License-Identifier: AGPL-3.0-only
 Please see LICENSE in the repository root for full details.
 */
 
+import { boundedJson } from "./boundedJson.ts";
+
 import { createHash } from "node:crypto";
 
 /**
@@ -63,46 +65,13 @@ export async function openIdUser(homeserver: string, token: string): Promise<str
     } catch {
         throw new OpenIdUnavailable("openid_unreachable");
     }
-    const body = (await boundedJson(response)) as { sub?: unknown; errcode?: unknown } | undefined;
+    const body = (await boundedJson(response, MAX_USERINFO_BYTES, new OpenIdUnavailable("openid_answer_too_large"))) as
+        | { sub?: unknown; errcode?: unknown }
+        | undefined;
     if (response.status === 401 && body?.errcode === "M_UNKNOWN_TOKEN") return null;
     if (response.status !== 200) throw new OpenIdUnavailable(`openid_${response.status}`);
     if (typeof body?.sub !== "string") throw new OpenIdUnavailable("openid_invalid_answer");
     return body.sub;
-}
-
-/**
- * The JSON body of a userinfo answer, read up to {@link MAX_USERINFO_BYTES} and never kept beyond that: a larger
- * answer, declared or streamed, is cancelled and throws {@link OpenIdUnavailable}. A body that is not JSON, or whose
- * read fails (the deadline of the request covers it), is `undefined`.
- */
-async function boundedJson(response: Response): Promise<unknown> {
-    const tooLarge = new OpenIdUnavailable("openid_answer_too_large");
-    if (Number(response.headers.get("content-length")) > MAX_USERINFO_BYTES) {
-        await response.body?.cancel().catch(() => undefined);
-        throw tooLarge;
-    }
-    if (!response.body) return undefined;
-    const reader = response.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let size = 0;
-    try {
-        for (let part = await reader.read(); !part.done; part = await reader.read()) {
-            size += part.value.byteLength;
-            if (size > MAX_USERINFO_BYTES) break;
-            chunks.push(part.value);
-        }
-    } catch {
-        return undefined;
-    }
-    if (size > MAX_USERINFO_BYTES) {
-        await reader.cancel().catch(() => undefined);
-        throw tooLarge;
-    }
-    try {
-        return JSON.parse(Buffer.concat(chunks).toString("utf8"));
-    } catch {
-        return undefined;
-    }
 }
 
 /**

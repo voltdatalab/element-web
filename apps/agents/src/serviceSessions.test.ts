@@ -71,3 +71,12 @@ void test("a bucket allows its capacity, then answers how long to wait, and refi
         [0, 0, 0, 10],
     );
 });
+
+void test("a proved session keeps its verified device internally and a loose session does not", () => {
+    const sessions = new ServiceSessions(() => 0);
+    const device = { deviceId: "DEVICE", deviceKey: "fixture-public-key" };
+    const proved = sessions.issue("@owner:test", device);
+    assert.deepEqual(sessions.resolve(proved.token)?.device, device);
+    const loose = sessions.issue("@owner:test");
+    assert.equal(sessions.resolve(loose.token)?.device, undefined);
+});

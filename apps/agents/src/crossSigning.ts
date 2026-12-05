@@ -99,7 +99,7 @@ function unpadded(bytes: Buffer): string {
 }
 
 /** The bytes of `text`, only if it is exactly `length` bytes in unpadded standard base64. */
-function strictBase64(text: unknown, length: number): Buffer | undefined {
+export function strictBase64(text: unknown, length: number): Buffer | undefined {
     if (typeof text !== "string") return undefined;
     // Node's decoder skips what it does not understand, so only an identical re-encoding proves the text.
     const bytes = Buffer.from(text, "base64");

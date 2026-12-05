@@ -55,6 +55,9 @@ export class AgentStore {
                 password TEXT NOT NULL, bot_token TEXT, room_id TEXT,
                 UNIQUE(owner, request_key)
             );
+            CREATE TABLE IF NOT EXISTS agent_meta (
+                agent_id TEXT PRIMARY KEY, created_at INTEGER NOT NULL, created_by TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS usage_calls (
                 receipt TEXT PRIMARY KEY, conversation TEXT NOT NULL, scope TEXT NOT NULL, day TEXT NOT NULL,
                 provider TEXT NOT NULL, model TEXT NOT NULL, kind TEXT NOT NULL,
@@ -149,6 +152,14 @@ export class AgentStore {
         // A connection-local function makes that entrypoint fail closed for an old binary.
         this.database.exec("BEGIN IMMEDIATE");
         try {
+            const dates = this.database
+                .prepare("SELECT 1 FROM pragma_table_info('delegations') WHERE name='created_at'")
+                .get();
+            if (!dates)
+                this.database.exec(`
+                ALTER TABLE delegations ADD COLUMN created_at INTEGER DEFAULT NULL;
+                ALTER TABLE delegations ADD COLUMN finished_at INTEGER DEFAULT NULL;
+            `);
             const migrated = this.database
                 .prepare("SELECT 1 FROM pragma_table_info('artifacts') WHERE name='event_id'")
                 .get();
@@ -162,7 +173,7 @@ export class AgentStore {
                 UPDATE room_turns SET state='delivery_uncertain' WHERE state IN ('sending','uncertain');
             `);
             this.database
-                .exec(`UPDATE delegations SET state='failed', refusal='execution_lost' WHERE state='running' AND NOT EXISTS
+                .exec(`UPDATE delegations SET state='failed', refusal='execution_lost', finished_at=CAST(unixepoch('subsec')*1000 AS INTEGER) WHERE state='running' AND NOT EXISTS
                 (SELECT 1 FROM child_work w WHERE w.agent=delegations.agent_id AND w.id=delegations.id AND w.phase IN ('reserved','dispatch') AND EXISTS (SELECT 1 FROM messages m WHERE m.agent_id=delegations.agent_id AND m.event_id=coalesce(delegations.approval_event_id,delegations.request_event_id) AND m.delivered=CASE WHEN delegations.needs_owner=1 THEN 0 ELSE -2 END AND m.answer IS NULL));
                 UPDATE messages SET delivered=-2 WHERE delivered=0 AND answer IS NULL AND EXISTS (SELECT 1 FROM delegations d WHERE d.agent_id=messages.agent_id AND d.approval_event_id=messages.event_id AND d.refusal='execution_lost');`);
             this.database.exec(`UPDATE room_turns SET state='execution_lost' WHERE state='executing';
@@ -269,9 +280,14 @@ export class AgentStore {
             return existing;
         }
         const id = randomUUID();
-        this.database
-            .prepare("INSERT INTO agents VALUES (?, ?, ?, ?, ?, 'preparing', ?, NULL, NULL)")
-            .run(id, owner, key, name, description, randomUUID());
+        this.transaction(() => {
+            this.database
+                .prepare("INSERT INTO agents VALUES (?, ?, ?, ?, ?, 'preparing', ?, NULL, NULL)")
+                .run(id, owner, key, name, description, randomUUID());
+            this.database
+                .prepare("INSERT INTO agent_meta (agent_id, created_at, created_by) VALUES (?, ?, ?)")
+                .run(id, Date.now(), owner);
+        });
         return this.get(id)!;
     }
 
@@ -288,6 +304,15 @@ export class AgentStore {
 
     public all(): Agent[] {
         return this.database.prepare("SELECT * FROM agents").all() as unknown as Agent[];
+    }
+
+    public botTokens(): string[] {
+        return this.database
+            .prepare(
+                "SELECT DISTINCT bot_token FROM agents WHERE bot_token IS NOT NULL AND bot_token != '' ORDER BY bot_token",
+            )
+            .all()
+            .map((row) => row.bot_token as string);
     }
 
     public token(id: string, token: string): void {
@@ -732,7 +757,7 @@ export class AgentStore {
                 if ((own.state === "approved" || own.state === "running") && own.factory_hash !== request.factoryHash) {
                     this.database
                         .prepare(
-                            "UPDATE delegations SET state='refused',refusal='factory_changed',task_id=? WHERE agent_id=? AND id=?",
+                            "UPDATE delegations SET state='refused',refusal='factory_changed',task_id=?,finished_at=CAST(unixepoch('subsec')*1000 AS INTEGER) WHERE agent_id=? AND id=?",
                         )
                         .run(request.taskId, request.agentId, own.id);
                     return { kind: "refused", code: "factory_changed" };
@@ -762,8 +787,8 @@ export class AgentStore {
             this.database
                 .prepare(
                     `INSERT INTO delegations (agent_id,id,request_event_id,first_task_id,task_id,factory_id,factory_hash,
-                        role,station,model_tier,args_sha256,needs_owner,state,preview,inputs_chars,evidence_chars)
-                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+                        role,station,model_tier,args_sha256,needs_owner,state,preview,inputs_chars,evidence_chars,created_at)
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
                 )
                 .run(
                     request.agentId,
@@ -782,6 +807,7 @@ export class AgentStore {
                     request.preview,
                     request.inputsChars,
                     request.evidenceChars,
+                    Date.now(),
                 );
             if (request.argumentsJson !== undefined)
                 this.database
@@ -913,7 +939,9 @@ export class AgentStore {
     public finishDelegation(agentId: string, id: string, state: "done" | "failed"): boolean {
         return (
             this.database
-                .prepare("UPDATE delegations SET state=? WHERE agent_id=? AND id=? AND state='running'")
+                .prepare(
+                    "UPDATE delegations SET state=?,finished_at=CAST(unixepoch('subsec')*1000 AS INTEGER) WHERE agent_id=? AND id=? AND state='running'",
+                )
                 .run(state, agentId, id).changes === 1
         );
     }
@@ -946,7 +974,7 @@ export class AgentStore {
             if (kind === "approve" && row?.state === "awaiting_owner" && row.factory_hash !== factoryHash) {
                 this.database
                     .prepare(
-                        "UPDATE delegations SET state='refused',refusal='factory_changed' WHERE agent_id=? AND id=?",
+                        "UPDATE delegations SET state='refused',refusal='factory_changed',finished_at=CAST(unixepoch('subsec')*1000 AS INTEGER) WHERE agent_id=? AND id=?",
                     )
                     .run(agentId, id);
                 outcome = "factory_changed";
@@ -954,7 +982,7 @@ export class AgentStore {
                 outcome = "rejected";
             } else if (kind === "deny") {
                 const changed = this.database
-                    .prepare(`UPDATE delegations SET state='aborted',refusal='owner_denied'
+                    .prepare(`UPDATE delegations SET state='aborted',refusal='owner_denied',finished_at=CAST(unixepoch('subsec')*1000 AS INTEGER)
                     WHERE agent_id=? AND id=? AND state='awaiting_owner'`)
                     .run(agentId, id).changes;
                 outcome = changed === 1 ? "applied" : "rejected";
@@ -968,7 +996,7 @@ export class AgentStore {
                               .run(eventId, agentId, id).changes
                         : this.database
                               .prepare(
-                                  "UPDATE delegations SET state='aborted' WHERE agent_id=? AND id=? AND state IN ('awaiting_owner','approved','running')",
+                                  "UPDATE delegations SET state='aborted',finished_at=CAST(unixepoch('subsec')*1000 AS INTEGER) WHERE agent_id=? AND id=? AND state IN ('awaiting_owner','approved','running')",
                               )
                               .run(agentId, id).changes;
                 outcome = changed === 1 ? "applied" : "rejected";

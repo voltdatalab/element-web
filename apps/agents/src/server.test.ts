@@ -7,7 +7,7 @@ Please see LICENSE in the repository root for full details.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import { createServer, request as httpRequest, type IncomingHttpHeaders } from "node:http";
@@ -16,7 +16,8 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { AgentStore } from "./store.ts";
-import { createAgentHttpServer, agentEnvironment } from "./server.ts";
+import { createAgentHttpServer, agentEnvironment, readSessionProof, type AgentHttpOptions } from "./server.ts";
+import { Person, signText } from "./fixtures/proofKeys.ts";
 import type { AgentManager } from "./matrix.ts";
 
 void test("element-agents deployment settings override legacy settings without widening an empty allowlist", () => {
@@ -182,6 +183,7 @@ async function openIdHomeserver(now: () => number) {
     let missing = false;
     let delayMs = 0;
     let bloated = false;
+    let keyResponse: (authorization: string | undefined) => [number, unknown] = () => [503, {}];
     const server = createServer((request, response) => {
         seen.push(request.url!);
         const url = new URL(request.url!, "http://homeserver.test");
@@ -189,6 +191,10 @@ async function openIdHomeserver(now: () => number) {
             response.writeHead(status, { "Content-Type": "application/json" });
             response.end(JSON.stringify(body));
         };
+        if (url.pathname === "/_matrix/client/v3/keys/query") {
+            request.resume();
+            return answer(...keyResponse(request.headers.authorization));
+        }
         const reply = (): void => {
             if (missing || url.pathname !== "/_matrix/federation/v1/openid/userinfo")
                 return answer(404, { errcode: "M_UNRECOGNIZED", error: "Unrecognized request" });
@@ -205,6 +211,9 @@ async function openIdHomeserver(now: () => number) {
     return {
         url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
         seen,
+        setKeys: (answer: typeof keyResponse) => {
+            keyResponse = answer;
+        },
         /** A new OpenID token of `userId`, valid for `ttl` (Synapse: one hour). */
         mint(userId: string, ttl = 3_600_000): string {
             const token = randomBytes(18).toString("base64url");
@@ -240,6 +249,7 @@ function call(
     authorization?: string,
     body?: unknown,
     key: string = randomUUID(),
+    extraHeaders: Record<string, string> = {},
 ): Promise<Answer> {
     return new Promise((resolve, reject) => {
         const req = httpRequest(
@@ -250,6 +260,7 @@ function call(
                 headers: {
                     "Content-Type": "application/json",
                     "Idempotency-Key": key,
+                    ...extraHeaders,
                     ...(authorization ? { Authorization: authorization } : {}),
                 },
             },
@@ -271,7 +282,14 @@ function call(
  * The HTTP API with OpenID on (unless `openid: false`), a homeserver stand-in, a movable clock and every console line
  * captured. `close()` fails if any token or session handed out appears in a log line.
  */
-async function openIdFixture(options: { allowed?: string[]; openid?: boolean } = {}) {
+async function openIdFixture(
+    options: {
+        allowed?: string[];
+        openid?: boolean;
+        sessionProof?: NonNullable<AgentHttpOptions["openid"]>["sessionProof"];
+        central?: AgentHttpOptions["central"];
+    } = {},
+) {
     let clock = 1_700_000_000_000;
     const now = (): number => clock;
     const hs = await openIdHomeserver(now);
@@ -302,7 +320,9 @@ async function openIdFixture(options: { allowed?: string[]; openid?: boolean } =
             manager as unknown as AgentManager,
             new Set(options.allowed ?? ["@owner:test", "@second:test"]),
             "test",
-            options.openid === false ? { now } : { openid: { homeserver: hs.url }, now },
+            options.openid === false
+                ? { now }
+                : { openid: { homeserver: hs.url, sessionProof: options.sessionProof }, central: options.central, now },
         );
         const socketPath = path.join(dir, `api-${servers.length}.sock`);
         server.listen(socketPath);
@@ -807,7 +827,7 @@ void test("the session-token line counts authenticated attempts, including those
     }
 });
 
-void test("the OpenID identity adds no table or column: the previous image still inserts agents by position", async () => {
+void test("creating and exchanging leave the schema stable: the previous image still inserts agents by position", async () => {
     const f = await openIdFixture();
     try {
         const schema = (): unknown =>
@@ -827,6 +847,362 @@ void test("the OpenID identity adds no table or column: the previous image still
             .prepare("INSERT INTO agents VALUES (?, ?, ?, ?, ?, 'preparing', ?, NULL, NULL)")
             .run(randomUUID(), "@owner:test", randomUUID(), "Older image", "", randomUUID());
         assert.equal(f.store.all().length, 3);
+    } finally {
+        await f.close();
+    }
+});
+
+const PROOF_ORIGIN = "https://agents.test";
+const proofHash = (text: string): string => createHash("sha256").update(text).digest("base64url");
+
+function sessionHeader(person: Person, token: string, device = "DEVICE"): string {
+    const challenge = proofHash(token);
+    const text = [
+        "chat.agentes.session_proof.v1",
+        PROOF_ORIGIN,
+        challenge,
+        "POST",
+        "/clawdia/session",
+        proofHash(""),
+        person.userId,
+        device,
+        "",
+    ].join("\n");
+    return `v1.${challenge}.${signText(text, person.devices.get(device)!)}.${device}`;
+}
+
+void test("proof mode and HTTPS origin are validated even before OpenID is enabled", () => {
+    assert.deepEqual(readSessionProof({}), { mode: "off" });
+    assert.deepEqual(
+        readSessionProof({ ELEMENT_AGENTS_SESSION_PROOF: "accept", ELEMENT_AGENTS_PUBLIC_ORIGIN: PROOF_ORIGIN }),
+        { mode: "accept", origin: PROOF_ORIGIN },
+    );
+    for (const value of ["", "true", "off ", "observe"])
+        assert.throws(() => readSessionProof({ ELEMENT_AGENTS_SESSION_PROOF: value }), /session_proof_mode_invalid/);
+    for (const value of [
+        undefined,
+        "http://agents.test",
+        "https://agents.test/",
+        "https://agents.test?x",
+        "https://u@agents.test",
+    ])
+        assert.throws(
+            () =>
+                readSessionProof({
+                    ELEMENT_AGENTS_SESSION_PROOF: "require",
+                    ELEMENT_AGENTS_PUBLIC_ORIGIN: value,
+                }),
+            /session_proof_origin_invalid/,
+        );
+});
+
+for (const mode of ["off", "accept", "require"] as const) {
+    void test(`session proof mode table: ${mode}`, async () => {
+        const f = await openIdFixture({ sessionProof: mode === "off" ? { mode } : { mode, origin: PROOF_ORIGIN } });
+        try {
+            const person = new Person("@owner:test");
+            const wrong = new Person("@second:test");
+            const keySet = person.answer({
+                DEVICE: person.device("DEVICE"),
+                ODD: person.device("ODD", { crossSigned: false }),
+            });
+            wrong.device("DEVICE");
+            const agent = f.store.create(person.userId, randomUUID(), "agent", "");
+            f.store.token(agent.id, "test-only-bot-secret");
+            let queries = 0;
+            let keys: [number, unknown] = [200, keySet];
+            f.hs.setKeys(() => {
+                queries++;
+                return keys;
+            });
+            const post = (token: string, proof?: string, body?: unknown) =>
+                call(
+                    f.socketPath,
+                    "POST",
+                    "/clawdia/session",
+                    `MatrixOpenID ${token}`,
+                    body,
+                    undefined,
+                    proof === undefined ? {} : { "X-Element-Agents-Proof": proof },
+                );
+            const live: string[] = [];
+            const check = (result: Answer, status: number, code?: string): void => {
+                assert.equal(result.status, status, result.text);
+                if (code) assert.equal(JSON.parse(result.text).error, code);
+                if (status === 200) live.push(JSON.parse(result.text).session);
+            };
+            const valid = (token: string): string => sessionHeader(person, token);
+            const token = f.mint(person.userId);
+            check(await post(token, valid(token), {}), 400, "invalid_request");
+            assert.equal(f.hs.seen.length, 0, "body is checked before token lookup");
+            check(await post(token, valid(token)), 200);
+            check(await post(token, valid(token)), 401, "unauthorized");
+
+            for (const [header, code] of [
+                [undefined, "client_outdated"],
+                ["broken", "proof_invalid"],
+            ] as const) {
+                const token = f.mint(person.userId);
+                const calls: number = f.hs.seen.length;
+                check(await post(token, header), mode === "require" ? 400 : 200, mode === "require" ? code : undefined);
+                if (mode === "require") {
+                    assert.equal(f.hs.seen.length, calls);
+                    check(await post(token, valid(token)), 200, undefined);
+                }
+            }
+            check(await post("invalid-test-token", valid("invalid-test-token")), 401, "unauthorized");
+            const excluded = f.mint("@excluded:test");
+            check(await post(excluded, valid(excluded)), 403, "forbidden");
+            check(await post(excluded, valid(excluded)), 403, "forbidden");
+
+            const failures = [
+                { header: (token: string) => sessionHeader(wrong, token), status: 403, code: "proof_invalid" },
+                {
+                    header: (token: string) => sessionHeader(person, token, "ODD"),
+                    status: 403,
+                    code: "device_not_verified",
+                },
+                { header: valid, status: 503, code: "proof_unavailable", answer: [503, {}] as [number, unknown] },
+                {
+                    header: valid,
+                    status: 503,
+                    code: "proof_unavailable",
+                    answer: [200, { device_keys: {} }] as [number, unknown],
+                },
+            ];
+            for (const scenario of failures) {
+                keys = scenario.answer ?? [200, keySet];
+                const token = f.mint(person.userId);
+                const result = await post(token, scenario.header(token));
+                check(
+                    result,
+                    mode === "require" ? scenario.status : 200,
+                    mode === "require" ? scenario.code : undefined,
+                );
+                if (mode === "require" && scenario.status === 503) assert.ok(result.headers["retry-after"]);
+                check(await post(token, valid(token)), 401, "unauthorized");
+            }
+            keys = [200, keySet];
+            // 3 exchanges succeeded before the failure cases; only off/accept spent four extra places.
+            for (let i = mode === "require" ? 3 : 7; i < 10; i++) {
+                const token = f.mint(person.userId);
+                const response = await post(token, valid(token));
+                check(response, 200);
+            }
+            const limited = f.mint(person.userId);
+            check(await post(limited, valid(limited)), 429, "rate_limited");
+            if (mode === "require") {
+                const bad = f.mint(person.userId);
+                check(await post(bad, sessionHeader(wrong, bad)), 403, "proof_invalid");
+                assert.equal((await call(f.socketPath, "GET", "/clawdia/session", `Bearer ${live[1]}`)).status, 401);
+                for (const session of live.slice(-8))
+                    check(await call(f.socketPath, "GET", "/clawdia/session", `Bearer ${session}`), 200);
+            }
+            f.advance(60_000);
+            check(await post(limited, valid(limited)), 401, "unauthorized");
+            assert.equal(queries === 0, mode === "off");
+            assert.equal(
+                f.logs.some((line) => line.includes("keys_person_missing")),
+                mode !== "off",
+            );
+        } finally {
+            await f.close();
+        }
+    });
+}
+
+void test("the per-owner spent budget precedes key lookup in accept and require", async () => {
+    for (const mode of ["accept", "require"] as const) {
+        const f = await openIdFixture({ sessionProof: { mode, origin: PROOF_ORIGIN } });
+        try {
+            const person = new Person("@owner:test");
+            const keys = person.answer({ DEVICE: person.device("DEVICE") });
+            const bot = f.store.create(person.userId, randomUUID(), "bot", "");
+            f.store.token(bot.id, "test-only-bot-secret");
+            let lookups = 0;
+            f.hs.setKeys(() => {
+                lookups++;
+                return [200, keys];
+            });
+            for (let i = 0; i < 512; i++) {
+                const response = await call(
+                    f.socketPath,
+                    "POST",
+                    "/clawdia/agents",
+                    `MatrixOpenID ${f.mint(person.userId)}`,
+                    { name: " " },
+                );
+                assert.equal(response.status, 400);
+            }
+            const token = f.mint(person.userId, 2 * 3_600_000);
+            const exchange = () =>
+                call(f.socketPath, "POST", "/clawdia/session", `MatrixOpenID ${token}`, undefined, undefined, {
+                    "X-Element-Agents-Proof": sessionHeader(person, token),
+                });
+            assert.equal((await exchange()).status, 429);
+            assert.equal(lookups, 0);
+            f.advance(65 * 60_000);
+            assert.equal((await exchange()).status, 200);
+            assert.equal(lookups, 1);
+        } finally {
+            await f.close();
+        }
+    }
+});
+
+void test("key credential rotation tolerates a 401 and treats store failures as unavailability", async () => {
+    const f = await openIdFixture({ sessionProof: { mode: "require", origin: PROOF_ORIGIN } });
+    try {
+        const person = new Person("@owner:test");
+        const valid = person.answer({ DEVICE: person.device("DEVICE") });
+        const callWithProof = (token: string) =>
+            call(f.socketPath, "POST", "/clawdia/session", `MatrixOpenID ${token}`, undefined, undefined, {
+                "X-Element-Agents-Proof": sessionHeader(person, token),
+            });
+        const a = f.store.create(person.userId, randomUUID(), "A", "");
+        const b = f.store.create(person.userId, randomUUID(), "B", "");
+        const first = f.mint(person.userId);
+        assert.equal((await callWithProof(first)).status, 503, "no bot token");
+        f.store.token(a.id, "a-test-only");
+        f.store.token(b.id, "b-test-only");
+        f.store.status(b.id, "failed");
+        let queries = 0;
+        f.hs.setKeys((authorization) => {
+            queries++;
+            return authorization === "Bearer a-test-only" ? [401, {}] : [200, valid];
+        });
+        assert.equal((await callWithProof(f.mint(person.userId))).status, 200);
+        assert.equal(queries, 2);
+        assert.equal((await callWithProof(f.mint(person.userId))).status, 200);
+        assert.equal(queries, 3, "starts with the next bot");
+        f.store.botTokens = () => {
+            throw new Error("synthetic database error");
+        };
+        assert.equal((await callWithProof(f.mint(person.userId))).status, 503);
+        assert.equal((await call(f.socketPath, "GET", "/health")).status, 200);
+    } finally {
+        await f.close();
+    }
+});
+
+void test("central reads require the owner's short session and project only their fields", async () => {
+    const f = await openIdFixture({
+        central: {
+            provider: "anthropic",
+            model: "configured",
+            tiers: { simple: "small" },
+            authMode: "proxy",
+            accountLabel: "lab",
+        },
+    });
+    try {
+        const owned = f.store.create("@owner:test", randomUUID(), "Own", "Description");
+        const other = f.store.create("@second:test", randomUUID(), "Other", "");
+        const historic = randomUUID();
+        f.store.database
+            .prepare("INSERT INTO agents VALUES (?, ?, ?, ?, ?, 'preparing', ?, NULL, NULL)")
+            .run(historic, "@owner:test", randomUUID(), "Legacy", "", "password");
+        const finish = (owner: string, task: string, needsOwner: boolean): string => {
+            const id = randomUUID();
+            f.store.claimDelegation({
+                agentId: owner,
+                id,
+                requestEventId: id,
+                taskId: id,
+                factoryId: "test",
+                factoryHash: "test",
+                role: "worker",
+                station: "station",
+                modelTier: "simple",
+                argsSha256: "test",
+                argumentsJson: task,
+                needsOwner,
+                preview: "internal preview",
+                inputsChars: 0,
+                evidenceChars: 0,
+                maxChildrenPerRequest: 5,
+                maxParallelChildren: 5,
+            });
+            if (!needsOwner) assert.equal(f.store.finishDelegation(owner, id, "done"), true);
+            return id;
+        };
+        const child = finish(owned.id, '{"scope":"private to owner"}', true);
+        const completed = finish(owned.id, "{}", false);
+        finish(other.id, '{"scope":"other owner only"}', false);
+        const { session } = await f.exchange();
+        const read = (url: string) => call(f.socketPath, "GET", url, `Bearer ${session}`);
+        assert.equal(
+            (await call(f.socketPath, "GET", "/clawdia/agents", "Bearer legacy-session-of-owner")).status,
+            401,
+        );
+        assert.equal(
+            (await call(f.socketPath, "GET", "/clawdia/workspace", `MatrixOpenID ${f.mint("@owner:test")}`)).status,
+            401,
+        );
+        assert.deepEqual(JSON.parse((await read("/clawdia/workspace")).text), { userId: "@owner:test" });
+        const list = JSON.parse((await read("/clawdia/agents")).text).agents;
+        assert.deepEqual(
+            list.map((a: { id: string }) => a.id),
+            [historic, owned.id],
+        );
+        assert.deepEqual(Object.keys(list[0]).sort(), [
+            "activeDelegations",
+            "createdBy",
+            "factory",
+            "id",
+            "model",
+            "name",
+            "status",
+        ]);
+        for (const suffix of ["", "/delegations"]) {
+            const unknown = await read(`/clawdia/agents/${randomUUID()}${suffix}`);
+            const hidden = await read(`/clawdia/agents/${other.id}${suffix}`);
+            assert.equal(hidden.status, 404);
+            assert.equal(hidden.text, unknown.text);
+        }
+        const detail = JSON.parse((await read(`/clawdia/agents/${owned.id}`)).text);
+        assert.deepEqual(Object.keys(detail).sort(), [
+            "createdAt",
+            "createdBy",
+            "description",
+            "factory",
+            "id",
+            "model",
+            "name",
+            "owner",
+            "status",
+        ]);
+        assert.equal(detail.createdBy, "@owner:test");
+        assert.equal(detail.model.tiers.simple, "small");
+        assert.equal(detail.model.tiers.hard, "configured");
+        assert.equal(JSON.parse((await read(`/clawdia/agents/${historic}`)).text).createdAt, null);
+        assert.equal(list[1].activeDelegations, 1);
+        const answer = await read(`/clawdia/agents/${owned.id}/delegations`);
+        assert.doesNotMatch(answer.text, /other owner|internal preview/);
+        const workers = JSON.parse(answer.text).delegations;
+        assert.deepEqual(
+            workers.map((work: { id: string }) => work.id),
+            [completed, child],
+        );
+        assert.deepEqual(Object.keys(workers[0]).sort(), [
+            "createdAt",
+            "finishedAt",
+            "id",
+            "preview",
+            "role",
+            "state",
+            "station",
+            "task",
+            "tier",
+            "waitingForApproval",
+        ]);
+        assert.equal(workers[1].task, '{"scope":"private to owner"}');
+        assert.equal(workers[1].preview, "");
+        assert.equal(workers[1].waitingForApproval, true);
+        assert.equal(workers[1].finishedAt, null);
+        assert.ok(workers[0].finishedAt >= workers[0].createdAt);
+        for (let i = 0; i < 51; i++) assert.equal((await read("/clawdia/workspace")).status, 200);
+        assert.equal((await read("/clawdia/workspace")).status, 429, "all read routes share the same budget");
     } finally {
         await f.close();
     }

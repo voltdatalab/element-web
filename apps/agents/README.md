@@ -506,3 +506,40 @@ A imagem usa `/data` como padrão por `ELEMENT_AGENTS_DEFAULT_STATE_DIR`. Um dir
 Trocar o nome do projeto Compose não migra volumes. Antes de reutilizar uma instalação existente, informar os nomes reais em `ELEMENT_AGENTS_STATE_VOLUME` e `ELEMENT_AGENTS_SYNAPSE_VOLUME`, com `ELEMENT_AGENTS_EXTERNAL_VOLUMES=true`. Preservar também o `MATRIX_SERVER_NAME` da instalação: ele identifica as contas existentes.
 
 O override usa o socket canônico `/run/firecracker-lab/worker.sock` dentro do container. Se o host ainda usa o diretório anterior, `FIRECRACKER_LAB_SOCKET_DIR=/run/clawdia-firecracker-lab` seleciona o bind existente sem mover o socket. A migração dos nomes dos serviços e volumes no host exige uma etapa operacional própria; editar estes arquivos não a executa.
+
+## Central de agentes, fatia 1
+
+Com `ELEMENT_AGENTS_OPENID=1`, a central usa a sessão curta (`Authorization: Bearer eas1_…`) para:
+
+- `GET /clawdia/workspace` — identidade da sessão.
+- `GET /clawdia/agents` — lista de agentes do dono, com modelo configurado, factory, autor e contagem de execuções ativas.
+- `GET /clawdia/agents/{id}` — ficha, incluindo configuração de modelo, modelos observados na DM e identificação dos manifestos.
+- `GET /clawdia/agents/{id}/delegations` — filhos, estado, datas e encargo do dono. A prévia vem vazia.
+
+O limite de leitura é compartilhado com `GET /clawdia/session`. Uma ficha fora do alcance do dono responde 404.
+A metadata de criação e as datas das delegações anteriores à migração ficam vazias. A versão da fatia 0 consegue
+ler e gravar sobre esse banco, usando suas inserções existentes.
+
+### Prova para abrir a sessão
+
+O `POST /clawdia/session` verifica que o corpo está vazio antes da identidade. Depois de conferir a pessoa no Synapse,
+o token OpenID conta na cota de tokens gastos dela. A prova vem a seguir e só então a troca consome seu limite próprio.
+Esse limite pode devolver 429 com o token já gasto. A criação de agentes mantém a ordem da fatia 0.
+
+- `ELEMENT_AGENTS_SESSION_PROOF` ausente ou `off`: ignora o cabeçalho de prova.
+- `accept`: abre a sessão com ou sem prova. Registra o motivo da ausência ou falha. Uma prova válida vincula o dispositivo à sessão.
+- `require`: exige prova válida. Sem prova, retorna 400 `client_outdated`; indisponibilidade da consulta de chaves dá 503 `proof_unavailable` com `Retry-After`.
+- `ELEMENT_AGENTS_PUBLIC_ORIGIN`: origem HTTPS canônica do web, sem barra final ou caminho. Obrigatória em `accept` e `require`.
+- `ELEMENT_AGENTS_ACCOUNT_LABEL`: rótulo público e opcional da conta do provedor, definido pelo operador.
+
+O Synapse deve responder a `/keys/query` com a opção experimental MSC4263 desligada. A consulta tem teto de
+64 KiB e 10 s no total. Usa tokens de bots em rodízio e pula uma credencial que receba 401, com até três tentativas.
+A API registra `keys_person_missing` se o Synapse omitir a pessoa. O cache interno da MSC4263 pode reter uma
+entrada por até 30 minutos sem leitura. A API não mantém cache das chaves.
+
+Ordem proposta de ativação:
+
+1. Publicar a API com `ELEMENT_AGENTS_OPENID=1` e prova em `off`. Publicar o web com `clawdia_agents_center` omitida.
+2. Configurar a origem HTTPS e usar `accept`. Conferir a consulta de chaves pelo nginx e ativar a flag da central para o piloto.
+3. Conferir os resultados em `accept`, incluindo navegadores iOS e Android. Passar a `require` somente após essa validação e aprovação.
+4. Em caso de volta do web, pôr antes a API em `accept`. Para voltar a API à fatia 0, desabilitar a flag da central e manter `ELEMENT_AGENTS_OPENID=1`.

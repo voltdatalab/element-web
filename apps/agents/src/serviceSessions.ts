@@ -6,6 +6,7 @@ Please see LICENSE in the repository root for full details.
 */
 
 import { createHash, randomBytes } from "node:crypto";
+import type { BoundDevice } from "./writeProof.ts";
 
 /** How long a service session lasts from its exchange. It is never extended: the client exchanges a new token. */
 export const SESSION_TTL_MS = 15 * 60_000;
@@ -72,6 +73,7 @@ export class RequestLimits {
 export interface ServiceSession {
     readonly userId: string;
     readonly expiresAt: number;
+    readonly device?: BoundDevice;
 }
 
 /**
@@ -100,13 +102,13 @@ export class ServiceSessions {
         for (const [key, session] of this.sessions) if (session.expiresAt <= now) this.sessions.delete(key);
     }
 
-    public issue(userId: string): { token: string; session: ServiceSession } {
+    public issue(userId: string, device?: BoundDevice): { token: string; session: ServiceSession } {
         this.prune();
         const own = [...this.sessions].filter(([, session]) => session.userId === userId);
         own.sort(([, a], [, b]) => a.expiresAt - b.expiresAt);
         for (const [key] of own.slice(0, Math.max(0, own.length - this.perPerson + 1))) this.sessions.delete(key);
         const token = `eas1_${randomBytes(32).toString("base64url")}`;
-        const session = { userId, expiresAt: this.now() + this.ttlMs };
+        const session = { userId, expiresAt: this.now() + this.ttlMs, ...(device ? { device } : {}) };
         this.sessions.set(ServiceSessions.key(token), session);
         return { token, session };
     }
