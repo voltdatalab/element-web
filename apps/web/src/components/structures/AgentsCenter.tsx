@@ -215,7 +215,6 @@ function Delegations({ api, id }: { api: AgentsCenterApi; id: string }): JSX.Ele
             legacy.push(child);
         } else if (child.finishedAt === null) {
             if (["awaiting_owner", "approved", "running"].includes(child.state)) recent.push(child);
-            // TODO(design-Q8): Confirm how to group terminal rows with a known start and no recorded finish.
             else withoutFinish.push(child);
         } else if (child.finishedAt >= cutoff) {
             recent.push(child);
@@ -228,7 +227,10 @@ function Delegations({ api, id }: { api: AgentsCenterApi; id: string }): JSX.Ele
     }
     const groups = [...history];
     if (legacy.length) groups.push([_t("clawdia_center|before_dates"), legacy]);
-    if (withoutFinish.length) groups.push([_t("clawdia_center|no_finish_date"), withoutFinish]);
+    if (withoutFinish.length) {
+        withoutFinish.sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
+        groups.push([_t("clawdia_center|no_finish_date"), withoutFinish]);
+    }
     return (
         <div>
             {recent.map((child) => (

@@ -8,7 +8,7 @@ Please see LICENSE in the repository root for full details.
 // @vitest-environment happy-dom
 
 import React from "react";
-import { cleanup, fireEvent, render, screen } from "test-utils-rtl";
+import { cleanup, fireEvent, render, screen, within } from "test-utils-rtl";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createClient } from "matrix-js-sdk/src/matrix";
 
@@ -154,7 +154,7 @@ describe("agents center", () => {
         expect(usage?.textContent).toContain("anthropic / observed");
     });
 
-    it("keeps dated active and recent delegations direct and groups older and undated records", async () => {
+    it("groups delegation history and orders terminal records without a finish by their start date", async () => {
         const now = Date.UTC(2026, 11, 5, 12);
         vi.spyOn(Date, "now").mockReturnValue(now);
         const old = Date.UTC(2026, 8, 15, 12);
@@ -166,7 +166,8 @@ describe("agents center", () => {
             ["historical", "done", old, old],
             ["legacy", "failed", null, null],
             ["legacy active", "running", null, null],
-            ["missing finish", "failed", old, null],
+            ["older missing finish", "failed", old, null],
+            ["newer missing finish", "aborted", now, null],
         ] as const;
         vi.mocked(fetchAgentsApi).mockResolvedValueOnce(exchange(first));
         vi.stubGlobal(
@@ -202,7 +203,7 @@ describe("agents center", () => {
         const history = screen
             .getByText(`${new Intl.DateTimeFormat(undefined, { month: "long", year: "numeric" }).format(old)} (1)`)
             .closest("details");
-        const missingEnd = screen.getByText("No recorded finish date (1)").closest("details");
+        const missingEnd = screen.getByText("No recorded finish date (2)").closest("details")!;
         const groupOf = (role: string): Element | null | undefined =>
             screen
                 .getByText(new RegExp(`^${role} ·`))
@@ -212,7 +213,24 @@ describe("agents center", () => {
         expect(groupOf("historical")).toBe(history);
         expect(groupOf("legacy")).toBe(legacy);
         expect(groupOf("legacy active")).toBe(legacy);
-        expect(groupOf("missing finish")).toBe(missingEnd);
+        expect(missingEnd.open).toBe(false);
+        expect(missingEnd).not.toBe(legacy);
+        expect(groupOf("older missing finish")).toBe(missingEnd);
+        expect(groupOf("newer missing finish")).toBe(missingEnd);
+        expect(Array.from(missingEnd.querySelectorAll(":scope > details > summary"), (row) => row.textContent)).toEqual(
+            ["newer missing finish · station · Cancelled", "older missing finish · station · Failed"],
+        );
+        for (const [label, started] of [
+            ["newer missing finish", now],
+            ["older missing finish", old],
+        ] as const) {
+            const row = within(missingEnd)
+                .getByText(new RegExp(`^${label} ·`))
+                .closest("details")!;
+            expect(within(row).getByText("Started on").nextElementSibling?.textContent).toBe(
+                new Date(started).toLocaleString(),
+            );
+        }
     });
 
     it("renew the session on a 401 from a restarted API and retry the read once", async () => {
