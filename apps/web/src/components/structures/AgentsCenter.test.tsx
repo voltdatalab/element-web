@@ -242,6 +242,24 @@ describe("agents center", () => {
         expect(fetchAgentsApi).toHaveBeenCalledTimes(2);
     });
 
+    it("shows the read_unavailable message and retries with the same session", async () => {
+        vi.mocked(fetchAgentsApi).mockResolvedValueOnce(exchange(first));
+        const fetch = vi
+            .fn()
+            .mockResolvedValueOnce(Response.json({ error: "read_unavailable" }, { status: 503 }))
+            .mockResolvedValueOnce(Response.json({ agents: [summary] }));
+        vi.stubGlobal("fetch", fetch);
+        render(<AgentsCenter client={client} />);
+        expect((await screen.findByRole("alert")).textContent).toBe("Could not read right now. Try again.");
+        fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+        expect(await screen.findByRole("button", { name: "One" })).toBeTruthy();
+        expect(fetchAgentsApi).toHaveBeenCalledOnce();
+        expect(fetch.mock.calls.map(([, init]) => init.headers.Authorization)).toEqual([
+            `Bearer ${first}`,
+            `Bearer ${first}`,
+        ]);
+    });
+
     it("explains the signing problem when require reports client_outdated", async () => {
         vi.mocked(fetchAgentsApi).mockResolvedValueOnce({
             response: Response.json({ error: "client_outdated" }, { status: 400 }),

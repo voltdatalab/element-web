@@ -3968,6 +3968,7 @@
         "proof_unavailable": "O serviço não conseguiu consultar as chaves do dispositivo. Tente novamente em instantes.",
         "provider": "Provedor",
         "rate_limited": "Muitos pedidos. Aguarde um instante e tente novamente.",
+        "read_unavailable": "Não consegui ler agora; tente de novo",
         "ready": "Pronto",
         "refused": "Recusado",
         "retry": "Tentar novamente",

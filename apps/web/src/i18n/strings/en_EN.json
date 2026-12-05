@@ -505,6 +505,7 @@
         "proof_unavailable": "The service could not check the device keys. Try again in a moment.",
         "provider": "Provider",
         "rate_limited": "Too many requests. Wait a moment and try again.",
+        "read_unavailable": "Could not read right now. Try again.",
         "ready": "Ready",
         "refused": "Refused",
         "retry": "Try again",

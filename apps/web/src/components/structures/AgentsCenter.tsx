@@ -50,6 +50,8 @@ function errorMessage(error: Error): string {
                 return _t("clawdia_center|forbidden");
             case "not_found":
                 return _t("clawdia_center|not_found");
+            case "read_unavailable":
+                return _t("clawdia_center|read_unavailable");
             case "rate_limited":
                 return _t("clawdia_center|rate_limited");
         }
