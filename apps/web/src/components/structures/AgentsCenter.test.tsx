@@ -84,7 +84,7 @@ describe("agents center", () => {
                             tier: "simple",
                             state: "awaiting_owner",
                             waitingForApproval: true,
-                            createdAt: null,
+                            createdAt: 1_700_000_000_000,
                             finishedAt: null,
                             preview: "",
                             task: '{"work":"owner only"}',
@@ -152,6 +152,67 @@ describe("agents center", () => {
             "2026-12-04",
         ]);
         expect(usage?.textContent).toContain("anthropic / observed");
+    });
+
+    it("keeps dated active and recent delegations direct and groups older and undated records", async () => {
+        const now = Date.UTC(2026, 11, 5, 12);
+        vi.spyOn(Date, "now").mockReturnValue(now);
+        const old = Date.UTC(2026, 8, 15, 12);
+        const workers = [
+            ["awaiting", "awaiting_owner", old, null],
+            ["approved", "approved", old, null],
+            ["running", "running", old, null],
+            ["recent", "done", old, now],
+            ["historical", "done", old, old],
+            ["legacy", "failed", null, null],
+            ["legacy active", "running", null, null],
+            ["missing finish", "failed", old, null],
+        ] as const;
+        vi.mocked(fetchAgentsApi).mockResolvedValueOnce(exchange(first));
+        vi.stubGlobal(
+            "fetch",
+            vi.fn(async (path: string) => {
+                if (path.endsWith("/delegations"))
+                    return Response.json({
+                        delegations: workers.map(([role, state, createdAt, finishedAt]) => ({
+                            id: role,
+                            role,
+                            state,
+                            createdAt,
+                            finishedAt,
+                            station: "station",
+                            waitingForApproval: state === "awaiting_owner",
+                            tier: "simple",
+                            preview: "",
+                            task: null,
+                        })),
+                    });
+                return Response.json(
+                    path.endsWith("/agent1")
+                        ? { ...summary, description: "Agent description", model: null, createdAt: null }
+                        : { agents: [summary] },
+                );
+            }),
+        );
+        render(<AgentsCenter client={client} />);
+        fireEvent.click(await screen.findByRole("button", { name: "One" }));
+        await screen.findByText("Agent description");
+        fireEvent.click(screen.getByRole("button", { name: "clawdia_center|delegations" }));
+        const legacy = (await screen.findByText("Before dates were recorded (2)")).closest("details");
+        const history = screen
+            .getByText(`${new Intl.DateTimeFormat(undefined, { month: "long", year: "numeric" }).format(old)} (1)`)
+            .closest("details");
+        const missingEnd = screen.getByText("No recorded finish date (1)").closest("details");
+        const groupOf = (role: string): Element | null | undefined =>
+            screen
+                .getByText(new RegExp(`^${role} ·`))
+                .closest("details")
+                ?.parentElement?.closest("details");
+        for (const role of ["awaiting", "approved", "running", "recent"]) expect(groupOf(role)).toBeNull();
+        expect(groupOf("historical")).toBe(history);
+        expect(groupOf("legacy")).toBe(legacy);
+        expect(groupOf("legacy active")).toBe(legacy);
+        expect(groupOf("missing finish")).toBe(missingEnd);
     });
 
     it("renew the session on a 401 from a restarted API and retry the read once", async () => {

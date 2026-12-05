@@ -178,7 +178,6 @@ function Delegations({ api, id }: { api: AgentsCenterApi; id: string }): JSX.Ele
     const [rows, setRows] = useState<AgentDelegation[]>();
     const [failure, setFailure] = useState<Error>();
     const [attempt, setAttempt] = useState(0);
-    // TODO(design-Q6): Confirm the age and grouping of the collapsed execution history.
     const [cutoff] = useState(() => Date.now() - 30 * 86_400_000);
     useEffect(() => {
         const controller = new AbortController();
@@ -205,23 +204,35 @@ function Delegations({ api, id }: { api: AgentsCenterApi; id: string }): JSX.Ele
     if (!rows) return <p role="status">{_t("clawdia_center|loading")}</p>;
     if (!rows.length) return <p>{_t("clawdia_center|no_delegations")}</p>;
     const recent: AgentDelegation[] = [];
+    const legacy: AgentDelegation[] = [];
+    const withoutFinish: AgentDelegation[] = [];
     const history = new Map<string, AgentDelegation[]>();
     const formatter = new Intl.DateTimeFormat(undefined, { month: "long", year: "numeric" });
     for (const child of rows) {
-        if (child.finishedAt === null || child.finishedAt >= cutoff) recent.push(child);
-        else {
+        if (child.createdAt === null && child.finishedAt === null) {
+            legacy.push(child);
+        } else if (child.finishedAt === null) {
+            if (["awaiting_owner", "approved", "running"].includes(child.state)) recent.push(child);
+            // TODO(design-Q8): Confirm how to group terminal rows with a known start and no recorded finish.
+            else withoutFinish.push(child);
+        } else if (child.finishedAt >= cutoff) {
+            recent.push(child);
+        } else {
             const period = formatter.format(child.finishedAt);
             const group = history.get(period) ?? [];
             group.push(child);
             history.set(period, group);
         }
     }
+    const groups = [...history];
+    if (legacy.length) groups.push([_t("clawdia_center|before_dates"), legacy]);
+    if (withoutFinish.length) groups.push([_t("clawdia_center|no_finish_date"), withoutFinish]);
     return (
         <div>
             {recent.map((child) => (
                 <DelegationRow child={child} key={child.id} />
             ))}
-            {[...history].map(([period, children]) => (
+            {groups.map(([period, children]) => (
                 <details key={period}>
                     <summary>
                         {period} ({children.length})

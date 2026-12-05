@@ -3928,6 +3928,8 @@
         "approved": "Aprovado",
         "authentication": "Modo de autenticação",
         "awaiting_owner": "Aguardando o dono",
+        "before_dates": "Antes do registro de datas",
+        "no_finish_date": "Sem data de término registrada",
         "back": "Voltar para os agentes",
         "created_at": "Criado em",
         "created_by": "Criado por",
