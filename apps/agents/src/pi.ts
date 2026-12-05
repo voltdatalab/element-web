@@ -24,7 +24,12 @@ import type { MachineArtifact } from "./MachineArtifact.ts";
 import { ServiceCodexCredentials } from "./ServiceCodexCredentials.ts";
 import { refreshServiceCodex } from "./codexRefresh.ts";
 import { ARTIFACT_INSTRUCTIONS, artifactInstructionsEnabled } from "./artifactEvent.ts";
-import { instructionsUnavailable, type SoulDispatchPrototype } from "./soulDispatchPrototype.ts";
+import {
+    instructionsUnavailable,
+    instructionsUnavailableDiagnostic,
+    turnFailureReply,
+    type SoulDispatchPrototype,
+} from "./soulDispatchPrototype.ts";
 
 /** The OAuth marker Pi 1.5.2 looks for anywhere in a key before applying its own Claude Code imitation. */
 const subscriptionMarker = "sk-ant-oat";
@@ -220,7 +225,7 @@ export async function assertIdlePi(harness: Harness): Promise<void> {
     if (inspection.tasks.length || inspection.submissions.length) throw new Error("pi_execution_quarantined");
 }
 
-/** Read a terminal input receipt from the pinned Pi 1.5.2 root conversation, never its scheduler. */
+/** Read a deliverable reply from a terminal receipt in the pinned Pi 1.5.2 root conversation. */
 export function finalPiAnswer(file: string, event: string, prompt: string): string | undefined {
     let db: DatabaseSync | undefined;
     try {
@@ -261,7 +266,8 @@ export function finalPiAnswer(file: string, event: string, prompt: string): stri
             AND json_extract(u.record,'$.model[0].content')=? AND json_extract(a.record,'$.kind')='pi.assistant'
             AND json_extract(a.record,'$.id')=a.id AND json_extract(a.record,'$.conversationId')=1`)
             .get(JSON.stringify(event), event, prompt);
-        if (typeof row?.record !== "string") return;
+        if (!row) return assemblyFailureReply(db, event, prompt);
+        if (typeof row.record !== "string") return;
         const { model } = JSON.parse(row.record);
         if (!Array.isArray(model)) return;
         const text: string[] = [];
@@ -287,6 +293,54 @@ export function finalPiAnswer(file: string, event: string, prompt: string): stri
     } finally {
         db?.close();
     }
+}
+
+/** The failed generation appends its local error and settles the input together. A provider's error
+ * text can match the code, so require the dispatch-origin diagnostic and the reserved event and prompt.
+ */
+function assemblyFailureReply(db: DatabaseSync, event: string, prompt: string): string | undefined {
+    const matches = db
+        .prepare(`
+        SELECT a.id FROM submissions s
+        JOIN entries u ON u.id=json_extract(s.record,'$.entry') AND u.conversation_id=s.conversation_id
+        JOIN entries a ON a.conversation_id=s.conversation_id AND a.id>s.id AND a.commit_seq>u.commit_seq
+        JOIN tasks t ON t.id=json_extract(a.record,'$.byTaskId') AND t.conversation_id=s.conversation_id
+        WHERE s.conversation_id=1 AND s.request_id=$request AND s.status='unanswered'
+        AND json_extract(s.record,'$.id')=s.id AND json_extract(s.record,'$.conversationId')=1
+        AND json_extract(s.record,'$.requestId')=$event AND json_extract(s.record,'$.type')='input'
+        AND json_extract(s.record,'$.status')='unanswered' AND json_extract(s.record,'$.reason')='model_error'
+        AND json_extract(s.record,'$.detail')=$code AND u.id+1=s.id
+        AND json_extract(u.record,'$.id')=u.id AND json_extract(u.record,'$.conversationId')=1
+        AND json_extract(u.record,'$.kind')='pi.user' AND json_array_length(u.record,'$.model')=1
+        AND json_extract(u.record,'$.model[0].role')='user' AND json_extract(u.record,'$.model[0].content')=$prompt
+        AND t.id>s.id AND t.id<a.id AND t.kind='"pi.generation"' AND t.status='terminal'
+        AND t.background=0 AND t.abort_requested=0
+        AND json_extract(t.record,'$.id')=t.id AND json_extract(t.record,'$.conversationId')=1
+        AND json_extract(t.record,'$.kind')='pi.generation' AND json_extract(t.record,'$.version')=2
+        AND json_extract(t.record,'$.state.status')='terminal' AND json_extract(t.record,'$.state.outcome.status')='failed'
+        AND json_extract(t.record,'$.state.outcome.error.message')=$code
+        AND json_extract(t.record,'$.state.outcome.error.detail.reason')='model_error'
+        AND json_extract(a.record,'$.id')=a.id AND json_extract(a.record,'$.conversationId')=1
+        AND json_extract(a.record,'$.kind')='pi.assistant' AND json_array_length(a.record,'$.model')=1
+        AND json_extract(a.record,'$.model[0].role')='assistant' AND json_extract(a.record,'$.model[0].stopReason')='error'
+        AND json_extract(a.record,'$.model[0].errorMessage')=$code AND json_array_length(a.record,'$.model[0].content')=0
+        AND json_extract(a.record,'$.model[0].diagnostics[0].type')=$diagnostic
+        AND json_extract(a.record,'$.model[0].diagnostics[0].details.eventId')=$event
+        AND (SELECT count(*) FROM submissions WHERE conversation_id=1 AND request_id=s.request_id)=1
+        AND NOT EXISTS (SELECT 1 FROM submissions x WHERE x.conversation_id=1 AND x.id<>s.id
+            AND (x.id BETWEEN s.id AND a.id OR json_extract(x.record,'$.entry')=u.id))
+        AND NOT EXISTS (SELECT 1 FROM entries e WHERE e.conversation_id=1 AND e.id>u.id AND e.id<a.id
+            AND json_extract(e.record,'$.kind')='pi.user')
+        LIMIT 2
+    `)
+        .all({
+            request: JSON.stringify(event),
+            event,
+            prompt,
+            code: instructionsUnavailable,
+            diagnostic: instructionsUnavailableDiagnostic,
+        });
+    return matches.length === 1 ? turnFailureReply(new Error(instructionsUnavailable)) : undefined;
 }
 
 /**
