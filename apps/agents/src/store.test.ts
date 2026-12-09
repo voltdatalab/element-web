@@ -570,3 +570,35 @@ void test("upgrading preserves old IDs and recovers only outstanding legacy noti
         rmSync(dir, { recursive: true, force: true });
     }
 });
+
+void test("a reserved DM or room turn keeps the Pi file that ran it across restarts", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "turn-pi-file-"));
+    const file = path.join(dir, "agents.sqlite");
+    try {
+        let store = new AgentStore(file);
+        const agent = store.create("owner", "key", "agent", "");
+        store.admit(agent, "$dm", "body");
+        assert.ok(store.beginExecution("$dm", "pi-anthropic.sqlite"));
+        assert.equal(store.beginExecution("$dm", "pi.sqlite"), false);
+        store.database
+            .prepare("INSERT INTO room_grants (agent_id,room_id,revision,state,audience_json) VALUES (?,?,?,?,?)")
+            .run(agent.id, "!room:test", 1, "active", "[]");
+        const grant = store.grant(agent.id, "!room:test")!;
+        store.admitRoom(grant, "$room", "@sender:test", "body");
+        assert.ok(store.beginRoomExecution(store.roomTurns(grant)[0], "pi-anthropic.sqlite"));
+        // An unknown file name is refused and leaves the message unclaimed.
+        store.admit(agent, "$bad", "body");
+        assert.throws(() => store.beginExecution("$bad", "../pi.sqlite"), /CHECK constraint/);
+        assert.equal(store.pending(agent.id).length, 1);
+        store.close();
+        store = new AgentStore(file);
+        assert.deepEqual(
+            store.interruptedMessages(agent.id).map((row) => ({ ...row })),
+            [{ event_id: "$dm", body: "body", pi_file: "pi-anthropic.sqlite" }],
+        );
+        assert.equal(store.roomTurns(grant, "execution_lost")[0].pi_file, "pi-anthropic.sqlite");
+        store.close();
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});

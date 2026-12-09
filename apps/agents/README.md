@@ -2,7 +2,7 @@
 
 O menu **Criar agente** abre um formulário de nome e descrição. O serviço autentica o dono pela sessão Matrix, provisiona um usuário de bot e uma DM privada criptografada, abre uma conversa Pi Durable e devolve a sala. O Element entra na sala e registra a DM. Novas mensagens do dono são admitidas em uma fila persistente, processadas pelo Pi e respondidas com transação Matrix estável.
 
-A revisão inicial usa Pi Durable 1.5.2, os providers `openai` (API key) e `openai-codex` (token de acesso), com o modelo da variável `PI_MODEL`. As ferramentas de shell e arquivos pertencem à fatia Firecracker posterior. O estado Pi, a identidade Matrix e as credenciais ficam no serviço.
+A revisão inicial usa Pi Durable 1.5.2, os providers `openai` (API key), `openai-codex` (token de acesso) e `anthropic` (chave de API ou [login de assinatura](#login-anthropic-por-assinatura-claude-promax)), com o modelo da variável `PI_MODEL`. As ferramentas de shell e arquivos pertencem à fatia Firecracker posterior. O estado Pi, a identidade Matrix e as credenciais ficam no serviço.
 
 ## Executar o serviço
 
@@ -14,8 +14,11 @@ Usar Node 22.19 ou superior e as dependências do workspace instaladas. Configur
 | `MATRIX_SERVER_NAME`           | Domínio dos IDs Matrix desse servidor.                                                     |
 | `MATRIX_ADMIN_TOKEN`           | Credencial de provisionamento de usuários do Synapse, restrita ao backend.                 |
 | `ELEMENT_AGENTS_ALLOWED_USERS` | MXIDs autorizados a criar agentes, separados por vírgula.                                  |
-| `PI_PROVIDER`                  | `openai` (padrão) ou `openai-codex`.                                                       |
+| `PI_PROVIDER`                  | `openai` (padrão do código), `openai-codex` ou `anthropic`.                                |
 | `OPENAI_API_KEY`               | Credencial para o provider `openai`.                                                       |
+| `PI_ANTHROPIC_AUTH`            | Com `anthropic`: `api_key` (padrão) ou `oauth` (login de assinatura do serviço).           |
+| `ANTHROPIC_API_KEY`            | Chave da API Anthropic, somente no modo `api_key`.                                         |
+| `PI_ANTHROPIC_OAUTH_FILE`      | Store privado do login Anthropic, padrão `/data/anthropic-service/oauth.json`.             |
 | `PI_CODEX_ACCESS_FILE`         | Caminho de arquivo privado com `access` e `expires` em milissegundos, para `openai-codex`. |
 | `PI_MODEL`                     | ID do modelo no catálogo Pi fixado.                                                        |
 | `ELEMENT_AGENTS_STATE_DIR`     | Diretório privado persistente, padrão `./state`.                                           |
@@ -79,6 +82,118 @@ A recusa «Credencial já instalada» preserva o login atual. Só faça a troca 
 **Validade não é renovação.** O login instalado em 30/11 tinha `expires` em 10/12/2026 às 17:54:03 UTC. Isso e a resposta da DM demonstram que a substituição funcionou, não que houve renovação automática. Para verificá-la depois, registre em privado `mtime`, dono, modo e `expires` antes e depois de um uso normal na janela de renovação, sem outro login ou escritor. Confira que o store foi atualizado, a validade avançou e o modelo respondeu; `mtime` ou uma DM isoladamente não bastam. Não provoque expiração nem exponha tokens.
 
 **Volta autorizada:** repita a drenagem, a parada e a segunda conferência com zero escritores. Preserve o login novo movendo-o primeiro para outro backup privado e inédito no mesmo volume. Só então devolva o anterior ao caminho ativo sem sobrescrever; confira origem, destino, marcador, dono, modos e validade. Não restaure bancos. Retome uma réplica e repita as verificações de saúde, status e DM do passo 4.
+
+## Login Anthropic por assinatura (Claude Pro/Max)
+
+> **Aviso de risco aceito pelo dono do projeto em 30/11/2026.** Os termos da Anthropic não preveem o uso do login de uma assinatura Claude Pro/Max em serviço de terceiros. A Anthropic pode limitar ou bloquear a conta usada. O dono do projeto decidiu, em 30/11/2026 e ciente desse risco, permitir este modo. Ele continua desligado por padrão: produção segue em `openai-codex` até uma mudança explícita de configuração. Uma recusa da Anthropic nunca leva o serviço a outro provedor.
+
+O modo usa somente o código nativo do Pi 1.5.2: login PKCE no fluxo _copy code_, refresh e a apresentação das requisições (cabeçalhos e betas) definidos pela própria biblioteca. O serviço não acrescenta cabeçalhos nem identidade além dos que a biblioteca define. A renovação roda em um worker dedicado, com POST restrito a `https://platform.claude.com/v1/oauth/token` e sem seguir redirecionamentos, como no Codex.
+
+**Ativar (somente configuração).** Na API, defina `PI_PROVIDER=anthropic`, `PI_ANTHROPIC_AUTH=oauth`, `PI_MODEL` com um modelo Anthropic do catálogo Pi (por exemplo `claude-sonnet-4-6`) e, se não usar o padrão, `PI_ANTHROPIC_OAUTH_FILE`. O store é um único registro `oauth.json`, `0600` de `node`, num diretório próprio `0700`, com gravação atômica e trava `flock`. Os caminhos do store, de `PI_CODEX_OAUTH_FILE` e de `PI_CODEX_ACCESS_FILE` devem ser absolutos, sem `.` nem `..` e sem link simbólico em nenhum componente. O store confere os links de novo sob a trava, antes de cada leitura, gravação ou remoção. O diretório dele não pode ficar dentro do diretório de credencial Codex (o de `PI_CODEX_OAUTH_FILE` ou seu marcador `.initialized`), nem conter um deles ou o arquivo de `PI_CODEX_ACCESS_FILE` (`model_credential_path_invalid`). No Compose do laboratório, `PI_ANTHROPIC_AUTH`, `PI_ANTHROPIC_OAUTH_FILE` e `ANTHROPIC_API_KEY` são repassados com os mesmos padrões do serviço. Nesse modo, `ANTHROPIC_API_KEY`, `ANTHROPIC_OAUTH_TOKEN`, `ANTHROPIC_AUTH_TOKEN` e federação do ambiente são ignorados. Sem login instalado, o modelo fica não configurado. Sem `PI_ANTHROPIC_AUTH`, ou com `api_key`, vale o modo de chave de API, que nunca lê o store OAuth. Com `ELEMENT_AGENTS_DELEGATION` ligado, a API recusa iniciar com `delegation_requires_service_codex`: a delegação continua exclusiva de `openai-codex`. Não altere `ELEMENT_AGENTS_DELEGATION` nem `ELEMENT_AGENTS_FACTORY_BINDINGS` para ativar este modo.
+
+**Logar.** O login pode ser feito antes da troca, com a API ainda em `openai-codex`: a CLI só grava o store Anthropic. **Em um terminal privado, sem gravação**, com as mesmas restrições do login Codex (sem console compartilhado, executor de agente, CI, `tee`, redirecionamentos, debug HTTP, tracing ou telemetria), execute:
+
+```sh
+docker exec -it --user node --workdir /app CONTAINER_DA_API sh -c 'exec env -i PATH=/usr/local/bin:/usr/bin:/bin \
+    ${PI_ANTHROPIC_OAUTH_FILE:+PI_ANTHROPIC_OAUTH_FILE="$PI_ANTHROPIC_OAUTH_FILE"} \
+    ${PI_CODEX_OAUTH_FILE:+PI_CODEX_OAUTH_FILE="$PI_CODEX_OAUTH_FILE"} \
+    ${PI_CODEX_ACCESS_FILE:+PI_CODEX_ACCESS_FILE="$PI_CODEX_ACCESS_FILE"} \
+    node apps/agents/src/anthropic-oauth-login.ts'
+```
+
+A receita repassa à CLI somente os caminhos configurados na própria API, lidos do ambiente do container. Variáveis ausentes ficam com os padrões, como na API, e nenhuma outra variável do container chega à CLI. Num container auxiliar, use o mesmo ambiente da API.
+
+**A URL de autorização é um segredo até o código ser trocado.** O Pi 1.5.2 envia o verificador PKCE como `state` da URL. Quem tiver a URL e o código pode fazer a troca antes de você. A CLI imprime esse aviso antes da URL. Não a cole em chat nem a deixe em histórico, log ou captura de tela. Cada tentativa aceita um único código colado e uma única troca. Qualquer erro encerra a tentativa; a próxima gera outra URL.
+
+A CLI apresenta uma URL `https://claude.ai/oauth/authorize?...`. Abra-a pessoalmente e entre com a conta destinada ao serviço. A Anthropic mostra um código no formato `código#state`. Cole a linha inteira no mesmo terminal. A CLI só aceita o `state` desta tentativa e recusa código solto, URL ou código de outra tentativa. Não abre servidor de callback e não consulta credenciais pessoais. O código colado aparece no terminal: não envie URL, código, captura de tela ou tokens por chat. Limites: 15 minutos no total e 30 segundos por requisição. Sucesso imprime `Login Anthropic instalado.`, com status `0`. Se houver login instalado, a CLI recusa **antes** de contatar a Anthropic: «Credencial já instalada», apontando para a seção de substituição abaixo. Outras falhas usam mensagens fixas: código de outra tentativa, código recusado/expirado, 403 (conta possivelmente limitada ou bloqueada) e 429 (aguarde antes de tentar de novo).
+
+**Erros em operação.** Uma DM que não abre registra apenas `Agent turn interrupted <código>`. A mensagem do dono fica na fila e é atendida depois que a credencial voltar a funcionar. Se a falha ocorrer durante um turno, inclusive 401, 403 ou 429 na inferência, o dono recebe a mensagem fixa de falha do modelo; em 429, o Pi Durable antes tenta novamente com espera. Logs e erros do serviço não incluem tokens, códigos, URLs de sessão nem o corpo das respostas do endpoint de tokens. O texto de erro da inferência fica apenas nos registros privados do Pi, como nos demais provedores.
+
+| Código                                 | Significado e ação                                                                                                                                                                                                                                                   |
+| -------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `model_not_configured`                 | Nenhum login instalado. Faça o login.                                                                                                                                                                                                                                |
+| `anthropic_oauth_revoked`              | 400 `invalid_grant` com erro OAuth bem formado: o refresh token está morto. O serviço removeu o arquivo; faça um novo login.                                                                                                                                         |
+| `model_credential_refresh_failed`      | O pedido comprovadamente não saiu (nome não resolvido ou conexão recusada antes do envio). A credencial foi mantida.                                                                                                                                                 |
+| `model_credential_persist_failed`      | Falha de gravação ou de fsync no volume, inclusive ao confirmar um registro `active` antes de usá-lo. Nenhum token não confirmado é usado. Verifique o volume (espaço, erros de I/O, montagem) e tente de novo antes de substituir o login; veja «Renovação» abaixo. |
+| `model_credential_renewal_unconfirmed` | O registro ficou em `renewing`: o token antigo pode ter sido consumido. Siga a recuperação abaixo.                                                                                                                                                                   |
+| `model_credential_login_required`      | O login vigente não tem refresh token e venceu. Siga «Login vencido» abaixo, que preserva a fila.                                                                                                                                                                    |
+| `model_credential_invalid`             | Registro corrompido, com dono ou modo incorreto, ou link. Use a substituição abaixo.                                                                                                                                                                                 |
+
+**Renovação.** O registro tem um de dois estados. `active` guarda o login. `renewing` guarda só a impressão SHA-256 do refresh token que está sendo gasto e o instante, sem nenhum token. A API decide e faz cada renovação sob a trava. O worker do Pi só monta o pedido nativo e termina antes do envio; a API envia o POST, lê a resposta inteira e a decodifica de forma estrita. Antes do POST, troca o registro `active` por `renewing` (arquivo temporário, fsync, rename e fsync do diretório); se essa gravação falhar, não há POST. Durante o pedido, o refresh token existe só na memória. Um registro `renewing` nunca é credencial utilizável, em nenhum processo nem após reinício.
+
+Depois do POST, sob a mesma trava, só há três saídas de `renewing`:
+
+- um 200 válido grava um registro `active` novo, com fsync do arquivo e do diretório, e só então entrega o token;
+- o registro `active` anterior volta, com o token mantido em memória, só quando o pedido comprovadamente não foi enviado: falha ao preparar o pedido (worker ou corpo), prazo esgotado antes do `fetch`, nome não resolvido ou conexão recusada antes de qualquer byte. A API devolve `model_credential_refresh_failed`, e o próximo uso tenta de novo;
+- 400 com corpo JSON cujo `error`, ou `error.type`, é `invalid_grant` remove o registro e exige novo login.
+
+Qualquer outro desfecho deixa `renewing`, e a API falha fechada com `model_credential_renewal_unconfirmed` até um novo login. Entram aqui todo 401 e 403, mesmo com código `invalid_grant` ou outro código bem formado (nenhum deles prova que o token não foi consumido), 429, 5xx e outros status, redirecionamento, prazo esgotado ou conexão cortada depois do envio, corpo ilegível, e erro OAuth vazio ou fora do formato. Também entra um 200 com `access_token` que não é de assinatura (`sk-ant-oat` mais corpo plausível), com validade que não passa da margem de cinco minutos do Pi, ou com `refresh_token` presente mas inválido. Uma queda do processo em qualquer ponto depois da gravação de `renewing` tem o mesmo efeito. Um 200 sem `refresh_token` grava um login sem refresh: ele vale até vencer e depois exige novo login (`model_credential_login_required`), sem reutilizar o refresh antigo.
+
+Um leitor só usa um registro `active` depois de confirmar sob a trava o fsync dele e do diretório. Se essa confirmação falhar, a leitura devolve `model_credential_persist_failed`, sem entregar o token. O que um leitor vê em cada corte:
+
+| Corte                                                                                     | O que o próximo leitor vê                                                                                          |
+| ----------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| Antes do rename de `renewing`                                                             | O `active` anterior; não houve POST                                                                                |
+| `renewing` não pôde ser gravado ou sincronizado                                           | O `active` anterior, reposto antes do POST, ou `renewing` se até a reposição falhar                                |
+| Queda ou erro depois de gravar `renewing`, inclusive durante o POST                       | `renewing` (`model_credential_renewal_unconfirmed`)                                                                |
+| 200 recebido e falha antes do rename do `active` novo                                     | `renewing`                                                                                                         |
+| Rename do `active` ok e SIGKILL antes do fsync do diretório                               | O `active` novo, usado só depois de o leitor confirmar o fsync; sem confirmação, `model_credential_persist_failed` |
+| Rename do `active` ok, fsync falha e a reversão funciona                                  | `renewing`                                                                                                         |
+| Rename do `active` ok, fsync falha, o rename da reversão funciona e só o fsync dela falha | `renewing`                                                                                                         |
+| Rename do `active` ok, fsync falha e o rename da reversão também falha                    | O `active` novo, nas mesmas condições do SIGKILL acima                                                             |
+
+Um refresh token que pode ter sido enviado nunca volta a ser utilizável. O `active` anterior só reaparece nos cortes em que o POST comprovadamente não aconteceu. Quando aparece um `active` novo, ele só traz o token novo, ainda não usado. Depois de uma queda de energia, o resultado depende de o volume honrar fsync. O `renewing` gravado antes do POST sobrevive, ou então o POST não aconteceu.
+
+**Limitações.** Depois do `flock`, o store confere que o descritor travado é o diretório nomeado pelo caminho. A partir daí, leituras, gravações, renames e fsync passam só pelos descritores mantidos sob a trava (`/proc/self/fd`, no lugar do `openat` que o Node não oferece), e o diretório do store é aberto por esse descritor sem seguir link. Uma troca posterior do caminho não redireciona nenhuma operação. Condição operacional: o mount do diretório de credencial deve ficar estável enquanto a API ou a CLI de login estiverem em uso; não troque nem remonte o volume com escritores ativos. Janela residual: se o caminho for trocado por outro diretório que contenha uma cópia do registro, um processo que o abra depois trava outro inode e pode renovar o mesmo refresh token que um processo anterior. Isso equivale a restaurar um backup (veja «Backups»). A trava é o `flock` do diretório pai do store (`/data` no padrão). Por isso todos os processos que acessam o store, a API e a CLI de login, devem montar o mesmo volume no mesmo ponto (`/data`). Compartilhar só o subdiretório do store por bind mounts distintos dá a cada processo um diretório pai com outro inode, e portanto uma trava independente. Dois processos poderiam então ler o mesmo `active` e enviar o mesmo refresh token. O store exige Linux com `/proc` e `/usr/bin/flock`.
+
+**Temporários.** Cada gravação prepara `oauth.json.<uuid>.tmp` (`0600`) no mesmo diretório e o remove em qualquer falha, inclusive ao fechar. Um desses arquivos pode ficar órfão, e pode conter a credencial, em dois casos. O primeiro é uma interrupção do processo (SIGKILL ou queda) entre a preparação e o rename. O segundo é com o processo vivo, quando o rename falha e o `unlink` de limpeza também falha (a API registra o erro de gravação). Só com a API e a CLI paradas (zero escritores), remova-os no diretório do `PI_ANTHROPIC_OAUTH_FILE` configurado e só com o nome `<arquivo>.<uuid>.tmp`, sem copiar nem exibir o conteúdo. No padrão: `find /data/anthropic-service -maxdepth 1 -type f -name 'oauth.json.*.tmp' -delete`. Nunca os renomeie para `oauth.json`.
+
+**Backups.** O registro único protege contra a perda de qualquer arquivo auxiliar, porque não há nenhum. Ele não protege contra a restauração de um backup. Restaurar um `oauth.json` antigo pode reativar um refresh token já consumido ou revogado. Depois de qualquer restauração, faça novo login pela substituição abaixo em vez de usar o arquivo restaurado.
+
+### Recuperar `model_credential_renewal_unconfirmed`
+
+Nesse estado as DMs Anthropic não abrem e as mensagens ficam pendentes na fila; elas não drenam sozinhas. Não espere a fila esvaziar. Também não edite o registro à mão para voltar a `active`, não restaure um backup antigo e não apague mensagens, filas ou bancos (`agents.sqlite`, arquivos Pi). Não repita logins enquanto a API estiver ativa.
+
+1. Suspenda novas solicitações no Element e registre em privado imagem, ambiente e mounts. Escale a API a zero e confirme **zero escritores** no volume. A fila e os bancos ficam como estão.
+2. Faça o passo 2 da substituição abaixo, movendo o registro `oauth.json` (em `renewing`) para o backup.
+3. Faça o login, conforme o passo 3 da substituição, num container auxiliar da mesma imagem, com a API parada.
+4. Restaure **uma** réplica. Ela retoma a drenagem da fila preservada com a nova credencial. Turnos que estavam em execução seguem as regras de recuperação: só são concluídos com recibo comprovado e nunca são repetidos às cegas. Confira `node apps/agents/src/turnRecovery.ts status /data` e uma resposta numa DM autorizada. Descarte o backup com autorização.
+
+### Login vencido (`model_credential_login_required`)
+
+Um login sem refresh token venceu. Ele vem de um 200 sem `refresh_token` ou de um 200 que devolveu o mesmo refresh token enviado, que nunca é reenviado. As DMs Anthropic não abrem e as mensagens ficam pendentes; a fila não drena sozinha nem com reinícios. Não espere a fila esvaziar, não apague mensagens, filas ou bancos e não edite o registro.
+
+1. Faça o passo 1 da recuperação acima: suspenda novas solicitações, escale a API a zero e confirme zero escritores, com fila e bancos intactos.
+2. Mova o registro `oauth.json` vencido para o backup, como no passo 2 da substituição abaixo.
+3. Faça o login num container auxiliar da mesma imagem, com a API parada (passo 3 da substituição).
+4. Restaure **uma** réplica. Ela drena a fila preservada com o login novo.
+
+**Quando a fila não drena** depois de qualquer uma dessas recuperações, rode `node apps/agents/src/turnRecovery.ts status /data` e leia a classificação:
+
+- `resumable` é atendido sozinho.
+- `result_recorded` é entregue pela recuperação, sem nova execução.
+- `executing` indica um turno em curso; espere.
+- `delivery_uncertain` indica um envio ao Matrix que pode ter ocorrido; ele nunca é reenviado automaticamente. Confira na sala se a resposta chegou e não force novo envio.
+- `execution_unconfirmed` e `execution_lost` nunca são repetidos às cegas: siga [Recuperação de turnos após interrupção](#recuperação-de-turnos-após-interrupção).
+
+Se as DMs continuarem sem abrir, o log mostra `Agent turn interrupted <código>`; aplique a recuperação desse código. `downgrade` e `factory-off` exigem fila drenada e não servem para esvaziá-la: não os use para destravar a fila.
+
+**Contexto na troca de provedor.** Cada DM e cada revisão de sala compartilhada tem um arquivo Pi por provedor no mesmo diretório: `pi.sqlite` para OpenAI/Codex e `pi-anthropic.sqlite` para Anthropic. Na primeira troca para Anthropic, **cada DM recomeça com contexto vazio**: o modelo não vê o histórico Codex. Nome, descrição e ferramentas continuam; o histórico Matrix permanece na sala. Ao voltar para `openai-codex`, cada DM retoma o histórico Codex de antes da troca, sem os turnos atendidos pela Anthropic. Uma nova troca para Anthropic retoma o histórico Anthropic anterior, que não fica vazio de novo. Uma DM Anthropic nunca reabre uma raiz de outro provedor (`model_mismatch_existing_conversation`). Faça a troca com as filas vazias, como no passo 1 da substituição Codex. Um turno iniciado em um provedor e não concluído não é repetido no outro. Cada turno reservado registra em `agents.sqlite` o arquivo Pi que o executa. A recuperação após reinício e `turnRecovery.ts status` leem esse arquivo, mesmo que o provedor tenha mudado. A drenagem de `downgrade` e `factory-off` exige os dois arquivos ociosos em todas as DMs e revisões de sala.
+
+**Voltar para `openai-codex` (somente configuração).** Com as filas vazias, restaure `PI_PROVIDER=openai-codex` e o `PI_MODEL` anterior; `PI_ANTHROPIC_AUTH` e `PI_ANTHROPIC_OAUTH_FILE` passam a ser ignorados. Reinicie **uma** réplica no mesmo volume. Não apague `/data/anthropic-service/`, os arquivos `pi-anthropic.sqlite` nem a credencial Codex. Confira uma resposta numa DM autorizada.
+
+**Voltar ao binário anterior (`:7`).** O binário anterior não conhece `pi-anthropic.sqlite`. Um turno Anthropic com recibo terminal aparece como `result_recorded` nesta versão, mas como `execution_unconfirmed` no `:7`, que não o recupera. Antes de trocar a imagem, mantenha esta versão rodando até reconciliar e drenar esses turnos: `node apps/agents/src/turnRecovery.ts status /data` não deve mostrar `result_recorded`, `executing`, nem pendências. Só então volte ao `:7`.
+
+### Substituir o login Anthropic instalado
+
+A recusa «Credencial já instalada» preserva o login atual. Só faça a troca com autorização explícita para substituir essa credencial. Se o serviço registrou `anthropic_oauth_revoked`, o arquivo já foi removido: basta logar. Para `model_credential_renewal_unconfirmed`, siga a recuperação acima, que preserva a fila.
+
+1. Com a API em Anthropic e a credencial funcionando, siga o passo 1 da substituição Codex: registre imagem, ambiente e mounts, confira as filas vazias, escale a zero e confirme **zero escritores** no volume. Com a API ainda em `openai-codex`, ela não usa este store e pode continuar ativa.
+2. Como `node`, crie um diretório de backup novo `0700` **no mesmo volume** e mova o registro `oauth.json`, `active` ou `renewing`, sem sobrescrever (por exemplo, `mv -nT /data/anthropic-service/oauth.json <backup>/oauth.json`). Confirme que a origem ficou ausente e que o destino é arquivo regular de `node`, `0600`. Mantenha `/data/anthropic-service` com `0700`. Não há outros arquivos neste store. O backup serve só para auditoria: nunca o restaure (veja «Backups»).
+3. Execute a CLI de login acima no TTY privado do operador. Se a API estiver parada, use um container temporário da **mesma imagem imutável**, com o mesmo volume em `/data` e o comando de entrada substituído para não iniciar a API. Confira em privado se a conta é a autorizada, se `expires` está no futuro e se dono e modos estão corretos. Não imprima tokens, JSON, códigos nem identificadores. Remova o auxiliar.
+4. Restaure **uma** réplica com a mesma imagem, ambiente e mounts, sem mexer nas flags de delegação. Envie **uma única mensagem nova** com desafio único numa DM autorizada e cifrada. Confirme a resposta correta; a mensagem fixa de falha não conta. Depois de confirmar, descarte o backup com autorização; ele contém um refresh token.
+
+Testes offline (sem TTY, rede ou credenciais reais; o store exige Linux com `/usr/bin/flock`): `cd apps/agents && node --test src/anthropic-oauth-login.test.ts src/ServiceAnthropicCredentials.test.ts src/pi.test.ts src/turnRecovery.test.ts src/store.test.ts`.
 
 ## Verificação
 

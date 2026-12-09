@@ -7,9 +7,11 @@ Please see LICENSE in the repository root for full details.
 
 import type { ConversationUsage } from "./conversationUsage.ts";
 import { lstatSync } from "node:fs";
+import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels, type Models, type ModelsDeferredFetchOptions } from "@earendil-works/pi-ai/models";
+import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-codex";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import { AssistantEntry, createRegistry, Harness, type Registry } from "@earendil-works/pi-durable";
@@ -21,6 +23,71 @@ import type { FirecrackerMachine } from "./FirecrackerMachine.ts";
 import type { MachineArtifact } from "./MachineArtifact.ts";
 import { ServiceCodexCredentials } from "./ServiceCodexCredentials.ts";
 import { refreshServiceCodex } from "./codexRefresh.ts";
+import { ServiceAnthropicCredentials } from "./ServiceAnthropicCredentials.ts";
+
+/**
+ * Anthropic with exactly one installation credential. `PI_ANTHROPIC_AUTH=oauth` uses only the service subscription
+ * login; otherwise only the API key. Neither reads a bearer, subscription token or federation from the environment.
+ */
+function anthropicModels(env: NodeJS.ProcessEnv): ReturnType<typeof createModels> {
+    // Compose passes unset variables as empty strings.
+    const auth = env.PI_ANTHROPIC_AUTH || "api_key";
+    if (auth === "oauth") {
+        const models = createModels({
+            credentials: ServiceAnthropicCredentials.fromEnv(env),
+            authContext: { env: () => Promise.resolve(undefined), fileExists: () => Promise.resolve(false) },
+        });
+        const anthropic = anthropicProvider();
+        // Without the API key handler, a missing login is "not configured", never an ambient key. The store performs
+        // every refresh itself; Pi's own refresh path must never send a token.
+        models.setProvider({
+            ...anthropic,
+            auth: {
+                oauth: {
+                    ...anthropic.auth.oauth!,
+                    refresh: () => Promise.reject(new Error("model_credential_refresh_failed")),
+                },
+            },
+        });
+        return models;
+    }
+    if (auth !== "api_key") throw new Error("model_provider_not_supported");
+    const key = env.ANTHROPIC_API_KEY;
+    // Pi 1.5.2 treats the OAuth marker anywhere in a key as a subscription credential.
+    if (typeof key !== "string" || !/^sk-ant-api[0-9]+-[A-Za-z0-9_-]+$/.test(key) || key.includes("sk-ant-oat")) {
+        throw new Error("ANTHROPIC_API_KEY must be an Anthropic API key");
+    }
+    const models = createModels({
+        authContext: {
+            env: (name) => Promise.resolve(name === "ANTHROPIC_API_KEY" ? key : undefined),
+            fileExists: () => Promise.resolve(false),
+        },
+    });
+    models.setProvider(anthropicProvider());
+    return models;
+}
+
+/**
+ * Pi file of a DM or room revision for the configured provider. Anthropic starts and keeps its own history; the
+ * OpenAI and Codex file is unchanged, so switching back resumes it as it was before the switch.
+ */
+export function conversationFile(folder: string, env: NodeJS.ProcessEnv = process.env): string {
+    return path.join(folder, conversationFileName(env));
+}
+
+/** Every Pi file a DM or room revision can have, one per provider family. */
+export const conversationFileNames = ["pi.sqlite", "pi-anthropic.sqlite"] as const;
+
+/** Name of the configured provider's Pi file, recorded with each reserved turn. */
+export function conversationFileName(env: NodeJS.ProcessEnv = process.env): (typeof conversationFileNames)[number] {
+    return env.PI_PROVIDER === "anthropic" ? "pi-anthropic.sqlite" : "pi.sqlite";
+}
+
+/** The Pi file a reserved turn recorded; an unknown name never falls back to another file. */
+export function recordedConversationFile(folder: string, name: string): string {
+    if (!(conversationFileNames as readonly string[]).includes(name)) throw new Error("unsafe_pi_path");
+    return path.join(folder, name);
+}
 
 /** Resolve only the installation's explicitly selected provider and private credentials. */
 export function createInstallationModels(
@@ -31,6 +98,7 @@ export function createInstallationModels(
     provider: string;
 } {
     const provider = env.PI_PROVIDER ?? "openai";
+    if (provider === "anthropic") return { models: anthropicModels(env), provider };
     if (provider !== "openai" && provider !== "openai-codex") throw new Error("model_provider_not_supported");
     if (provider === "openai" && !env.OPENAI_API_KEY) throw new Error("model_not_configured");
     const models = createModels({
@@ -47,6 +115,26 @@ export function createInstallationModels(
         models.setProvider(openaiProvider());
     }
     return { models, provider };
+}
+
+const credentialFailures = new Set([
+    "model_not_configured",
+    "model_credential_invalid",
+    "model_credential_refresh_failed",
+    "model_credential_persist_failed",
+    "model_credential_renewal_unconfirmed",
+    "model_credential_login_required",
+    "anthropic_oauth_revoked",
+    "anthropic_oauth_unauthorized",
+    "anthropic_oauth_forbidden",
+    "anthropic_oauth_rate_limited",
+]);
+
+/** The fixed credential code of a failed turn, for the operator log. Never returns provider or token text. */
+export function credentialFailureCode(error: unknown): string | undefined {
+    if (!(error instanceof Error)) return undefined;
+    const code = error.message.split(": ").at(-1);
+    return code && credentialFailures.has(code) ? code : undefined;
 }
 
 /** Enforce access at provider dispatch, including compaction and deferred recovery.
@@ -251,6 +339,9 @@ export class PiConversation {
                     maxTurns: childTurns ?? (workspace ? 8 : 4),
                 },
             });
+            // root() applies its options only to a new conversation. Never run Anthropic over another provider's history.
+            if (provider === "anthropic" && (await root.agent(BACKGROUND_CONTEXT)).model?.provider !== provider)
+                throw new Error("model_mismatch_existing_conversation");
             if (delegation) {
                 // root(options) leaves existing :5 configuration untouched. Capture that exact persisted value
                 // once per activation, before configure() can replace anything (including the model).

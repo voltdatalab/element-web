@@ -23,6 +23,9 @@ services:
             PI_MODEL: ${PI_MODEL:-}
             PI_PROVIDER: ${PI_PROVIDER:-openai}
             PI_CODEX_ACCESS_FILE: ${PI_CODEX_ACCESS_FILE:-}
+            PI_ANTHROPIC_AUTH: ${PI_ANTHROPIC_AUTH:-api_key}
+            PI_ANTHROPIC_OAUTH_FILE: ${PI_ANTHROPIC_OAUTH_FILE:-/data/anthropic-service/oauth.json}
+            ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
         volumes:
             - agents-data:/data
         ports:
